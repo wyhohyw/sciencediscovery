@@ -16,6 +16,8 @@ import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { describe, test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64", "sandbox:bubblewrap"] });
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { TestContext } from "node:test";
@@ -31,6 +33,7 @@ import {
 
 import { buildSandboxLaunch, executePython, executeShell, type ExecutorConfig } from "./executor.js";
 import {
+  collectNpuInventory,
   NpuInventoryCache,
   npuDeviceBindArguments,
   npuDevicePath,
@@ -138,6 +141,44 @@ const NPU_SMI_MAPPING_DUAL_DIE = `\tNPU ID                         Chip ID      
 `;
 
 describe("reading the driver through DCMI", () => {
+  test("CDR7-002 the inventory collector forwards its Python into an isolated single-card probe", async (context) => {
+    const root = resolve(process.cwd(), ".tmp", `dcmi-collector-${process.pid}-${Date.now()}`);
+    await mkdir(root, { recursive: true });
+    context.after(() => rm(root, { force: true, recursive: true }));
+    const python = resolve(root, "host-python");
+    const bwrap = resolve(root, "bwrap");
+    const trace = resolve(root, "probe-arguments");
+    await writeFile(python, `#!/bin/sh\nprintf '%s' '[{"cardId":1,"chipId":0,"hostIndex":2,"chipName":"910C"}]'\n`);
+    await writeFile(bwrap, `#!/bin/sh\nprintf '%s\\n' "$@" > '${trace}'\n`);
+    await chmod(python, 0o755);
+    await chmod(bwrap, 0o755);
+    // Only device-node existence is simulated. Real fixture processes exercise
+    // collectNpuInventory -> readDcmiDevices -> sandbox probe argument assembly.
+    const original = fsPromises.access;
+    const access = context.mock.method(fsPromises, "access", async (path: Parameters<typeof original>[0], mode?: number) => {
+      if (String(path).startsWith("/dev/")) return;
+      return await original(path, mode);
+    });
+    syncBuiltinESMExports();
+    try {
+      const inventory = await collectNpuInventory({ bwrapPath: bwrap, disableUserns: false,
+        procMode: "new", only: [2], tools: { pythonPath: python, npuSmiPath: "/fixture/npu-smi",
+          toolkitPath: "/usr/local/Ascend/ascend-toolkit/latest" } });
+      assert.equal(inventory.devices.length, 1);
+      assert.equal(inventory.devices[0]?.hostIndex, 2);
+      assert.equal(inventory.devices[0]?.sandboxUsable, true);
+      const args = (await readFile(trace, "utf8")).split("\n");
+      assert.ok(args.includes(python), "the resolved Python must reach the sandbox probe");
+      assert.ok(args.some(argument => argument.includes("dcmi_init")));
+      assert.ok(!args.includes("/fixture/npu-smi"), "do not silently use the global-enumeration fallback");
+      const chips = args.flatMap((argument, index) => argument === "--dev-bind"
+        && /^\/dev\/davinci\d+$/.test(args[index + 1] ?? "") ? [args[index + 1]] : []);
+      assert.deepEqual(chips, ["/dev/davinci2"], "another card may already be computing");
+    } finally {
+      access.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
   test("a machine with no usable Python falls back instead of failing", async () => {
     assert.equal(await readDcmiDevices(undefined), undefined);
     assert.equal(await readDcmiDevices("/nonexistent/python3"), undefined);

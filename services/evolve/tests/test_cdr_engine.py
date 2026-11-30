@@ -275,7 +275,7 @@ def test_chat_point_mutation_folds_without_an_npu_propose():
     def measure(payload):
         seen.append(payload)
         return {
-            "ok": True, "score": -1.0, "error": "gate",
+            "ok": True, "score": -1.0, "error": "" if payload["sequence"] == "ACDE" else "gate",
             "backbone_pdb": "BACK", "sequence": payload["sequence"],
             "mutations": payload.get("mutations") or [],
         }
@@ -851,7 +851,9 @@ def test_a_gate_refused_candidate_with_more_cdr_contact_becomes_the_parent_when_
             return "the loop tip drives contact"
         if "Assess the supplied antibody candidates" in prompt:
             return json.dumps({"results": {}})
-        return json.dumps({"mutations": [[["D", 2, "W"]]] if len(seen) < 2 else [[["D", 1, "Y"]]]})
+        return json.dumps({"mutations": [[
+            ["D", 1, "A" if len(seen) < 2 else "Y"], ["D", 2, "W"], ["D", 3, "D"],
+        ]]})
 
     starting = json.loads(baseline())
     starting["skill_weights"] = {POINT_SKILL: 1.0}

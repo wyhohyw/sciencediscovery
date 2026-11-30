@@ -173,7 +173,7 @@ def test_CDR6_004_parallel_quality_retry_commits_once_and_models_stay_on_the_mai
             assert not any(event["type"] == "expanded" for event in out)
             quality.append(True)
             if len(quality) == 1:
-                return '{"results": {}}'
+                raise RuntimeError("quality model unavailable")
             return json.dumps({"results": {key: {"pass_check": True} for key in ["c0", "c1"]}})
         return text_model(prompt)
     cdr.CdrEngine(complete=complete, measure=measure).run(spec(

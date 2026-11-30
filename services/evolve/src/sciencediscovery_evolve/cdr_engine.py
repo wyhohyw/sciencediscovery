@@ -277,6 +277,7 @@ class CdrEngine:
             return
         seed_score = seed_reading.get("score")
         seed_measured = _measured(bool(seed_reading.get("ok")), seed_score)
+        any_scored = seed_measured
         seed_error = str(seed_reading.get("error") or "")
         seed_admitted = seed_measured and not seed_error
         seed = _Member(index=0, sequence=config["sequence"], score=float(seed_score) if seed_measured else None,
@@ -339,6 +340,7 @@ class CdrEngine:
                     skill = _choose_skill(complete, config["seed"], cycle, bool(parent.backbone),
                         config.get("skill_weights"), chat_ok=complete is not None,
                         strategy=config["router_selection_strategy"],
+                        bootstrap=not population and complete is not None,
                         state={"parent": {"score": parent.score, "sequence": parent.sequence},
                                "best": top, "streak": streak, "outcomes": outcomes})
                     if complete is not None and (cycle < config["bootstrap_full_redesign_cycles"] or
@@ -407,6 +409,7 @@ class CdrEngine:
                         raise _Refusal("the model returned no new CDR mutations")
                     if not any(_measured(bool(r.get("ok")), r.get("score")) for _m, r in batch):
                         raise _FoldBatchFailed("no candidate in the fold batch was scored")
+                    any_scored = True
                     verdicts, quality_error = _quality_verdicts(complete, analysis, [r for _m, r in batch],
                         exempt=skill == FULL_SKILL, enabled=config["quality_check_enabled"],
                         threshold=config["quality_check_threshold"])
@@ -423,7 +426,7 @@ class CdrEngine:
                     emit(events.log("warn", f"cycle {cycle} {label}: {error}; physical folds={physical}"))
                     if attempt == config["cycle_retry_limit"]:
                         emit(events.log("warn", f"cycle {cycle} skipped before population commit"))
-                        if isinstance(error, _FoldBatchFailed) or not config["skip_failed_cycles"]:
+                        if not config["skip_failed_cycles"]:
                             status, reason = "failed", "cycle_failed"
                     continue
 
@@ -514,6 +517,9 @@ class CdrEngine:
                 streak += 1
         if should_stop() and status == "succeeded":
             status, reason = "stopped", "stopped"
+        if status == "succeeded" and not any_scored:
+            status, reason = "failed", "no_scored_candidates"
+            emit(events.log("error", "no candidate was successfully scored before the search budget ended"))
         emit(events.log("info", f"CDR finished: physical folds={physical}, committed candidates={produced}"))
         emit(events.search_finished(status, best, produced, stop_reason=reason, expansions_planned=spec.expansions))
 
@@ -523,7 +529,7 @@ class _Refusal(Exception):
 
 
 class _FoldBatchFailed(_Refusal):
-    """All physical folds failed; retries exhausted must fail even in skip mode."""
+    """No scored child; exhausted retries follow the configured cycle-skip policy."""
 
 
 def _config(baseline: str) -> dict[str, Any]:
@@ -755,11 +761,14 @@ def _legal_skills(
     weights: dict[str, float] | None,
     *,
     chat_ok: bool,
+    bootstrap: bool = False,
 ) -> tuple[list[str], list[float]]:
     table = dict(weights) if isinstance(weights, dict) else dict(DEFAULT_SKILL_WEIGHTS)
     legal: list[str] = []
     chosen: list[float] = []
     for name in (POINT_SKILL, FULL_SKILL, ESM_SKILL, MPNN_SKILL):
+        if bootstrap and name not in {FULL_SKILL, MPNN_SKILL}:
+            continue
         weight = float(table.get(name, 0.0) or 0.0)
         if weight <= 0:
             continue
@@ -770,6 +779,10 @@ def _legal_skills(
         legal.append(name)
         chosen.append(weight)
     if not legal:
+        if bootstrap:
+            if not chat_ok:
+                raise _Refusal("an empty population needs a full-redesign model or enabled inverse-folding")
+            return [FULL_SKILL], [1.0]
         return [ESM_SKILL], [1.0]
     return legal, chosen
 
@@ -863,8 +876,9 @@ def _choose_skill(
     chat_ok: bool,
     strategy: str,
     state: dict[str, Any] | None = None,
+    bootstrap: bool = False,
 ) -> str:
-    legal, chosen = _legal_skills(has_backbone, weights, chat_ok=chat_ok)
+    legal, chosen = _legal_skills(has_backbone, weights, chat_ok=chat_ok, bootstrap=bootstrap)
     if strategy == "agent" and complete is not None and chat_ok:
         try:
             return _agent_pick_skill(complete, legal, chosen, state)
@@ -1622,7 +1636,8 @@ def _quality_verdicts(
     Returns a verdict per reading: ``None`` when the check does not apply, otherwise
     whether the model let the candidate into the population. A candidate is admitted
     only when its ``pass_check`` is true. A phase failure returns an error so the
-    engine retries the uncommitted cycle, including its folds, as the Harness does.
+    engine retries the uncommitted cycle, including its folds. Missing candidate
+    verdicts reject only those candidates, matching Harness's admission rule.
     """
     verdicts: list[bool | None] = [None] * len(readings)
     if complete is None or exempt or not enabled:
@@ -1664,8 +1679,6 @@ def _quality_verdicts(
         results = parsed.get("results") if isinstance(parsed, dict) else None
         if not isinstance(results, dict):
             raise ValueError("the quality check returned no results object")
-        if set(results) != set(eligible):
-            raise ValueError("the quality check must return each supplied candidate ID exactly once")
         if any(not isinstance(item, dict) or type(item.get("pass_check")) is not bool for item in results.values()):
             raise ValueError("quality pass_check must be a boolean for every candidate")
     except Exception as error:  # the model call or its JSON failed; nothing from this batch is admitted

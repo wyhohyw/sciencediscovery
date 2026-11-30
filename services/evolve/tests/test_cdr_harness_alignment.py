@@ -83,7 +83,14 @@ def test_CDR4_004_reference_is_the_best_first_admitted_not_the_failed_seed(monke
     def measure(payload):
         return reading(payload, score=-0.5 if payload["sequence"] == "ACFE" else -1,
                        error="gate" if payload["sequence"] == "ACDE" else "")
-    cdr.CdrEngine(complete=text_model, measure=measure).run(spec(), lambda e: None, lambda: False)
+    def complete(prompt):
+        if "full CDR redesign" in prompt:
+            return json.dumps({"mutations": [
+                [["D", 1, "A"], ["D", 2, "W"], ["D", 3, "D"]],
+                [["D", 1, "A"], ["D", 2, "C"], ["D", 3, "F"]],
+            ]})
+        return text_model(prompt)
+    cdr.CdrEngine(complete=complete, measure=measure).run(spec(), lambda e: None, lambda: False)
     assert references[0] == ["ACF"]
 
 
@@ -132,7 +139,7 @@ def test_CDR4_006_quality_failure_retries_without_committing_or_excluding_the_ba
         if "Assess the supplied antibody candidates" in prompt:
             quality.append(1)
             if len(quality) == 1:
-                return '{"results": {}}'
+                raise RuntimeError("quality model unavailable")
             return json.dumps({"results": {"c0": {"pass_check": True}, "c1": {"pass_check": True}}})
         return text_model(prompt)
     cdr.CdrEngine(complete=complete, measure=measure).run(spec(), out.append, lambda: False)
@@ -344,13 +351,64 @@ def test_CDR4_002_structured_reflection_is_used_by_the_next_design():
     assert sum("You are the Antibody Reflection Agent" in s for s in calls) == 2
 
 
-def test_CDR4_006_all_fold_failures_fail_the_run_after_retries():
+@pytest.mark.parametrize("skip,expected", [(True, "succeeded"), (False, "failed")])
+def test_CDR9_001_all_fold_failures_follow_the_explicit_skip_policy(skip, expected):
     def measure(payload):
         return reading(payload) if payload["sequence"] == "ACDE" else {"ok": False, "error": "ESM unavailable"}
     out = []
-    cdr.CdrEngine(complete=text_model, measure=measure).run(spec(), out.append, lambda: False)
-    assert out[-1]["status"] == "failed"
+    cdr.CdrEngine(complete=text_model, measure=measure).run(
+        spec(baseline_code=baseline(skip_failed_cycles=skip)), out.append, lambda: False)
+    assert out[-1]["status"] == expected
     assert out[-1]["candidates"] == 0
+    assert out[-1]["bestNodeIndex"] == 0
+    assert sum(e["type"] == "log" and "skipped before population commit" in e["message"] for e in out) == (2 if skip else 1)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_CDR9_002_a_failed_round_preserves_the_seed_and_the_next_round_can_improve(workers):
+    cycle, folds, out = [0], [], []
+    def emit(event):
+        out.append(event)
+        if event["type"] == "log" and "cycle 1 drew" in event["message"]:cycle[0] = 1
+    def complete(prompt):
+        if prompt.startswith("Return plain text"):return "fixture"
+        groups = [[["D", 2, "W"]], [["D", 3, "F"]]] if cycle[0] == 0 else [[["D", 1, "Y"]], [["D", 2, "F"]]]
+        return json.dumps({"mutations": groups})
+    def measure(payload):
+        folds.append(payload["sequence"])
+        if payload["sequence"] in {"AWDE", "ACFE"}:return {"ok": False, "error": "mock fold failed"}
+        return reading(payload, score=0 if payload["sequence"] == "ACDE" else 1)
+    measure.parallel_limit = 4
+    cdr.CdrEngine(complete=complete, measure=measure).run(spec(workers=workers,
+        baseline_code=baseline(parent_selection_strategy="greedy")), emit, lambda: False)
+    assert out[-1]["status"] == "succeeded" and out[-1]["candidates"] == 2
+    assert out[-1]["bestNodeIndex"] in {1, 2}
+    assert folds.count("AWDE") == folds.count("ACFE") == 3
+    assert set(folds[-2:]) == {"YCDE", "AFDE"}
+    expanded = [e for e in out if e["type"] == "expanded"]
+    assert [e["parentIndex"] for e in expanded] == [0, 0]
+    assert [e["score"] for e in expanded] == [1, 1]
+    assert any(e["type"] == "log" and "physical folds=9, committed candidates=2" in e["message"] for e in out)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_CDR9_003_no_valid_measurement_fails_only_after_all_rounds_are_attempted(workers):
+    folds, out = [], []
+    def complete(prompt):
+        if prompt.startswith("Return plain text"):return "fixture"
+        return json.dumps({"mutations": [
+            [["D", 1, "W"], ["D", 2, "W"], ["D", 3, "W"]],
+            [["D", 1, "Y"], ["D", 2, "Y"], ["D", 3, "Y"]],
+        ]})
+    def measure(payload):
+        folds.append(payload["sequence"])
+        return {"ok": False, "error": "mock no score"}
+    measure.parallel_limit = 2
+    cdr.CdrEngine(complete=complete, measure=measure).run(spec(workers=workers), out.append, lambda: False)
+    assert len(folds) == 13
+    assert sum(e["type"] == "log" and "skipped before population commit" in e["message"] for e in out) == 2
+    assert out[-1]["status"] == "failed" and out[-1]["bestNodeIndex"] is None
+    assert not any(e["type"] == "expanded" for e in out)
 
 
 def test_CDR4_003_tool_sequence_coordinates_are_projected_without_changing_structure_ids():

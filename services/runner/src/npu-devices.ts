@@ -526,6 +526,7 @@ export async function collectNpuInventory(options: {
   const context: NpuProbeContext = {
     bwrapPath: options.bwrapPath,
     disableUserns: options.disableUserns,
+    pythonPath: tools.pythonPath,
     npuSmiPath: tools.npuSmiPath,
     procMode: options.procMode,
     toolkitPath: tools.toolkitPath,
