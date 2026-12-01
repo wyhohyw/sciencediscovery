@@ -6,15 +6,19 @@ import json
 import math
 import os
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ...logging_config import get_logger
 from . import prompts
 from .research_tree import ResearchTree
 from .templates import snapshot
+
+log = get_logger('idea_research')
 
 
 def now() -> str:
@@ -29,6 +33,10 @@ class BudgetReached(Exception):
     pass
 
 
+class EmptyAnswer(ValueError):
+    """The model returned no content; the correction asks for the same answer again."""
+
+
 def text(value: Any, name: str, limit: int = 24000) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError(f"{name} must contain 1–{limit} characters")
@@ -36,13 +44,53 @@ def text(value: Any, name: str, limit: int = 24000) -> str:
 
 
 def parse_json(raw: str) -> Any:
-    """The model's JSON, also when it is wrapped in one Markdown code fence as many models do."""
+    """The model's JSON, also when it is wrapped in one Markdown code fence as many models do.
+
+    `strict=False` accepts a raw control character inside a string — the newline a
+    model writes into a multi-line field instead of escaping it as \\n. That is the
+    one deviation a stage cannot recover from: it gets a single correction, and a
+    research that spent its whole budget reaches `propagate` with the longest text.
+    Truncated or non-JSON answers still raise.
+    """
     body = raw.strip() if isinstance(raw, str) else raw
     if isinstance(body, str) and body.startswith('```'):
         first, _, rest = body.partition('\n')
         if rest.rstrip().endswith('```') and first.strip('`').strip().lower() in ('', 'json'):
             body = rest.rstrip()[:-3].strip()
-    return json.loads(body)
+    try:
+        return json.loads(body, strict=False)
+    except json.JSONDecodeError as error:
+        # A model sometimes emits two consecutive JSON objects and `json.loads`
+        # stops with "Extra data: line N column 1". Every trailing chunk has to
+        # parse as JSON for that reading to be accepted; objects are merged, and
+        # anything else re-raises the original error so genuine garbage still fails.
+        # Two rules make the tolerance predictable instead of accidental: at most
+        # eight objects in total are read (a ninth keeps the original error rather
+        # than merging forever), and a key both objects carry keeps the later value
+        # — a list is not concatenated, so a restated field replaces the first one.
+        if 'Extra data' not in str(error):
+            raise
+        decoder = json.JSONDecoder(strict=False)
+        try:
+            value, index = decoder.raw_decode(body)
+            # `raw_decode` reports an offset relative to the slice it was given, so
+            # the next slice starts where that chunk ended inside the whole body.
+            chunks = 1
+            while True:
+                rest = body[index:].lstrip(" \t\r\n,")
+                if not rest:
+                    return value
+                if chunks >= 8:
+                    raise error
+                extra, end = decoder.raw_decode(rest)
+                if not (isinstance(value, dict) and isinstance(extra, dict)):
+                    raise error
+                value = {**value, **extra}
+                index = len(body) - len(rest) + end
+                chunks += 1
+        except json.JSONDecodeError:
+            raise error
+        raise error
 
 
 def validate_result(role: str, value: Any, assessor_roles: set[str]) -> dict:
@@ -99,14 +147,20 @@ class ResearchStore:
                 raise ValueError("Invalid research scope")
         return self.root / project / session / f"{research}.json"
 
-    def save(self, state: dict) -> None:
-        path = self.path(state['projectId'], state['sessionId'], state['id'])
+    def summary_path(self, project: str, session: str, research: str) -> Path:
+        """The list projection's companion file, beside the full document.
+
+        It lives in a subdirectory so the full-document scans (`list`, restart
+        reconciliation) never mistake it for a research.
+        """
+        return self.path(project, session, research).parent / '.summaries' / f'{research}.json'
+
+    def _write(self, path: Path, value: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        state['updatedAt'] = now()
         with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf-8') as out:
             temporary = out.name
             try:
-                json.dump(state, out, ensure_ascii=False, allow_nan=False)
+                json.dump(value, out, ensure_ascii=False, allow_nan=False)
                 out.flush()
                 os.fsync(out.fileno())
             except BaseException:
@@ -118,6 +172,54 @@ class ResearchStore:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def write_summary(self, state: dict) -> None:
+        document = self.path(state['projectId'], state['sessionId'], state['id']).stat()
+        summary = {key: value for key, value in state.items() if key not in ('nodes', 'materials', 'revision')}
+        # The marker ties the projection to the document it was built from. Size and
+        # nanosecond mtime catch a truncated or replaced document without reading it;
+        # this is not a cryptographic digest, so a same-size rewrite with a preserved
+        # timestamp remains a documented residual limit.
+        summary['_document'] = {'size': document.st_size, 'mtimeNs': document.st_mtime_ns}
+        self._write(self.summary_path(state['projectId'], state['sessionId'], state['id']), summary)
+
+    def read_summary(self, project: str, session: str, research: str) -> dict | None:
+        """The projection, only when it is an object whose marker still matches."""
+        full, companion = self.path(project, session, research), self.summary_path(project, session, research)
+        try:
+            document = full.stat()
+            summary = json.loads(companion.read_text(encoding='utf-8'))
+            # Any valid JSON is not necessarily a projection: a truncated or
+            # hand-edited file can be `[]`, `null`, a string or a number. Treat
+            # that as stale/corrupt so `list` falls back to the document.
+            if not isinstance(summary, dict):
+                return None
+            marker = summary.pop('_document', None)
+            if not isinstance(marker, dict) or marker.get('size') != document.st_size or marker.get('mtimeNs') != document.st_mtime_ns:
+                return None
+            return summary
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def summary_is_current(self, project: str, session: str, research: str) -> bool:
+        return self.read_summary(project, session, research) is not None
+
+    def save(self, state: dict) -> None:
+        path = self.path(state['projectId'], state['sessionId'], state['id'])
+        # One durable checkpoint, one revision. A live frame names the revision its
+        # changes were computed from, so the counter has to move with every save
+        # rather than with the tree shape: token counts and activities change too.
+        state['revision'] = int(state.get('revision', 0)) + 1
+        state['updatedAt'] = now()
+        # `list` is polled every few seconds while a research is live. Persist its
+        # projection beside the document so that read never parses or rebuilds the
+        # full tree; an explicit `get` still reads the document and builds the graph.
+        self._write(path, state)
+        try:
+            self.write_summary(state)
+        except Exception as error:  # noqa: BLE001 - the projection is a cache, the document is already durable
+            log.warning('could not write research summary %s/%s/%s: %s',
+                        state['projectId'], state['sessionId'], state['id'], error)
+
         # Publish only after the checkpoint is durable. Each subscriber needs the
         # latest state, not a backlog of full trees while its network is slow.
         for queue in self.listeners.get(state['id'], ()):
@@ -126,11 +228,26 @@ class ResearchStore:
             queue.put_nowait(True)
 
     def read(self, project: str, session: str, research: str) -> dict:
-        return json.loads(self.path(project, session, research).read_text())
+        # The writer stores UTF-8 (see save above); a read that lets the host pick
+        # the codec fails on a Chinese Windows install, where the default is cp936.
+        return json.loads(self.path(project, session, research).read_text(encoding='utf-8'))
 
     def list(self, project: str, session: str) -> list[dict]:
+        """The session's researches as their saved projections.
+
+        The projection excludes `nodes`, `materials` and the tree `revision`; a
+        document written before this companion file existed falls back to one full
+        read and is projected in memory, never rewritten by a read.
+        """
         directory = self.path(project, session, 'unused').parent
-        return sorted((json.loads(p.read_text()) for p in directory.glob('*.json')), key=lambda s: s['createdAt'], reverse=True)
+        records = []
+        for path in directory.glob('*.json'):
+            state = self.read_summary(project, session, path.stem)
+            if state is None:
+                state = json.loads(path.read_text(encoding='utf-8'))
+                state = {key: value for key, value in state.items() if key not in ('nodes', 'materials', 'revision')}
+            records.append(state)
+        return sorted(records, key=lambda s: s['createdAt'], reverse=True)
 
 
 def node(identifier: str, parent: str | None, hypothesis: str, kind: str, depth: int) -> dict:
@@ -139,7 +256,77 @@ def node(identifier: str, parent: str | None, hypothesis: str, kind: str, depth:
                 searchStatus='active', priority=0.0, createdAt=now(), updatedAt=now())
 
 
+def graph_node(n: dict, heavy: bool = True) -> dict:
+    """One node in the shape the read models expose.
+
+    `heavy=False` is the shape a live frame carries: `result` is a serialisation of
+    `stages` the tree view never draws (it duplicates, it does not summarise), and
+    `insightRecords` is the engine's own learning log. Both grow with the research
+    rather than with what changed, so a frame leaves them out; both stay available
+    on an explicit `get`.
+    """
+    view = {**n, 'searchStatus': n.get('searchStatus', 'active'), 'priority': n.get('priority', 0),
+            'attemptCount': n.get('attemptCount', 0), 'artifactRefs': [], 'activeExecutionId': None,
+            'lastExecutionId': None, 'completedResultHandle': None, 'pruneReason': n.get('pruneReason')}
+    if heavy:
+        # Serialised only for an explicit `get`: a frame never builds the string it
+        # would drop, which is the whole point of the lean shape.
+        view['result'] = json.dumps(n['stages'], ensure_ascii=False) if n['stages'] else None
+    else:
+        view.pop('insightRecords', None)
+    return view
+
+
+def node_signature(n: dict) -> tuple:
+    """Everything a frame's node carries, as something cheap to compare.
+
+    A delta frame only serialises a node whose signature moved, so every mutable
+    node field has to be named here: a field this misses is a change no connected
+    client would ever see. A stage object is compared by its own text and score, so
+    a rewritten stage is still a change; stages hold opaque strings, which compare
+    in O(1) when they are the same object and by length first when they are not.
+    """
+    return (n.get('parentId'), n.get('hypothesis'), n.get('kind'), n.get('depth'), n.get('status'),
+            n.get('score'), n.get('insight'), n.get('searchStatus', 'active'), n.get('priority', 0),
+            n.get('pruneReason'), n.get('attemptCount', 0), tuple(n['childrenIds']),
+            tuple((role, value.get('text'), value.get('score')) for role, value in n['stages'].items()),
+            n.get('createdAt'), n.get('updatedAt'),
+            n.get('cycleComplete'), tuple(n.get('propagatedTo', ())), n.get('trimmedDirection'),
+            tuple(n.get('derivedFromCandidateIds', ())), tuple(n.get('addressesInsightIds', ())),
+            n.get('targetedWeakness'), n.get('explorationType'))
+
+
+def graph_edges(nodes: list[dict], only: set[str] | None = None) -> list[dict]:
+    """The tree's child edges, in node order; `only` limits them to the given targets."""
+    return [dict(source=n['parentId'], target=n['id'], type='child', ordinal=i)
+            for i, n in enumerate(nodes) if n['parentId'] and (only is None or n['id'] in only)]
+
+
+def is_permanent_quota(detail: str) -> bool:
+    """True when a 429 body reports exhausted quota/billing, which no wait fixes.
+
+    Provider-agnostic: only the `insufficient_quota` marker is treated as
+    permanent. A plain `rate_limit_exceeded` is transient and stays retriable.
+    """
+    return 'insufficient_quota' in detail.lower()
+
+
+# The budget check sets this aside before one model call. It is a reservation,
+# not a cap: since #1281 the request itself sends no max_tokens.
+OUTPUT_RESERVATION_TOKENS = 32768
+
 class IdeaTreeEngine:
+    # Retry budget for the model transport, shared by 429 and 5xx: one retry
+    # after the first attempt. The protocol-compatibility suite pins exactly
+    # two upstream calls on a persistent provider failure, so enlarging this
+    # needs that suite updated in the same change.
+    MAX_ATTEMPTS = 2
+    # Longest single backoff wait. A provider may ask for more, but the wait
+    # must stay bounded and pause/cancel must stay responsive.
+    MAX_RETRY_AFTER_SECONDS = 60.0
+    # Poll interval while waiting out a retry, so a pause/end lands promptly.
+    RETRY_POLL_SECONDS = 0.25
+
     def __init__(self, state: dict, store: ResearchStore, endpoint: dict, call=None):
         self.state, self.store, self.endpoint = state, store, endpoint
         self.stop_action: str | None = None
@@ -171,30 +358,58 @@ class IdeaTreeEngine:
     def assessors(self):
         return self.state.setdefault('template', snapshot('scientific-hypothesis-general/v1'))['assessors']
 
-    def role_effort(self, role):
-        """The stage's own thinking effort, if one was configured; assessors share `assess`."""
-        stage = 'assess' if role in {item['id'] for item in self.assessors()} else role
-        return self.state['settings'].get('roleThinkingEfforts', {}).get(stage)
+    def retry_delay(self, error: urllib.error.HTTPError, attempt: int) -> float:
+        """Backoff before retrying `attempt` (0-based). Honors the provider's
+        Retry-After delay when it is a plain number of seconds, capped so the
+        wait stays bounded; otherwise the fixed backoff the Agent client uses
+        (500ms, doubling, capped at 4s)."""
+        headers = getattr(error, 'headers', None) or {}
+        try:
+            after = float(headers.get('Retry-After'))
+        except (TypeError, ValueError):
+            after = None
+        if after is not None and math.isfinite(after):
+            return max(0.0, min(after, self.MAX_RETRY_AFTER_SECONDS))
+        return min(4.0, 0.5 * 2 ** attempt)
 
-    def transport(self, system, payload, ceiling, effort=None):
+    def wait_for_retry(self, delay: float) -> None:
+        """Wait out a retry delay in short slices, so pause/cancel lands
+        promptly instead of only after the whole wait."""
+        remaining = delay
+        while remaining > 0:
+            self.check_stop()
+            step = min(self.RETRY_POLL_SECONDS, remaining)
+            time.sleep(step)
+            remaining -= step
+        self.check_stop()
+
+    def transport(self, system, payload):
         # No temperature: some gateways accept only their own value (Kimi: "only 1 is allowed"). See completion.py.
-        fields = dict(messages=[dict(role='system', content=system), dict(role='user', content=json.dumps(payload, ensure_ascii=False))], max_tokens=ceiling)
-        if effort:
-            # The control plane narrows it to a stop the model accepts.
-            fields['reasoning_effort'] = effort
+        # No max_tokens either: the per-call cap was removed (#1281), so the call
+        # leaves that ceiling to the model and the service behind it.
+        # No reasoning_effort either: every stage keeps the model profile's own thinking level.
+        fields = dict(messages=[dict(role='system', content=system), dict(role='user', content=json.dumps(payload, ensure_ascii=False))])
         body = json.dumps(fields).encode()
         request = urllib.request.Request(self.endpoint['url'], data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.endpoint['token']})
-        for attempt in range(2):
+        for attempt in range(self.MAX_ATTEMPTS):
             try:
                 with urllib.request.urlopen(request, timeout=1230) as response:
                     result = json.load(response)
                 usage = result.get('usage')
                 return result['choices'][0]['message']['content'], usage.get('total_tokens') if isinstance(usage, dict) else None
             except urllib.error.HTTPError as error:
-                if error.code >= 500 and attempt == 0:
-                    continue
                 detail = error.read(1000).decode(errors='replace')
-                raise RuntimeError(f"Model HTTP {error.code}: {detail}") from error
+                try:
+                    if error.code == 429 and is_permanent_quota(detail):
+                        raise RuntimeError(f"Model HTTP 429: permanent quota error, not retried: {detail}") from error
+                    if (error.code == 429 or error.code >= 500) and attempt + 1 < self.MAX_ATTEMPTS:
+                        self.wait_for_retry(self.retry_delay(error, attempt))
+                        continue
+                    if error.code == 429:
+                        raise RuntimeError(f"Model HTTP 429: retry budget exhausted after {self.MAX_ATTEMPTS} attempts: {detail}") from error
+                    raise RuntimeError(f"Model HTTP {error.code}: {detail}") from error
+                finally:
+                    error.close()
             except (urllib.error.URLError, TimeoutError):
                 raise
 
@@ -224,9 +439,9 @@ class IdeaTreeEngine:
         system = self.role_prompt(role) + '\nReturn JSON only, matching: ' + shape
         for attempt in range(2):
             self.check_stop()
-            ceiling = self.state['settings']['maxTokensPerCall']
-            # Conservative UTF-8 bound; no tokenizer/model dependency in the state engine.
-            estimate = len((system + json.dumps(payload, ensure_ascii=False)).encode()) + ceiling + 256
+            # Reservation only, not a cap: the request no longer sends max_tokens
+            # (#1281). The bound stays so the total-budget check keeps its shape.
+            estimate = len((system + json.dumps(payload, ensure_ascii=False)).encode()) + OUTPUT_RESERVATION_TOKENS + 256
             async with self.usage_lock:
                 budget = self.state['settings'].get('maxTokens')
                 if budget and self.state['tokens'] + self.state.get('unreportedBudgetEstimate', 0) + self.reserved + estimate > budget:
@@ -238,7 +453,7 @@ class IdeaTreeEngine:
                 if self.call_override:
                     raw, usage = await self.call_override(role, payload)
                 else:
-                    raw, usage = await asyncio.to_thread(self.transport, system, payload, ceiling, self.role_effort(role))
+                    raw, usage = await asyncio.to_thread(self.transport, system, payload)
                 received = True
             finally:
                 async with self.usage_lock:
@@ -253,9 +468,14 @@ class IdeaTreeEngine:
                     self.reserved -= estimate
             self.save()
             self.check_stop()
-            if raw is None or isinstance(raw, str) and not raw.strip():
-                raise ValueError(f'{role}: empty or truncated model output; stage cannot continue')
             try:
+                # An empty answer is a content failure like any other, so it takes the
+                # same single correction and the model is told its previous answer was
+                # empty. Raising here instead used to end a research that one more
+                # call could have saved, because the check sat outside this branch
+                # (#1327). A second empty answer still fails the stage, by name.
+                if raw is None or isinstance(raw, str) and not raw.strip():
+                    raise EmptyAnswer('empty or truncated model output; stage cannot continue')
                 result = validate_result(role, parse_json(raw), {item['id'] for item in self.assessors()})
                 if check:
                     check(result)
@@ -263,7 +483,11 @@ class IdeaTreeEngine:
             except (ValueError, TypeError) as error:
                 if attempt:
                     raise ValueError(f'{role}: invalid model result after one correction: {error}') from error
-                payload = {**payload, 'correction': str(error), 'previousResponse': str(raw)[:4000]}
+                # An empty answer is not a malformed one, so the correction asks for the
+                # same answer again instead of repeating a rejection the model cannot act on.
+                correction = ('empty or truncated model output; answer again with the required JSON'
+                              if isinstance(error, EmptyAnswer) else str(error))
+                payload = {**payload, 'correction': correction, 'previousResponse': str(raw)[:4000] if raw is not None else ''}
         raise AssertionError('unreachable')
 
     def context(self):
@@ -435,10 +659,50 @@ class IdeaTreeEngine:
             raise ValueError('A completed candidate needs a direction for a deeper branch')
         if parent['id'] == 'ROOT' and depth > 1 and not proposal.get('direction'):
             raise ValueError('ROOT proposals need a research direction')
-        path = ([] if (parent_id and parent['kind'] == 'direction') or (parent['id'] == 'ROOT' and depth == 1) else [proposal['direction']]) + proposal.get('refinements', [])
-        if parent['depth'] + len(path) + 1 > depth:
-            raise ValueError('Proposal exceeds maxDepth')
-        return parent, path
+        intended = self.proposal_head(proposal, parent, depth) + proposal.get('refinements', [])
+        # maxDepth is a ceiling, not a target. A proposal that walks a refinement past
+        # it keeps the steps that fit and loses the rest; rejecting it instead ended
+        # the whole research, because a stage gets one correction and a research that
+        # had already spent its budget reaches ideation three rounds deep.
+        return parent, intended[:self.proposal_allowance(parent, depth)]
+
+    def proposal_head(self, proposal, parent, depth):
+        """The direction step a proposal contributes, empty when the parent already is one."""
+        if (proposal.get('parentId') and parent['kind'] == 'direction') or (parent['id'] == 'ROOT' and depth == 1):
+            return []
+        return [proposal['direction']]
+
+    def proposal_allowance(self, parent, depth=None):
+        depth = self.state['settings']['maxDepth'] if depth is None else depth
+        return max(0, depth - parent['depth'] - 1)
+
+    def expansion_constraints(self, parent):
+        """Describe the path budget using the same allowance as insertion's safety trim."""
+        depth = self.state['settings']['maxDepth']
+        direction_required = parent['kind'] == 'candidate' or (parent['id'] == 'ROOT' and depth > 1)
+        path_steps = self.proposal_allowance(parent, depth)
+        direction_steps = len(self.proposal_head(dict(parentId=parent['id'], direction=''), parent, depth))
+        return dict(parentId=parent['id'], remainingDepth=depth - parent['depth'],
+                    maxPathSteps=path_steps, directionRequired=direction_required,
+                    directionNodeAllowed=direction_steps > 0 and path_steps > 0,
+                    maxRefinements=max(0, path_steps - direction_steps))
+
+    def trimmed_direction(self, proposal):
+        """The direction the ceiling removed, or None when every step fit.
+
+        Only a direction the trim actually cut is reported: a direction parent and a
+        ROOT proposal carrying a direction never contribute one to the path, so their
+        value is not "dropped" and must not be recorded.
+        """
+        parent_id = proposal.get('parentId')
+        parent = self.find(parent_id) if parent_id else self.find('ROOT')
+        if parent is None:
+            return None
+        depth = self.state['settings']['maxDepth']
+        intended = self.proposal_head(proposal, parent, depth) + proposal.get('refinements', [])
+        dropped = intended[self.proposal_allowance(parent, depth):]
+        direction = proposal.get('direction')
+        return direction if direction and direction in dropped else None
 
     def is_descendant_of(self, node_id, ancestor_id):
         current = self.find(node_id)
@@ -476,6 +740,11 @@ class IdeaTreeEngine:
 
     async def run(self):
         s = self.state
+        # A run that finds nothing to do (round budget already spent and no pending
+        # batch) performs no stage, so the only reason it can report is the one it came
+        # in with. Capture it before the run clears the field: `start()` keeps that
+        # reason on purpose, and this is the last point that can read it (#1617).
+        previous_reason = s.get('reason')
         s.update(status='running', reason=None)
         self.save()
         try:
@@ -501,7 +770,30 @@ class IdeaTreeEngine:
                             raise ValueError('Proposed parent does not exist')
                         for proposal in ideas['candidates'][:count]:
                             self.validate_proposal(proposal, s['selectedDirectionIds'])
-                    ideas = await self.ask('ideate', {**self.context(), 'template': dict(id=s['template']['id'], label=s['template']['label'], assessors=[item['label'] for item in s['template']['assessors']]), 'nodes': self.overview(selected), 'selectedParentIds': s['selectedDirectionIds'], 'round': s['round'] + 1, 'maximumCandidates': count, 'maxDepth': s['settings']['maxDepth'], 'scoreDirection': s['settings']['scoreDirection']}, check_proposals)
+                    # One unusable proposal must not end the research. The stage gets
+                    # its single correction inside `ask`; if the answer is still
+                    # invalid the round is skipped and the next ideation tries again,
+                    # because the failure mode measured in practice is a single bad
+                    # field (`targetedWeakness`, an over-deep path, trailing JSON) on an
+                    # otherwise healthy run. `round` still advances, so skipping cannot
+                    # loop forever, and the activity record keeps the failure visible.
+                    try:
+                        ideas = await self.ask('ideate', {**self.context(), 'template': dict(id=s['template']['id'], label=s['template']['label'], assessors=[item['label'] for item in s['template']['assessors']]), 'nodes': self.overview(selected), 'selectedParentIds': s['selectedDirectionIds'], 'selectedParentConstraints': [self.expansion_constraints(parent) for parent in selected], 'round': s['round'] + 1, 'maximumCandidates': count, 'maxDepth': s['settings']['maxDepth'], 'scoreDirection': s['settings']['scoreDirection']}, check_proposals)
+                    except ValueError as error:
+                        s['round'] += 1
+                        s['batch'] = []
+                        s['batchCompleted'] = 0
+                        # The skip stays visible in `activities` (the stage records its
+                        # own failure); the research-level `reason` keeps meaning "why
+                        # the run ended", which for a recovered run is still the round
+                        # limit rather than one recovered hiccup.
+                        self.save()
+                        # A research that never produced a candidate still ends as
+                        # `interrupted` with the model's error: skipping is a second
+                        # chance for a healthy run, not a way to finish empty.
+                        if s['round'] >= s['settings']['maxRounds'] and not any(n['kind'] == 'candidate' for n in s['nodes']):
+                            raise
+                        continue
                     batch = []
                     existing = {n['hypothesis'].strip().casefold() for n in s['nodes']}
                     for proposal in ideas['candidates'][:count]:
@@ -524,6 +816,12 @@ class IdeaTreeEngine:
                         candidate = self.add(parent, proposal['hypothesis'], 'candidate')
                         if candidate:
                             candidate.update(derivedFromCandidateIds=proposal.get('basedOnCandidateIds', []), addressesInsightIds=proposal.get('addressesInsightIds', []), targetedWeakness=proposal.get('targetedWeakness'), explorationType=proposal.get('explorationType', 'explore'))
+                            # A parent at the last expandable depth leaves no room for a
+                            # direction node, so the candidate attaches directly under it.
+                            # Keep the direction the model named rather than discarding it.
+                            trimmed = self.trimmed_direction(proposal)
+                            if trimmed:
+                                candidate['trimmedDirection'] = trimmed
                             batch.append(candidate['id'])
                             existing.add(candidate['hypothesis'].strip().casefold())
                     if not batch:
@@ -564,22 +862,79 @@ class IdeaTreeEngine:
                     self.save()
                 s['batch'] = []
                 self.save()
-            s.update(status='completed', phase='complete', reason=s['reason'] or 'Exploration round limit reached')
+            if any(n['kind'] == 'candidate' for n in s['nodes']):
+                s.update(status='completed', phase='complete', reason=s['reason'] or 'Exploration round limit reached')
+            else:
+                # A tree with no candidate is not a success (#1617). This branch is how
+                # a resume of an already-spent round budget used to report `completed`
+                # without running a stage or producing a hypothesis: keep the failure
+                # the research came in with instead of inventing a completion.
+                s.update(status='interrupted',
+                         reason=s['reason'] or previous_reason or 'No candidate was produced; start a new research')
         except Interrupted:
             s.update(status='ended' if self.stop_action == 'end' else 'paused', reason='Ended by user' if self.stop_action == 'end' else 'Paused by user')
         except BudgetReached as error:
-            s.update(status='paused', reason=str(error))
+            # A stop request the user made outranks the budget's own outcome (#1455):
+            # the reservation check can fire before the engine reaches a stop check, so
+            # resolve it exactly as the Interrupted handler does instead of overwriting
+            # the request with a resumable budget state.
+            if self.stop_action:
+                s.update(status='ended' if self.stop_action == 'end' else 'paused',
+                         reason='Ended by user' if self.stop_action == 'end' else 'Paused by user')
+            else:
+                # A spent token budget is its own terminal outcome, not a pause the user can
+                # resume: continuing would hit the same ceiling before doing any work. The
+                # reason keeps the engine's text and, only when the provider reported usage,
+                # the measured used/limit numbers. An unreported budget is admitted instead of
+                # asserting a count we do not have.
+                limit = s['settings'].get('maxTokens')
+                if s.get('usageKnown'):
+                    spent = (f'Used {s["tokens"]} of {limit} tokens' if limit is not None
+                             else f'Used {s["tokens"]} tokens with no configured limit')
+                else:
+                    spent = 'Reported token usage is unavailable'
+                s.update(status='budget_exhausted', reason=f'{error}. {spent}')
         except Exception as error:
             if self.stop_action:
                 s.update(status='ended' if self.stop_action == 'end' else 'paused', reason='Stopped by user')
             else:
                 s.update(status='interrupted', reason=str(error))
         finally:
+            # A settled run has folded its stop request into `status`, so the persisted
+            # mark must not outlive it: a later restart would otherwise read a stale
+            # `pendingStop` as a fresh user request (#1464). A run that did not settle -
+            # a cancelled task during graceful shutdown leaves `running`/`pausing` -
+            # keeps the mark on disk for the next boot's reconciliation to apply.
+            if s.get('status') not in ('running', 'pausing'):
+                s.pop('pendingStop', None)
             self.save()
 
-    def graph(self):
+    @property
+    def revision(self) -> int:
+        return int(self.state.get('revision', 0))
+
+    def graph(self, heavy: bool = True):
+        """The whole tree, as a command answer (`heavy`) or as a frame's first read."""
         s = self.state
-        nodes = []
-        for n in s['nodes']:
-            nodes.append({**n, 'searchStatus': n.get('searchStatus', 'active'), 'priority': n.get('priority', 0), 'attemptCount': n.get('attemptCount', 0), 'artifactRefs': [], 'activeExecutionId': None, 'lastExecutionId': None, 'completedResultHandle': None, 'pruneReason': n.get('pruneReason'), 'result': json.dumps(n['stages'], ensure_ascii=False) if n['stages'] else None})
-        return dict(treeId=s['id'], objective=s['objective'], revision=0, updatedAt=s['updatedAt'], nodes=nodes, edges=[dict(source=n['parentId'], target=n['id'], type='child', ordinal=i) for i, n in enumerate(nodes) if n['parentId']])
+        return dict(treeId=s['id'], objective=s['objective'], revision=self.revision, updatedAt=s['updatedAt'],
+                    nodes=[graph_node(n, heavy) for n in s['nodes']], edges=graph_edges(s['nodes']))
+
+    def graph_frame(self, seen: tuple[int, dict] | None):
+        """The graph part of the next live frame, and the state the next one compares with.
+
+        A new stream (`seen is None`) gets the whole compact tree. After that only the
+        nodes whose signature moved since the previous frame are serialised, and
+        `since` names the revision they moved from, so one frame carries the change
+        instead of the tree. The service keeps the returned cursor per stream: a
+        listener that attaches later starts from the whole tree again.
+        """
+        s = self.state
+        nodes = s['nodes']
+        signatures = {n['id']: node_signature(n) for n in nodes}
+        head = dict(treeId=s['id'], objective=s['objective'], revision=self.revision, updatedAt=s['updatedAt'])
+        if seen is None:
+            return dict(head, full=True, nodes=[graph_node(n, False) for n in nodes],
+                        edges=graph_edges(nodes), removed=[]), (self.revision, signatures)
+        changed = {n['id'] for n in nodes if seen[1].get(n['id']) != signatures[n['id']]}
+        return dict(head, full=False, since=seen[0], nodes=[graph_node(n, False) for n in nodes if n['id'] in changed],
+                    edges=graph_edges(nodes, changed), removed=[i for i in seen[1] if i not in signatures]), (self.revision, signatures)

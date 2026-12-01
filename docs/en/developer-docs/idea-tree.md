@@ -32,8 +32,10 @@ score.
 Pausing does not cancel a model request that has already been sent. The panel first
 shows **Pausing**, then **Paused** after the in-flight response finishes. The in-flight
 call can still incur usage, but it does not start the next stage. Resuming always
-requires an explicit user action. After a process restart, research is **Interrupted**
-and does not resume automatically. Stopping requires confirmation, retains existing
+requires an explicit user action. After a process restart, a research that was still
+running is **Interrupted** and does not resume automatically; a stop the user requested
+before the restart is kept, so an ended research comes back **Ended** (continuing stays
+refused) and a paused one **Paused**. Stopping requires confirmation, retains existing
 results, and cannot be reversed by resuming.
 
 ## Implementation and state
@@ -53,7 +55,10 @@ results, and cannot be reversed by resuming.
 The only persistent state is
 `$SCIENCE_AGENT_DATA_DIR/idea-research/<projectId>/<sessionId>/<researchId>.json` in
 the Python service, saved through atomic replacement. It includes materials, budget,
-nodes, stage results, and usage, but not model credentials. This path does not use
+nodes, stage results, and usage, but not model credentials. A companion projection in
+`<sessionId>/.summaries/<researchId>.json` keeps the list's card fields without nodes or
+materials, so the polled list never parses or rebuilds every tree; an explicit `get`
+still reads the full document and graph. This path does not use
 external revisions, leases, `childDigest`, SHA verification, or result handles. The old
 tree remains viewable through its existing read API. Its write operations return a
 read-only error and its prior execution state is not migrated automatically.
@@ -69,14 +74,16 @@ does not start Lead silently.
 Idea Tree currently uses the session's OpenAI-compatible model through the API's model
 proxy. When the API or model is unavailable, research is saved as interrupted and can
 resume only after those services are available again. Model output must be JSON, with at
-most one correction for each formatting error. Network timeouts are not retried
+most one correction for each formatting error. A transient model rate limit (HTTP 429) is retried once with bounded backoff: the provider's Retry-After delay is honored when the proxy forwards it (capped at 60 seconds), otherwise a short fixed backoff is used. A 429 that reports exhausted quota is not retried, and repeated 429s interrupt the research with a clear reason. Pause or cancel interrupts a backoff wait. Network timeouts are not retried
 automatically. Model requests use the proxy's roughly 20-minute limit.
 
 An optional total-token budget relies on usage reported by the provider. Before a
 request, the service conservatively reserves input and output tokens by UTF-8 byte
-count, so it can pause early. This is not an exact billing limit. When a provider does
-not report usage, the display is unknown and research with a total budget is
-interrupted. Materials and each stage's output have length limits. Ideation carries only
+count, so it can stop before overspending. This is not an exact billing limit. When a
+provider does not report usage, the display is unknown. A research that exhausts the
+budget records the terminal `budget_exhausted` status, keeps the used and limit token
+counts with the reason, and cannot be continued: raise the token limit and start a new
+research. Materials and each stage's output have length limits. Ideation carries only
 direction summaries plus recent and stronger candidates, not the chat history.
 
 Research scores and material recommendations are model assessments. Do not treat them

@@ -25,7 +25,7 @@
  * answer would let a spec pass while the app was calling an endpoint nobody
  * taught the mock about.
  */
-import type { Page, Route } from "@playwright/test";
+import type { Locator, Page, Route } from "@playwright/test";
 
 export const TOKEN = "e2e-token";
 export const TOKEN_STORAGE_KEY = "sciencediscovery-token";
@@ -111,6 +111,11 @@ export interface MockOptions {
   overrides?: Record<string, unknown>;
   projects?: ProjectRecord[];
   sessions?: SessionRecord[];
+  /** The hits `GET /api/search` holds, already in the shape the route answers.
+   *  The mock matches them the way the service does — a hit whose `label` or
+   *  `snippet` contains the query — so a spec can type a word and watch the
+   *  list narrow, and a query nothing matches answers an empty list. */
+  search?: { hasMore?: boolean; results: JsonRecord[]; total?: number };
   artifacts?: unknown[];
   /** One Session's outputs, for the cases where the panel has to draw more
    *  than one group. Takes precedence over `artifacts` for that Session. */
@@ -176,7 +181,25 @@ export interface MockOptions {
   skills?: JsonRecord[];
   jiuwenSwarmSkills?: JsonRecord[];
   skillToggleFailures?: string[];
+  /** Skills the mock's bulk route refuses, by JiuwenSwarm name or skill id.
+   *  The single-switch route uses `skillToggleFailures`; a bulk action reaches
+   *  the same adapter through `PUT /api/jiuwenswarm/skills-batch`, where the
+   *  refusal is one `ok: false` result instead of an HTTP error. */
+  skillBatchFailures?: string[];
   specialists?: JsonRecord[];
+  /** The Reviewer Specialist. `reviews` are the saved verdicts and `tasks` the
+   *  durable audit queue; the settings are the server's system-wide switch and
+   *  each Session's own layer. The desktop never writes the system-wide one —
+   *  its expert is always listed and always on — but it reads it, so a page
+   *  can show a Session whose reviewer another client switched off. A Session
+   *  with no `sessionSettings` entry reads the product default: automatic
+   *  review on, Quick. */
+  reviewer?: {
+    reviews?: JsonRecord[];
+    settings?: JsonRecord;
+    sessionSettings?: Record<string, JsonRecord>;
+    tasks?: JsonRecord[];
+  };
   mcpServers?: JsonRecord[];
   mcpSources?: JsonRecord[];
   timeouts?: Record<string, number>;
@@ -194,6 +217,8 @@ export interface MockOptions {
   connectError?: string;
   /** Make one write fail, for the "the reason stays on screen" cases. */
   fail?: { method: string; path: string | RegExp; status?: number; message?: string };
+  /** Fail the first matching request and then allow the real stateful route. */
+  failOnce?: { method: string; path: string | RegExp; status?: number; message?: string };
   /** Hold one route's answer until `mock.release()`. For a spec that has to
    *  look at the screen while a read it is waiting for is still outstanding —
    *  the write that came before it has already landed, and what the page shows
@@ -234,7 +259,7 @@ export interface MockState {
   connectors: JsonRecord[];
   files: unknown[];
   mcpServers: JsonRecord[];
-  /** The settings row behind 设置 › 科学记忆 and the state read beside it. */
+  /** 设置 › 科学记忆 and the state read beside it. */
   memorySettings: {
     backend: string;
     enabled: boolean;
@@ -243,6 +268,9 @@ export interface MockState {
     neo4jHttp: string;
     neo4jUser: string;
   };
+  /** The mutable graph cards read: a delete removes one record, so the same
+   *  citation opens the card's not-found state afterwards. */
+  memoryHits: JsonRecord[];
   models: ModelRecord[];
   overrides: Record<string, unknown>;
   projectSettings: JsonRecord;
@@ -258,6 +286,14 @@ export interface MockState {
   sandboxNetwork: { allowedDomains: string[]; mode: string };
   sessions: SessionRecord[];
   skills: JsonRecord[];
+  /** The Reviewer Specialist's mutable half: both settings layers, the saved
+   *  reviews, and the audit queue a manual request appends to. */
+  reviewer: {
+    reviews: JsonRecord[];
+    sessionSettings: Record<string, JsonRecord>;
+    settings: JsonRecord;
+    tasks: JsonRecord[];
+  };
   jiuwenSwarmSkills: JsonRecord[];
   specialists: JsonRecord[];
   timeouts: Record<string, number>;
@@ -358,6 +394,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       neo4jUser: "",
       ...(options.memorySettings ?? {}),
     },
+    memoryHits: structuredClone(options.memory?.hits ?? []),
     models: [...(options.models ?? [DEFAULT_MODEL])],
     overrides: { ...options.overrides },
     projectSettings: {
@@ -368,6 +405,12 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
     },
     projects: [...(options.projects ?? [DEFAULT_PROJECT])],
     providers: [],
+    reviewer: {
+      reviews: structuredClone(options.reviewer?.reviews ?? []),
+      sessionSettings: structuredClone(options.reviewer?.sessionSettings ?? {}),
+      settings: structuredClone(options.reviewer?.settings ?? { enabled: true, feedbackPolicy: "record" }),
+      tasks: structuredClone(options.reviewer?.tasks ?? []),
+    },
     runners: structuredClone(options.runners ?? []) as JsonRecord[],
     npuSelections: {},
     sandboxNetwork: structuredClone(options.sandboxNetwork ?? { allowedDomains: [], mode: "open" }),
@@ -395,6 +438,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
   // One gate for the route `hold` names, resolved by the spec through
   // `release`. Everything else answers immediately.
   let released = false;
+  let failOnceUsed = false;
   let resolveHeld: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     resolveHeld = resolve;
@@ -431,6 +475,18 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       ) {
         return json(route, options.fail.status ?? 500, {
           error: options.fail.message ?? "the server refused this write",
+        });
+      }
+
+      if (
+        options.failOnce !== undefined
+        && !failOnceUsed
+        && options.failOnce.method === method
+        && (typeof options.failOnce.path === "string" ? options.failOnce.path === path : options.failOnce.path.test(path))
+      ) {
+        failOnceUsed = true;
+        return json(route, options.failOnce.status ?? 500, {
+          error: options.failOnce.message ?? "the server refused this request once",
         });
       }
 
@@ -548,6 +604,35 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (path === "/api/jiuwenswarm/skills" && method === "GET") {
         return json(route, 200, { backend: "jiuwenswarm", skills: state.jiuwenSwarmSkills });
       }
+      // One write for a whole page, answering one result per target. The two
+      // single-switch routes below are still the paths a row's own switch uses,
+      // so a bulk action cannot silently be proved by a per-skill request.
+      if (path === "/api/jiuwenswarm/skills-batch" && method === "PUT") {
+        const input = JSON.parse(body ?? "{}") as {
+          enabled?: boolean;
+          targets?: Array<{ name?: string; skillId?: string }>;
+        };
+        const enabled = input.enabled === true;
+        const results = (input.targets ?? []).map((target) => {
+          const installed = state.jiuwenSwarmSkills.find((skill) => (
+            target.name === undefined ? skill.skillId === target.skillId : skill.name === target.name
+          ));
+          const name = target.name ?? (installed?.name as string | undefined) ?? target.skillId;
+          const refused = name !== undefined
+            && (options.skillBatchFailures?.includes(name) === true
+              || (target.skillId !== undefined && options.skillBatchFailures?.includes(target.skillId) === true));
+          if (!refused && name !== undefined) {
+            if (installed) installed.enabled = enabled;
+            else if (enabled) state.jiuwenSwarmSkills.push({ skillId: target.skillId ?? name, name, enabled, source: "sciencediscovery", description: "" });
+          }
+          return {
+            ...(target.name === undefined ? {} : { name: target.name }),
+            ...(target.skillId === undefined ? {} : { skillId: target.skillId }),
+            ...(refused ? { error: "Skill switch failed", ok: false } : { ok: true }),
+          };
+        });
+        return json(route, 200, { enabled, results });
+      }
       const namedSkillSwitch = path.match(/^\/api\/jiuwenswarm\/skills\/([^/]+)$/u);
       if (namedSkillSwitch && method === "PUT") {
         const name = decodeURIComponent(namedSkillSwitch[1]!);
@@ -571,6 +656,22 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       if (path === "/api/skills" && method === "GET") {
         return json(route, 200, state.skills);
+      }
+
+      // The expanded card reads the package's own SKILL.md. The list record
+      // carries no body, so the mock composes one from the description: a spec
+      // can then assert that the card really opened the file, rather than only
+      // that it stopped loading.
+      const skillDetail = /^\/api\/skills\/([^/]+)$/.exec(path);
+      if (skillDetail && method === "GET") {
+        const found = state.skills.find((skill) => skill.id === decodeURIComponent(skillDetail[1]!));
+        if (found === undefined) return json(route, 404, { error: "skill not found" });
+        return json(route, 200, {
+          ...found,
+          frontmatter: {},
+          instructions: `# ${String(found.name)}\n\n${String(found.description ?? "")}`,
+          resources: [],
+        });
       }
 
       const projectSettings = /^\/api\/projects\/([^/]+)\/settings$/.exec(path);
@@ -636,17 +737,28 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (path === "/api/mcp/servers" && method === "POST") {
         const input = JSON.parse(body ?? "{}") as JsonRecord;
         const server = {
-          checkedAt: CREATED_AT,
-          durationMs: 4,
-          error: undefined,
           id: `mcp-${state.mcpServers.length + 1}`,
           sourceId: `custom-${state.mcpServers.length + 1}`,
-          status: "ready",
+          status: input.enabled ? "untested" : "disabled",
           tools: [],
           ...input,
         };
         state.mcpServers.push(server);
         return json(route, 201, server);
+      }
+
+      if (path === "/api/mcp/servers/import" && method === "POST") {
+        const spec = JSON.parse(body ?? "{}") as { mcpServers: Record<string, JsonRecord> };
+        const imported = Object.entries(spec.mcpServers).map(([name, input], index) => ({
+          args: [], authMode: "headers", command: "", cwd: "", description: "",
+          env: {}, headers: {}, timeoutSeconds: 60, url: "",
+          ...input,
+          transport: input.transport ?? input.type ?? (input.url ? "http" : "stdio"),
+          id: `mcp-${state.mcpServers.length + index + 1}`, sourceId: `custom-${state.mcpServers.length + index + 1}`,
+          name, enabled: false, status: "disabled", tools: [],
+        }));
+        state.mcpServers.push(...imported);
+        return json(route, 200, imported);
       }
 
       const testMcp = /^\/api\/mcp\/servers\/([^/]+)\/test$/.exec(path);
@@ -657,7 +769,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           server.status = "error";
           server.error = "connection refused";
         } else {
-          server.status = "ready";
+          server.status = server.enabled ? "ready" : "disabled";
           server.error = undefined;
         }
         server.checkedAt = UPDATED_AT;
@@ -669,7 +781,13 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         const index = state.mcpServers.findIndex((entry) => entry.id === mcpServer[1]);
         if (index === -1) return json(route, 404, { error: "mcp server not found" });
         if (method === "PUT") {
-          state.mcpServers[index] = { ...state.mcpServers[index], ...JSON.parse(body ?? "{}") };
+          const patch = JSON.parse(body ?? "{}");
+          const updated = { ...state.mcpServers[index], ...patch };
+          // The product derives readiness from enablement and its latest check.
+          if (typeof patch.enabled === "boolean") {
+            updated.status = !updated.enabled ? "disabled" : updated.error ? "error" : updated.checkedAt ? "ready" : "untested";
+          }
+          state.mcpServers[index] = updated;
           return json(route, 200, state.mcpServers[index]);
         }
         if (method === "DELETE") {
@@ -683,7 +801,19 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       if (path === "/api/timeout-settings" && method === "PUT") {
-        state.timeouts = JSON.parse(body ?? "{}") as Record<string, number>;
+        const next = JSON.parse(body ?? "{}") as Record<string, number>;
+        const idle = next.gatewayIdleTimeoutMs ?? 0;
+        const turn = next.gatewayTurnTimeoutMs ?? 0;
+        // The product's store refuses a finite turn limit below a finite idle
+        // limit (`normalizeTimeoutSettings` in services/api/src/store/settings.ts).
+        // The mock answers like that store, so a page that skips its own check
+        // fails here instead of only in production.
+        if (idle > 0 && turn > 0 && turn < idle) {
+          return json(route, 400, {
+            error: "gatewayTurnTimeoutMs must be greater than or equal to gatewayIdleTimeoutMs when both timeouts are finite",
+          });
+        }
+        state.timeouts = next;
         return json(route, 200, state.timeouts);
       }
 
@@ -694,6 +824,29 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (path === "/api/sandbox-network-settings" && method === "PUT") {
         state.sandboxNetwork = JSON.parse(body ?? "{}") as MockState["sandboxNetwork"];
         return json(route, 200, state.sandboxNetwork);
+      }
+
+      if (path === "/api/search" && method === "GET") {
+        // The route matches names, titles and message bodies; a content hit is
+        // still a Session hit and carries the matching line in `snippet`. The
+        // fixture filters on what the row would show, including that snippet.
+        // It does answer hits for an archived Session and for its artifacts —
+        // the `archived` flag exists for a client that marks them — so a
+        // fixture proving the page's own rule seeds one and watches it disappear.
+        const term = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+        const hits = options.search?.results ?? [];
+        const results = term === ""
+          ? hits
+          : hits.filter((hit) => `${String(hit.label ?? "")}\n${String(hit.snippet ?? "")}`.toLowerCase().includes(term));
+        const limit = Number(url.searchParams.get("limit") ?? 20);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        return json(route, 200, {
+          hasMore: options.search?.hasMore ?? false,
+          limit,
+          offset,
+          results: results.slice(offset, offset + limit),
+          total: options.search?.total ?? results.length,
+        });
       }
 
       if (path === "/api/projects" && method === "GET") {
@@ -734,10 +887,12 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           return json(route, 200, state.sessions.filter((entry) => entry.projectId === projectId));
         }
         if (method === "POST") {
+          const input = JSON.parse(body ?? "{}") as Partial<SessionRecord>;
           const created = makeSession({
+            ...input,
             id: `session-${state.sessions.length + 1}`,
             projectId,
-            title: UNTITLED_TITLE,
+            title: input.title ?? UNTITLED_TITLE,
           });
           state.sessions.push(created);
           return json(route, 201, created);
@@ -765,6 +920,15 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           state.sessions.splice(index, 1);
           return json(route, 200, { deleted: id });
         }
+      }
+
+      // The conversational configuration surface reads this on every session
+      // open, and a failure hides the welcome page behind an error notice
+      // (`App.tsx`, `landing`). An empty list is the normal answer for a
+      // session that has nothing to confirm.
+      const configurationRequests = /^\/api\/sessions\/([^/]+)\/configuration-requests$/.exec(path);
+      if (configurationRequests && method === "GET") {
+        return json(route, 200, { items: [] });
       }
 
       const messages = /^\/api\/sessions\/([^/]+)\/messages$/.exec(path);
@@ -945,13 +1109,30 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       if (path === "/api/memory/query/by-node-type" && method === "POST") {
-        const hits = options.memory?.hits ?? [];
+        const hits = state.memoryHits;
         return json(route, 200, {
           hits,
           total: hits.length,
           truncated: options.memory?.truncated ?? false,
           ...(options.memory?.reason === undefined ? {} : { reason: options.memory.reason }),
         });
+      }
+
+      if (path === "/api/memory/delete/node" && method === "POST") {
+        const input = JSON.parse(body ?? "{}") as {
+          node_id?: string;
+          node_type?: string;
+          session_id?: string;
+        };
+        if (input.node_type !== "Evidence" || typeof input.node_id !== "string") {
+          return json(route, 400, { code: "node_type_not_deletable", error: "node_type must be Evidence" });
+        }
+        const index = state.memoryHits.findIndex((hit) => hit.label === "Evidence"
+          && hit.id === input.node_id
+          && (input.session_id === undefined || hit.sessionId === input.session_id));
+        if (index < 0) return json(route, 404, { code: "node_not_found", error: "Memory node not found" });
+        state.memoryHits.splice(index, 1);
+        return json(route, 200, { status: "healthy", deleted: 1 });
       }
 
       if (path === "/api/memory/query/chain" && method === "POST") {
@@ -1029,9 +1210,117 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       const cancel = /^\/api\/sessions\/([^/]+)\/runs\/([^/]+)\/cancel$/.exec(path);
       if (cancel && method === "POST") return json(route, 200, { cancelled: true });
 
+      /* -- 审查专家 -------------------------------------------------------- */
+
+      if (path === "/api/reviewer-specialist/settings") {
+        if (method === "GET") return json(route, 200, state.reviewer.settings);
+        if (method === "PUT") {
+          // Only the master switch is written; the legacy policy is echoed back
+          // unchanged, which is what the page sends it.
+          const input = JSON.parse(body ?? "{}") as { enabled?: boolean };
+          state.reviewer.settings = {
+            ...state.reviewer.settings,
+            enabled: input.enabled ?? state.reviewer.settings.enabled,
+          };
+          return json(route, 200, state.reviewer.settings);
+        }
+      }
+
+      const reviewerSettings = /^\/api\/sessions\/([^/]+)\/reviewer-specialist\/settings$/.exec(path);
+      if (reviewerSettings) {
+        const id = reviewerSettings[1]!;
+        if (method === "GET") {
+          return json(route, 200, state.reviewer.sessionSettings[id]
+            ?? { automaticReviewEnabled: true, level: "quick" });
+        }
+        if (method === "PUT") {
+          const input = JSON.parse(body ?? "{}") as JsonRecord;
+          state.reviewer.sessionSettings[id] = {
+            automaticReviewEnabled: input.automaticReviewEnabled ?? true,
+            level: input.level ?? "quick",
+          };
+          return json(route, 200, state.reviewer.sessionSettings[id]);
+        }
+      }
+
+      const reviews = /^\/api\/sessions\/([^/]+)\/artifact-reviews$/.exec(path);
+      if (reviews && method === "GET") return json(route, 200, state.reviewer.reviews);
+
+      const auditTasks = /^\/api\/sessions\/([^/]+)\/reviewer-audit-tasks$/.exec(path);
+      if (auditTasks && method === "GET") return json(route, 200, state.reviewer.tasks);
+
+      const requestReview = /^\/api\/sessions\/([^/]+)\/reviewer-specialist\/review$/.exec(path);
+      if (requestReview && method === "POST") {
+        const { messageId } = JSON.parse(body ?? "{}") as { messageId?: string };
+        // The store refuses an existing checkpoint id whose tool call id is not
+        // this manual task's; a re-run that reused the id it was pressed on
+        // answered 400 in production. The fixture says so too, so the specs
+        // cannot keep passing while that bug is back.
+        const target = state.sessions.find((entry) => entry.id === requestReview[1]);
+        if ((target?.messages as JsonRecord[] | undefined)?.some((message) => message.id === messageId)) {
+          return json(route, 400, { error: "Reviewer checkpoint message id is already in use" });
+        }
+        const task: JsonRecord = {
+          artifactVersionIds: [],
+          checkpointMessageId: messageId,
+          createdAt: UPDATED_AT,
+          feedbackPolicy: "record",
+          id: `task-manual-${state.reviewer.tasks.length + 1}`,
+          inputFingerprint: "manual",
+          origin: "manual",
+          // The coordinator reads the Session's level for a manual run too.
+          reviewLevel: state.reviewer.sessionSettings[requestReview[1]!]?.level ?? "quick",
+          sessionId: requestReview[1],
+          status: "queued",
+          // The coordinator's own identity for a manual run: the checkpoint
+          // message id it was given, not the task id.
+          toolCallId: `manual-review:${messageId ?? ""}`,
+        };
+        // The queue answers 202 with the task still queued; the review it
+        // produces arrives on a later read, so the next listing carries a
+        // finished record and the dialog's poll settles.
+        state.reviewer.tasks = [...state.reviewer.tasks, { ...task, finishedAt: UPDATED_AT, status: "completed" }];
+        // The coordinator writes the checkpoint message the request named, so
+        // the transcript the app reads back carries a card under that id.
+        const session = state.sessions.find((entry) => entry.id === requestReview[1]);
+        if (session && messageId !== undefined) {
+          session.messages = [...(session.messages ?? []), {
+            content: "",
+            createdAt: UPDATED_AT,
+            id: messageId,
+            kind: "reviewer_checkpoint",
+            reviewerCheckpoint: { status: "completed", toolCallId: task.toolCallId },
+            role: "assistant",
+          }];
+        }
+        return json(route, 202, { task });
+      }
+
+      const cancelReview = /^\/api\/sessions\/([^/]+)\/reviewer-specialist\/cancel$/.exec(path);
+      if (cancelReview && method === "POST") return json(route, 200, { cancelled: true });
+
       /* -- 远程机器 -------------------------------------------------------- */
 
       if (path === "/api/runners" && method === "GET") return json(route, 200, state.runners);
+
+      if (path === "/api/environment-source-settings" && method === "GET") {
+        return json(route, 200, { condaSource: "upstream", pipSource: "upstream" });
+      }
+      const environmentRead = /^\/api\/runners\/([^/]+)\/(environment-setup|environments|environment-revisions)$/.exec(path);
+      if (environmentRead && method === "GET") {
+        if (!state.runners.some(runner => runner.id === environmentRead[1])) {
+          return json(route, 404, { error: "runner not found" });
+        }
+        if (environmentRead[2] !== "environment-setup") return json(route, 200, []);
+        const component = { action: null, completedAt: null, error: null, message: "Ready", phase: "complete", startedAt: null, state: "ready", updatedAt: "" };
+        return json(route, 200, {
+          state: "ready", phase: "complete", allowedChannels: [], completedAt: null,
+          components: { conda: component, micromamba: component }, error: null,
+          managedProvisioner: true, message: "Ready", networkPolicy: "allowed-channels",
+          provisioner: "micromamba", provisionerVersion: "2", startedAt: null,
+          starterPackages: { python: [], r: [] }, updatedAt: "",
+        });
+      }
 
       if (path === "/api/runners/npu" && method === "GET") {
         // The local machine has no connection status to carry its inventory, so
@@ -1228,4 +1517,21 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
     },
     state,
   };
+}
+
+/**
+ * Presses one of the column's row controls, arriving on the row first.
+ *
+ * The column keeps a row's `+` and `⋯` out of sight until the pointer is on the
+ * row or the row holds focus (`opacity: 0` with `pointer-events: none`).
+ * Playwright hit-tests a click point before it moves the mouse, so a bare
+ * `.click()` is answered by whatever lies under the invisible control — a
+ * Session's clock, or the label the 新建项目 `+` belongs to — and retries until
+ * it times out. Pointing at the row is part of the gesture here rather than a
+ * workaround: it is what a reader does before pressing either control, and the
+ * row that reveals a control is the one that contains it.
+ */
+export async function revealAndClick(page: Page, control: Locator): Promise<void> {
+  await page.locator(".side-row, .side-label-row").filter({ has: control }).first().hover();
+  await control.click();
 }

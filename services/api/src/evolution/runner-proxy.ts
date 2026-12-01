@@ -28,6 +28,7 @@ import type { ExecutionOwner, PermissionEpoch, ShellExecutionRequest } from "@sc
 
 import { readJson } from "../http/body.js";
 import { sendError, sendJson } from "../http/response.js";
+import { decodePathParam } from "../http/path-params.js";
 import { remoteWorkspaceKey } from "../remote-runner.js";
 import { CdrWorkers, CdrWorkerError, type CdrWorkerClient } from "./cdr-workers.js";
 
@@ -177,8 +178,8 @@ export async function handleEvolveRunner(
   );
   const capacity = url.pathname.match(/^\/internal\/evolve-runner\/([^/]+)\/capacity$/);
   if (!match && !capacity) return false;
-  const runId = decodeURIComponent((match ?? capacity)![1]!);
-  const executionId = match?.[2] ? decodeURIComponent(match[2]) : undefined;
+  const runId = decodePathParam((match ?? capacity)![1]!, "runId");
+  const executionId = match?.[2] ? decodePathParam(match[2], "executionId") : undefined;
   const logs = match?.[3] === "logs";
   const cancel = match?.[3] === "cancel";
   const publish = match?.[3] === "publish";

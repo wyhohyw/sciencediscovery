@@ -19,7 +19,7 @@ import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
 import type { ConfigurationLiveActivation, ConfigurationSnapshot } from "./configuration/types.js";
 import { normalizeSpecialistRuntime } from "./specialist-runtime/config.js";
 import type { ConfigurationScope, ConfigurationValues as ScopedConfigurationValues } from "@sciencediscovery/schema";
-import { DEFAULT_MODEL_API_VARIANT, DEFAULT_MODEL_DISCOVERY, effectiveRunnerIds, isEvidenceSessionReadOnly } from "@sciencediscovery/schema";
+import { DEFAULT_MODEL_API_VARIANT, DEFAULT_MODEL_DISCOVERY, effectiveRunnerIds, isEvidenceSessionReadOnly, normalizePermissionDescription, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ExecutionBlocks } from "@sciencediscovery/governance";
 import { createHash, randomUUID } from "node:crypto";
@@ -83,6 +83,7 @@ import type {
   CreateProxyServerRequest,
   IdeaTreeSettings,
   IdeaTreeSettingsDetails,
+  IdeaTreeSettingsOverride,
   McpProxyPolicies,
   MemoryGraphSettings,
   MemoryGraphSettingsDetails,
@@ -105,6 +106,7 @@ import type {
   PermissionAuthorization,
   PermissionAuthorizationSource,
   PermissionDecision,
+  PermissionDescription,
   PermissionEpoch,
   PermissionGrant,
   PermissionGrantScope,
@@ -281,6 +283,7 @@ import {
   resolveIdeaTreeSettings,
   resolveQuotaSettings,
   RUNTIME_SETTINGS_FIELDS,
+  withoutIdeaTreeOverride,
   withoutSkillSelection,
 } from "./store/settings.js";
 import {
@@ -555,6 +558,82 @@ function buildWorkspaceProvenanceIndex(
   return index;
 }
 
+/**
+ * #1300: version numbers are per-Artifact, and both writers used to trust a
+ * single number (`artifact.currentVersion + 1`, or an imported package's own
+ * numbering), so a catalog written by an older build or edited by hand could
+ * hold two versions of one Artifact under the same number and "v3" became
+ * ambiguous in the UI, in by-number lookups and in citations. Normalise on
+ * load: keep the first number in (createdAt, id) order, move each later
+ * collision above the Artifact's highest number, and lift `currentVersion` to
+ * the highest number that actually exists. Groups whose numbers are already
+ * unique are left untouched, and a field that is not a safe integer is treated
+ * as missing so a hand-edited catalog still loads. Returns whether anything
+ * changed.
+ */
+function normalizeArtifactVersionNumbers(
+  artifacts: Map<string, ScientificArtifact>,
+  versions: readonly ScientificArtifactVersion[],
+): boolean {
+  const usableVersionNumber = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  const byArtifactId = new Map<string, ScientificArtifactVersion[]>();
+  for (const version of versions) {
+    const values = byArtifactId.get(version.artifactId) ?? [];
+    values.push(version);
+    byArtifactId.set(version.artifactId, values);
+  }
+  let changed = false;
+  // A pointer that is not a whole number cannot be compared or incremented, and
+  // it would otherwise survive every load and turn the next allocation into NaN.
+  for (const artifact of artifacts.values()) {
+    if (Number.isSafeInteger(artifact.currentVersion) && artifact.currentVersion >= 0) continue;
+    artifact.currentVersion = 0;
+    changed = true;
+  }
+  for (const [artifactId, entries] of byArtifactId) {
+    const numbers = entries.map((entry) => entry.version);
+    const taken = new Set<number>();
+    let highest = 0;
+    for (const number of numbers) {
+      if (!usableVersionNumber(number)) continue;
+      taken.add(number);
+      highest = Math.max(highest, number);
+    }
+    const artifact = artifacts.get(artifactId);
+    const assigned = new Set(taken);
+    if (assigned.size === numbers.length) {
+      if (artifact && highest > artifact.currentVersion) {
+        artifact.currentVersion = highest;
+        changed = true;
+      }
+      continue;
+    }
+    let next = highest + 1;
+    const ordered = entries.toSorted((left, right) => String(left.createdAt ?? "").localeCompare(String(right.createdAt ?? ""))
+      || String(left.id ?? "").localeCompare(String(right.id ?? "")));
+    const seen = new Set<number>();
+    for (const entry of ordered) {
+      const number = entry.version;
+      if (usableVersionNumber(number) && !seen.has(number)) {
+        seen.add(number);
+        continue;
+      }
+      while (seen.has(next) || taken.has(next)) next += 1;
+      entry.version = next;
+      seen.add(next);
+      assigned.add(next);
+      changed = true;
+    }
+    const repairedHighest = Math.max(0, ...assigned);
+    if (artifact && repairedHighest > artifact.currentVersion) {
+      artifact.currentVersion = repairedHighest;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export class SessionStoreHttpError extends Error {
   constructor(message: string, readonly statusCode: 400 | 404 | 409 | 503, readonly code?: string) {
     super(message);
@@ -565,6 +644,24 @@ export class SessionStoreHttpError extends Error {
 export class SessionEvidenceLockedError extends SessionStoreHttpError {
   readonly code = "SESSION_EVIDENCE_LOCKED";
   constructor() { super("导入证据快照为只读，请创建新会话继续研究。", 409); }
+}
+
+/**
+ * Identity of an Artifact's logical workspace path on the desktop targets.
+ *
+ * Windows and macOS compare workspace paths case-insensitively, and macOS also
+ * treats canonically equivalent Unicode as the same file. Artifact names are
+ * stored with their original spelling, so two catalog rows can otherwise alias
+ * one physical path. Lower-then-upper folding is locale-independent, folds the
+ * cases plain `toLowerCase()` misses (Greek final sigma `ς`/`σ`, Turkish
+ * dotless i `ı`/`i`, German sharp s `ß`/`ẞ`/`SS`), and is idempotent: the folded
+ * result folds to itself. NFC keeps canonically equivalent spellings equal
+ * before and after folding. This intentionally uses the case fold as a
+ * conservative conflict test, not only pure letter case: `ß` and `ss` (and
+ * similar case-fold expansions) are refused too because macOS may alias them.
+ */
+export function artifactNameKey(name: string): string {
+  return name.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
 }
 
 export class SessionStore {
@@ -1015,7 +1112,7 @@ export class SessionStore {
     const defaultGlobalSettings = emptyCatalog(this.initialTimeoutSettings, this.initialQuotaSettings).globalSettings;
     const normalizedGlobalSettings = saved.globalSettings === undefined
       ? undefined
-      : withoutSkillSelection(normalizeRuntimeSettings(saved.globalSettings, modelIds, this.skillIds, false, this.connectorIds));
+      : withoutIdeaTreeOverride(withoutSkillSelection(normalizeRuntimeSettings(saved.globalSettings, modelIds, this.skillIds, false, this.connectorIds)));
     const globalSettings = normalizedGlobalSettings === undefined
       ? defaultGlobalSettings
       : normalizedGlobalSettings;
@@ -1120,7 +1217,11 @@ export class SessionStore {
     // (every other field is overwritten by the pinned definition on each load,
     // so pinned upgrades always propagate).
     const specialists = [
-      ...savedSpecialists.filter((specialist) => !specialist.builtIn).map(specialist => ({ ...specialist, runtime: normalizeSpecialistRuntime(specialist.runtime) })),
+      ...savedSpecialists.filter((specialist) => !specialist.builtIn).map(specialist => ({
+        ...specialist,
+        capabilityAccess: specialistCapabilityAccess(specialist),
+        runtime: normalizeSpecialistRuntime(specialist.runtime),
+      })),
       ...BUILTIN_SPECIALISTS.map((builtin) => {
         const existing = savedSpecialists.find((candidate) => candidate.id === builtin.id);
         return existing?.builtIn
@@ -1374,7 +1475,9 @@ export class SessionStore {
         ...(savedVersion.sourcePath ? { sourcePath: savedVersion.sourcePath } : { sourcePath: artifact.logicalName }),
       } satisfies ScientificArtifactVersion];
     });
-    const migratedArtifactCatalog = JSON.stringify(artifacts) !== JSON.stringify(savedArtifacts)
+    const normalizedArtifactVersionNumbers = normalizeArtifactVersionNumbers(artifactsById, artifactVersions);
+    const migratedArtifactCatalog = normalizedArtifactVersionNumbers
+      || JSON.stringify(artifacts) !== JSON.stringify(savedArtifacts)
       || JSON.stringify(artifactVersions) !== JSON.stringify(savedArtifactVersions);
     const savedReviewerSpecialistLevel: unknown = saved.reviewerSpecialistLevel;
     const reviewerSpecialistLevel = savedReviewerSpecialistLevel === "smart"
@@ -2402,6 +2505,7 @@ export class SessionStore {
         else if (field === "defaultApprovalMode") effective.defaultApprovalMode = value as Session["approvalMode"];
         else if (field === "semanticReviewEnabled") effective.semanticReviewEnabled = value as boolean;
         else if (field === "skillSelectionMode") effective.skillSelectionMode = value as SkillSelectionMode;
+        else if (field === "ideaTreeOverride") effective.ideaTreeOverride = { ...effective.ideaTreeOverride, ...value as IdeaTreeSettingsOverride };
         else if (field === "thinkingMode") effective.thinkingMode = value as ModelThinkingMode;
         else if (field === "thinkingEffort" || field === "reviewThinkingEffort") effective[field] = value as ModelThinkingEffort;
         else effective[field] = value as string;
@@ -2458,6 +2562,11 @@ export class SessionStore {
   /** Read-only catalog facts for scoped discovery, without collecting unrelated secrets or version hashes. */
   configurationSkillResources(): { ids: string[]; libraries: SkillLibrary[]; selectionAvailable: boolean } {
     return { ids: [...this.skillIds].sort(), libraries: structuredClone(this.configurationSkillLibrarySource()), selectionAvailable: this.skillSelectionAvailable };
+  }
+
+  /** Installed connector ids, so a Specialist's list can narrow but never grant one. */
+  configurationConnectorResources(): { ids: string[] } {
+    return { ids: [...this.connectorIds].sort() };
   }
 
   private configurationMcpHeaderCredentialSource?: (target: string) => import("./configuration/mcp-header-credential-adapter.js").McpHeaderCredentialSnapshot;
@@ -3347,10 +3456,20 @@ export class SessionStore {
     return this.getMemoryGraphSettings();
   }
 
-  /** Idea Tree system settings. Persisted in the catalog JSON (the settings
-   *  table) and filled from `DEFAULT_IDEA_TREE_SETTINGS` for any missing
-   *  field. The runtime reads these when a user triggers `/idea-tree-team` in a
-   *  Run — there is no per-Session override. */
+  /** The Idea Tree parameters a Session runs with: the global settings with
+   *  that Session's own overrides applied field by field. No override means the
+   *  global value unchanged, which is what every Session had before this. A
+   *  research created in this Session reads this — see `createIdeaResearchClient`. */
+  resolveIdeaTreeSettings(sessionId: string): IdeaTreeSettings {
+    const override = this.resolveRuntimeSettings(sessionId).effective.ideaTreeOverride;
+    const global = this.getIdeaTreeSettings();
+    return override ? { ...global, ...structuredClone(override) } : global;
+  }
+
+  /** Idea Tree system settings: the deployment-wide values. Persisted in the
+   *  catalog JSON (the settings table) and filled from `DEFAULT_IDEA_TREE_SETTINGS`
+   *  for any missing field. A Session may override them; `resolveIdeaTreeSettings`
+   *  is what a research reads. */
   getIdeaTreeSettings(): IdeaTreeSettings {
     return structuredClone(this.catalog.ideaTreeSettings);
   }
@@ -3616,6 +3735,7 @@ export class SessionStore {
       if (source.status !== "blocked" || !source.configurationWait) return structuredClone(source);
       source.status = "queued";
       source.configurationWait = false;
+      source.blockedReason = undefined;
       source.configurationResume = { requestId: input.requestId, decision: current.view.state === "applied" ? "apply" : "dismiss",
         connectorName: current.view.capabilityId === "connector.enable" ? String(current.input.connectorId) : current.view.capabilityId };
       source.configurationNoticeMessageId = `configuration:${input.requestId}`;
@@ -3656,6 +3776,7 @@ export class SessionStore {
         }
         source.status = "queued";
         source.configurationWait = false;
+        source.blockedReason = undefined;
         source.configurationResume = { requestId: proposal.id,
           decision: proposal.state === "applied" ? "apply" : "dismiss", connectorName: proposal.connectorName };
         if (proposal.state === "applied" && choice?.view.protocolVersion !== 3) source.settingsSnapshot.enabledConnectorIds =
@@ -3730,12 +3851,12 @@ export class SessionStore {
       ? this.normalizeSessionOverrides(value, this.assertSessionWritable(scope.id).settingsOverrides)
       : this.normalizeSettings(value);
     if (scope.kind === "global") {
-      this.catalog.globalSettings = withoutSkillSelection(normalized);
+      this.catalog.globalSettings = withoutIdeaTreeOverride(withoutSkillSelection(normalized));
       this.syncSessionCompatibilityForProject();
     } else if (scope.kind === "project") {
       const project = this.getProject(scope.id);
       if (!project) throw new Error("Project not found");
-      project.settingsOverrides = normalized;
+      project.settingsOverrides = withoutIdeaTreeOverride(normalized);
       this.syncSessionCompatibilityForProject(project.id);
     } else {
       const session = this.assertSessionWritable(scope.id);
@@ -4419,7 +4540,7 @@ export class SessionStore {
   async createProject(
     name: string,
     input: RuntimeSettingsOverrides = {},
-    remoteRunnerHostIds: string[] = [],
+    remoteRunnerHostIds?: string[],
     runnerIds?: string[],
     description?: string,
   ): Promise<Project> {
@@ -4466,7 +4587,7 @@ export class SessionStore {
         .filter((project) => project.kind === INBOX_PROJECT_KIND)
         .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt))[0];
       if (existing) return existing;
-      const project = this.buildProject(INBOX_PROJECT_NAME, {}, [], undefined, undefined, INBOX_PROJECT_KIND);
+      const project = this.buildProject(INBOX_PROJECT_NAME, {}, undefined, undefined, undefined, INBOX_PROJECT_KIND);
       // Pushed inside the write, so a failed save cannot leave a Project that
       // every later call returns but the next process start has never heard of.
       await this.saveCatalog(() => this.catalog.projects.push(project));
@@ -4488,14 +4609,18 @@ export class SessionStore {
   private buildProject(
     name: string,
     input: RuntimeSettingsOverrides,
-    remoteRunnerHostIds: string[],
+    remoteRunnerHostIds: string[] | undefined,
     runnerIds?: string[],
     description?: string,
     kind?: Project["kind"],
   ): Project {
-    const settingsOverrides = this.normalizeSettings(withDefaultProjectSkillSettings(input));
-    const allowedRunners = runnerIds === undefined ? undefined : this.validateRunnerIds(runnerIds);
-    const allowedHosts = this.validateProjectRemoteRunnerHosts(allowedRunners?.filter((id) => id !== "local") ?? remoteRunnerHostIds);
+    const settingsOverrides = withoutIdeaTreeOverride(this.normalizeSettings(withDefaultProjectSkillSettings(input)));
+    const legacyHosts = runnerIds === undefined && remoteRunnerHostIds !== undefined
+      ? this.validateProjectRemoteRunnerHosts(remoteRunnerHostIds) : undefined;
+    // Omission follows the live catalog; an explicitly supplied empty legacy list keeps local only.
+    const allowedRunners = runnerIds !== undefined ? this.validateRunnerIds(runnerIds)
+      : legacyHosts?.length === 0 ? ["local"] : undefined;
+    const allowedHosts = allowedRunners?.filter(id => id !== "local") ?? legacyHosts ?? [];
     const trimmedDescription = normalizeProjectDescription(description);
     return {
       createdAt: new Date().toISOString(),
@@ -4542,7 +4667,7 @@ export class SessionStore {
       project.remoteRunnerHostIds = ids.filter((id) => id !== "local");
     } else if (changes.remoteRunnerHostIds !== undefined) {
       const ids = this.validateProjectRemoteRunnerHosts(changes.remoteRunnerHostIds);
-      delete project.runnerIds;
+      project.runnerIds = ["local", ...ids];
       project.remoteRunnerHostIds = ids;
     }
   }
@@ -4567,10 +4692,14 @@ export class SessionStore {
     return selected;
   }
 
+  private registeredRunnerIds(): string[] {
+    return ["local", ...this.catalog.remoteHosts.map(host => host.id)];
+  }
+
   effectiveRunnerIds(sessionId: string): string[] {
     const session = this.getSession(sessionId);
     const project = session && this.getProject(session.projectId);
-    return project && session ? effectiveRunnerIds(project, session) : [];
+    return project && session ? effectiveRunnerIds(project, session, this.registeredRunnerIds()) : [];
   }
 
   /** Selection discovery deliberately avoids the credential-decrypting host description API. */
@@ -4585,8 +4714,8 @@ export class SessionStore {
     const session = this.assertSessionWritable(sessionId);
     const project = this.getProject(session.projectId)!;
     const inherited = session.runnerIds === undefined && session.remoteRunnerHostIds === undefined;
-    return { projectRunnerIds: effectiveRunnerIds(project).sort(), selectionMode: inherited ? "inherit" as const : "selected" as const,
-      runnerIds: inherited ? [] : effectiveRunnerIds(project, session).sort(), effectiveRunnerIds: effectiveRunnerIds(project, session).sort() };
+    return { projectRunnerIds: effectiveRunnerIds(project, undefined, this.registeredRunnerIds()).sort(), selectionMode: inherited ? "inherit" as const : "selected" as const,
+      runnerIds: inherited ? [] : this.effectiveRunnerIds(sessionId).sort(), effectiveRunnerIds: this.effectiveRunnerIds(sessionId).sort() };
   }
 
   applyRunnerConfigurationSync(sessionId: string, scope: ConfigurationScope, selectionMode: "inherit" | "selected", runnerIds: string[]): void {
@@ -4651,7 +4780,7 @@ export class SessionStore {
     if (!session) return [];
     const project = this.getProject(session.projectId);
     if (!project) return [];
-    const selected = effectiveRunnerIds(project, session);
+    const selected = this.effectiveRunnerIds(sessionId);
     return selected
       .flatMap((hostId) => {
         const host = this.getRemoteHost(hostId);
@@ -4697,6 +4826,8 @@ export class SessionStore {
     } = {},
     options: {
       allowUnconfiguredModel?: boolean;
+      /** A new interactive session can only bind an enabled Specialist. */
+      requireEnabledSpecialist?: boolean;
       /** Choose a saved model for a new interactive session when no default is set. */
       selectFallbackModel?: boolean;
       researchSnapshot?: Session["researchSnapshot"];
@@ -4735,8 +4866,12 @@ export class SessionStore {
       throw new Error("The task model must have a saved API token");
     }
     const now = new Date().toISOString();
-    if (governance.specialistId && !this.getSpecialist(governance.specialistId)) {
-      throw new Error("Specialist not found");
+    if (governance.specialistId) {
+      const specialist = this.getSpecialist(governance.specialistId);
+      if (!specialist) throw new Error("Specialist not found");
+      if (options.requireEnabledSpecialist && specialist.enabled === false) {
+        throw new SessionStoreHttpError("Specialist is disabled", 409, "SPECIALIST_DISABLED");
+      }
     }
     const runnerIds = governance.runnerIds === undefined ? undefined : this.validateRunnerIds(governance.runnerIds);
     const remoteRunnerHostIds = runnerIds ? runnerIds.filter((id) => id !== "local")
@@ -4849,7 +4984,18 @@ export class SessionStore {
     const connectorIds = [...new Set(input.connectorIds ?? [])];
     const unavailableConnectors = connectorIds.filter((id) => !this.connectorIds.has(id));
     if (unavailableConnectors.length) throw new Error(`Specialist connectors are unavailable: ${unavailableConnectors.join(", ")}`);
-    return { connectorIds, description, enabledSkillIds, instructions, name, runtime: normalizeSpecialistRuntime(input.runtime) };
+    if (input.capabilityAccess !== undefined && input.capabilityAccess !== "all" && input.capabilityAccess !== "specific") {
+      throw new Error("Specialist capabilityAccess must be all or specific");
+    }
+    const capabilityAccess = specialistCapabilityAccess({ capabilityAccess: input.capabilityAccess, connectorIds, enabledSkillIds });
+    const examples = input.promptExamples === undefined ? [] : input.promptExamples;
+    if (!Array.isArray(examples) || examples.length > 10
+      || examples.some((value) => typeof value !== "string" || value.trim() === "" || value.trim().length > 1000)) {
+      throw new Error("Specialist prompt examples must contain at most 10 nonempty strings of 1-1000 characters");
+    }
+    return { capabilityAccess, connectorIds, description, enabledSkillIds, instructions, name,
+      ...(input.promptExamples === undefined ? {} : { promptExamples: examples.map((value) => value.trim()) }),
+      runtime: normalizeSpecialistRuntime(input.runtime) };
   }
 
   async createSpecialist(input: CreateSpecialistRequest): Promise<Specialist> {
@@ -4867,10 +5013,10 @@ export class SessionStore {
   async updateSpecialist(specialistId: string, input: UpdateSpecialistRequest): Promise<Specialist> {
     const specialist = this.catalog.specialists.find((candidate) => candidate.id === specialistId);
     if (!specialist) throw new Error("Specialist not found");
+    const touchedCoreField = "name" in input || "description" in input || "instructions" in input
+      || "connectorIds" in input || "enabledSkillIds" in input || "capabilityAccess" in input || "runtime" in input || "promptExamples" in input;
     if (specialist.builtIn) {
       // Built-in specialists are read-only except for the on/off `enabled` toggle.
-      const touchedCoreField = "name" in input || "description" in input || "instructions" in input
-        || "connectorIds" in input || "enabledSkillIds" in input || "runtime" in input;
       if (touchedCoreField) {
         throw new Error("Built-in specialists are read-only; only their enabled flag can be toggled");
       }
@@ -4883,12 +5029,23 @@ export class SessionStore {
       await this.saveCatalog();
       return structuredClone(specialist);
     }
+    if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error("enabled must be a boolean");
+    // A flag-only patch must remain usable after an installed skill is removed.
+    // Core edits still validate the complete resulting configuration below.
+    if (!touchedCoreField) {
+      if (input.enabled === undefined) return structuredClone(specialist);
+      specialist.enabled = input.enabled;
+      specialist.updatedAt = new Date().toISOString();
+      await this.saveCatalog();
+      return structuredClone(specialist);
+    }
     const normalized = this.normalizeSpecialistInput({ ...specialist, ...input });
     if (this.catalog.specialists.some((candidate) => candidate.id !== specialistId
       && candidate.name.toLocaleLowerCase() === normalized.name.toLocaleLowerCase())) {
       throw new Error("Specialist name already exists");
     }
     Object.assign(specialist, normalized, { updatedAt: new Date().toISOString() });
+    if (input.enabled !== undefined) specialist.enabled = input.enabled;
     await this.saveCatalog();
     return structuredClone(specialist);
   }
@@ -5109,7 +5266,7 @@ export class SessionStore {
     sessionId: string,
     files: Array<Pick<WorkspaceFile, "modifiedAt" | "path" | "size">>,
     baseline?: ReadonlyMap<string, string>,
-    options: { scanComplete?: boolean } = {},
+    options: { scanComplete?: boolean; onMutation?: () => void } = {},
   ): Promise<Map<string, WorkspaceFileProvenanceSummary>> {
     if (isEvidenceSessionReadOnly(this.getSession(sessionId)) && !this.isResearchRestoring(sessionId)) {
       const summaries = new Map<string, WorkspaceFileProvenanceSummary>();
@@ -5224,7 +5381,12 @@ export class SessionStore {
           revisionId: revision.id,
         });
       }
-      if (changed) await this.saveCatalog();
+      if (changed) {
+        await this.saveCatalog();
+        // A preview must know whether its own scan moved the evidence revision,
+        // so it can avoid a second whole-tree walk for a write it just caused.
+        options.onMutation?.();
+      }
       return summaries;
     });
   }
@@ -5564,11 +5726,63 @@ export class SessionStore {
     return structuredClone(artifact);
   }
 
+  /**
+   * Refuse a name that would create a second Artifact aliasing one physical
+   * workspace path. Exact same-name publishing is allowed: it appends to the
+   * existing chain. Callers that write a file first (upload/user-file routes)
+   * use this before the write so a refusal cannot overwrite existing bytes.
+   */
+  assertArtifactNameAvailable(sessionId: string, logicalName: string): void {
+    const session = this.getSession(sessionId);
+    if (!session) throw new SessionStoreHttpError("Session not found", 404);
+    // createArtifactVersion trims before it stores the name. Do the same here:
+    // a trailing space (which Windows ignores on disk) must not slip past the
+    // route's preflight and only fail after the file was written.
+    const name = logicalName.trim();
+    if (!name) throw new SessionStoreHttpError("Artifact name must not be empty", 400, "ARTIFACT_NAME_INVALID");
+    const collision = this.artifactNameCollision(sessionId, session.projectId, name);
+    if (!collision) return;
+    const current = this.catalog.artifactVersions.find((version) =>
+      version.artifactId === collision.id && version.projectId === session.projectId && version.version === collision.currentVersion)
+      ?? this.catalog.artifactVersions
+        .filter((version) => version.artifactId === collision.id && version.projectId === session.projectId)
+        .reduce<ScientificArtifactVersion | undefined>((newest, version) =>
+          !newest || version.version > newest.version ? version : newest, undefined);
+    const continueAdvice = current
+      ? `To continue that Artifact deliberately, pass artifact_id=${JSON.stringify(collision.id)} and base_version_id=${JSON.stringify(current.id)} (the base makes a stale write fail instead of overwriting).`
+      : `To continue that Artifact deliberately, pass its artifact_id=${JSON.stringify(collision.id)}.`;
+    throw new SessionStoreHttpError(
+      `ARTIFACT_NAME_COLLISION: ${JSON.stringify(name)} and existing Artifact ${collision.id} (${JSON.stringify(collision.name)}) name the same path on a case-insensitive filesystem. `
+      + `Use the existing spelling ${JSON.stringify(collision.name)} to publish a new version. ${continueAdvice}`,
+      409,
+      "ARTIFACT_NAME_COLLISION",
+    );
+  }
+
+  private artifactNameCollision(sessionId: string, projectId: string, logicalName: string): ScientificArtifact | undefined {
+    const key = artifactNameKey(logicalName);
+    return this.catalog.artifacts.find((candidate) =>
+      candidate.projectId === projectId && !candidate.deletedAt
+      && candidate.name !== logicalName
+      && artifactNameKey(candidate.name) === key
+      && this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId));
+  }
+
   getArtifactByName(sessionId: string, name: string): ScientificArtifact | undefined {
     const session = this.getSession(sessionId);
     if (!session) return undefined;
-    const candidates = this.catalog.artifacts.filter((candidate) => candidate.projectId === session.projectId && candidate.name === name && !candidate.deletedAt);
-    const artifact = candidates.find((candidate) => candidate.createdInSessionId === sessionId)
+    const key = artifactNameKey(name);
+    // Names written before the case-insensitive identity guard can still differ
+    // only by case. Resolve them by their shared key so the Artifact stays
+    // readable, but prefer the exact spelling requested (this Session first,
+    // then the shared scope) over this Session's case-only row: a caller asking
+    // for REPORT.md must not receive our report.md when another row spells it
+    // exactly.
+    const candidates = this.catalog.artifacts.filter((candidate) => candidate.projectId === session.projectId
+      && artifactNameKey(candidate.name) === key && !candidate.deletedAt);
+    const artifact = candidates.find((candidate) => candidate.name === name && candidate.createdInSessionId === sessionId)
+      ?? candidates.find((candidate) => candidate.name === name && this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId))
+      ?? candidates.find((candidate) => candidate.createdInSessionId === sessionId)
       ?? candidates.find((candidate) => this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId));
     return artifact ? structuredClone(artifact) : undefined;
   }
@@ -5661,6 +5875,40 @@ export class SessionStore {
     await this.writeArray(this.messagesPath(sessionId), messages);
   }
 
+  /**
+   * #1660/#1300: the newest stored version by number. `artifact.currentVersion`
+   * may lag behind the versions on disk, so it is never the parent of a
+   * continuation.
+   */
+  private newestArtifactVersion(projectId: string, artifactId: string): ScientificArtifactVersion | undefined {
+    return this.catalog.artifactVersions.reduce<ScientificArtifactVersion | undefined>(
+      (newest, candidate) => (candidate.artifactId === artifactId && candidate.projectId === projectId
+        && (!newest || candidate.version > newest.version)) ? candidate : newest,
+      undefined,
+    );
+  }
+
+  /**
+   * #1300: allocation never trusts `artifact.currentVersion`, which can lag
+   * behind the versions on disk, and it never hands out a number that is already
+   * stored for this Artifact.
+   */
+  private nextArtifactVersionNumber(artifact: ScientificArtifact): number {
+    const pointer = Number.isSafeInteger(artifact.currentVersion) && artifact.currentVersion > 0 ? artifact.currentVersion : 0;
+    let highest = 0;
+    const taken = new Set<number>();
+    for (const version of this.catalog.artifactVersions) {
+      if (version.artifactId !== artifact.id) continue;
+      if (typeof version.version === "number" && Number.isSafeInteger(version.version) && version.version > 0) {
+        taken.add(version.version);
+        highest = Math.max(highest, version.version);
+      }
+    }
+    let next = Math.max(highest, pointer) + 1;
+    while (taken.has(next)) next += 1;
+    return next;
+  }
+
   async createArtifactVersion(input: {
     artifactId?: string;
     baseVersionId?: string;
@@ -5683,6 +5931,10 @@ export class SessionStore {
     turnId?: string;
     /** Importers can preserve same-named products as independent Session artifacts. */
     forceNewArtifact?: boolean;
+    /** Caller explicitly wants a new version number even when the bytes match
+     * the newest version (for example an annotation-only republish). Without
+     * it, an explicit publish of an unchanged body is a no-op (#1317). */
+    forceNewVersion?: boolean;
     /** Server restoration only; preallocated identities resolve forward references. */
     restorationIds?: { artifactId: string; versionId: string };
   }): Promise<{ artifact: ScientificArtifact; version: ScientificArtifactVersion }> {
@@ -5728,14 +5980,92 @@ export class SessionStore {
       throw new Error("Artifact dependency must reference a version in the same Project");
     }
     const now = new Date().toISOString();
-    let artifact = explicit ?? (input.forceNewArtifact ? undefined : this.catalog.artifacts.find((candidate) =>
+    const implicitCandidates = explicit || input.forceNewArtifact ? [] : this.catalog.artifacts.filter((candidate) =>
       candidate.projectId === projectId && candidate.name === logicalName && !candidate.deletedAt
       && this.artifactSharesResearchScope(input.sessionId, candidate.createdInSessionId)
-      && (!isEvidenceSessionReadOnly(this.getSession(candidate.createdInSessionId)) || this.isResearchRestoring(candidate.createdInSessionId))));
+      && (!isEvidenceSessionReadOnly(this.getSession(candidate.createdInSessionId)) || this.isResearchRestoring(candidate.createdInSessionId)));
+    // Prefer the Artifact this Session already created, as getArtifactByName
+    // does. Without that order, new_artifact=true could publish a Session's own
+    // product and the next path-only declaration in the same Session would still
+    // resolve to the other Session's older same-named Artifact and be refused.
+    const implicit = implicitCandidates.find((candidate) => candidate.createdInSessionId === input.sessionId)
+      ?? implicitCandidates[0];
+    // A path-only agent declaration used to join any same-named Artifact in the
+    // Project, whichever Session had created it: a fresh conversation's first
+    // product silently became v4 of another conversation's chain, and the
+    // owning Session's product changed underneath it. The chain stays
+    // Project-level, but the join is now a decision: continue deliberately with
+    // the resolved artifact_id plus its current version as base_version_id (so
+    // CAS applies), or ask for a separate Artifact. Without this gate the tool
+    // error could not be answered at all, because artifact_id and
+    // base_version_id must be supplied together. Uploads (and other explicit
+    // non-agent origins) keep their documented Project-chain behaviour: the
+    // user chose that file, and the upload surface has its own conflict policy.
+    if ((input.origin ?? "llm_declared") === "llm_declared"
+      && implicit && implicit.createdInSessionId !== input.sessionId) {
+      // The current version record may be missing from the catalog; fall back to
+      // the newest stored version so the suggested base_version_id is never an
+      // empty string (the tool schema requires at least one character).
+      const current = this.catalog.artifactVersions.find((version) =>
+        version.artifactId === implicit.id && version.projectId === projectId && version.version === implicit.currentVersion)
+        ?? this.catalog.artifactVersions
+          .filter((version) => version.artifactId === implicit.id && version.projectId === projectId)
+          .reduce<ScientificArtifactVersion | undefined>((newest, version) =>
+            !newest || version.version > newest.version ? version : newest, undefined);
+      const continueAdvice = current
+        ? `To continue it deliberately, call declare_artifact with path plus artifact_id=${JSON.stringify(implicit.id)} and base_version_id=${JSON.stringify(current.id)} `
+          + `(the base makes a stale write fail instead of overwriting). `
+        : "";
+      throw new SessionStoreHttpError(
+        `ARTIFACT_SESSION_CONFLICT: ${JSON.stringify(implicit.name)} resolves to Artifact ${implicit.id}, created in another Session `
+        + `(${JSON.stringify(implicit.createdInSessionTitle)}, ${implicit.createdInSessionId}), now at v${implicit.currentVersion}. `
+        + `Appending here would silently continue that Session's version chain. `
+        + continueAdvice
+        + `To publish this work as a new Artifact instead, call declare_artifact with path and new_artifact=true.`,
+        409,
+        "ARTIFACT_SESSION_CONFLICT",
+      );
+    }
+    let artifact = explicit ?? implicit;
+    // A new Artifact may not differ from an existing one only by case (or
+    // canonical Unicode spelling): on Windows/macOS both names resolve to one
+    // workspace file, so materialize_artifact would write them to the same path
+    // and one catalog row would hide the other. This check runs outside
+    // implicitCandidates on purpose: `forceNewArtifact` deliberately skips that
+    // exact-name lookup, and research-package restore uses it too. The same
+    // assertion is used by upload routes before they write a file.
+    if (!artifact) this.assertArtifactNameAvailable(input.sessionId, logicalName);
     if (artifact && artifact.kind !== input.kind) throw new Error("Artifact kind cannot change across versions");
     if (artifact?.origin === "server_generated" && (input.origin ?? "llm_declared") !== "server_generated") {
       throw new Error("Server-generated Artifacts accept new versions only from a server-generated writer");
     }
+    // #1317: an explicit publish of an unchanged body is normal — the model
+    // re-declares a document after a verification pass that changed nothing —
+    // and appending a version makes the picker show two identical numbers while
+    // bumping currentVersion/updatedAt for no content change. Return the newest
+    // version instead; `forceNewVersion` is the caller's explicit opt-out. The
+    // kind and origin guards above still run, and description/title are left
+    // untouched because this is a no-op.
+    // #1660: the comparison runs against the resolved Artifact (`explicit ??
+    // implicit`), not only an explicitly named one. `declare_artifact` passes no
+    // artifact_id, so a path-only re-declaration in the Artifact's own Session
+    // used to append a byte-identical version with no parent. Uploads keep their
+    // documented behaviour: an explicit upload still gets the #1317 no-op, a
+    // path-only upload is not compared (a user uploading a file means it).
+    if (artifact && !input.forceNewVersion && (explicit || (input.origin ?? "llm_declared") === "llm_declared")) {
+      const latest = this.newestArtifactVersion(projectId, artifact.id);
+      if (latest && latest.content.hash === input.content.hash
+        && latest.content.size === input.content.size && latest.mediaType === input.mediaType) {
+        return { artifact: structuredClone(artifact), version: structuredClone(latest) };
+      }
+    }
+    // #1660: a path-only declaration that continues an existing chain records
+    // the newest stored version as its parent, so the version is not a new
+    // first version (`currentVersion` may lag, per #1300). Deliberately NOT an
+    // input dependency: the run did not read that version, and branch copies
+    // derive their `input` (read) edges from inputArtifactVersionIds, so folding
+    // the parent in there would fabricate a read the run never performed.
+    const continuationBase = base ?? (explicit || !artifact ? undefined : this.newestArtifactVersion(projectId, artifact.id));
     if (!artifact) {
       artifact = {
         createdAt: now,
@@ -5759,8 +6089,16 @@ export class SessionStore {
       if (input.description?.trim()) artifact.description = input.description.trim();
       if (input.title?.trim()) artifact.title = input.title.trim();
     }
+    // #1660: the parent this version continues — an explicit base, or the
+    // newest stored version of a path-only continuation — also supplies the chip
+    // references when the caller sends none, exactly as an explicit revision
+    // inherits its base's chips. Without it, a path-only re-declaration that
+    // recorded a parent would still lose the references of the version it
+    // replaced.
+    const referenceSource = base ?? continuationBase;
     const version: ScientificArtifactVersion = {
-      ...(base ? { baseVersionId: base.id, ...(input.publicationId ? { publicationId: input.publicationId } : {}) } : {}),
+      ...(base ? { baseVersionId: base.id, ...(input.publicationId ? { publicationId: input.publicationId } : {}) }
+        : continuationBase ? { baseVersionId: continuationBase.id } : {}),
       artifactId: artifact.id,
       content: structuredClone(input.content),
       createdAt: now,
@@ -5769,11 +6107,12 @@ export class SessionStore {
       inputArtifactVersionIds: dependencies,
       mediaType: input.mediaType,
       projectId,
-      ...((input.references ?? base?.references)?.length ? { references: structuredClone(input.references ?? base!.references!) } : {}),
+      ...((input.references ?? referenceSource?.references)?.length
+        ? { references: structuredClone(input.references ?? referenceSource!.references!) } : {}),
       sessionId: input.sessionId,
       ...(input.sourcePath ? { sourcePath: input.sourcePath } : {}),
       ...(input.turnId ? { turnId: input.turnId } : {}),
-      version: artifact.currentVersion + 1,
+      version: this.nextArtifactVersionNumber(artifact),
     };
     artifact.currentVersion = version.version;
     artifact.updatedAt = now;
@@ -5807,6 +6146,12 @@ export class SessionStore {
     version.baseVersionId = originalBaseVersionId;
     version.createdAt = createdAt;
     if (originalVersion !== undefined && Number.isSafeInteger(originalVersion) && originalVersion > 0) {
+      // #1300: a package exported from a catalog that already held duplicate
+      // numbers would otherwise re-create them here, and the by-number lookup
+      // would then materialise the wrong bytes.
+      // A package's own numbers are preserved: the import integrity check
+      // compares them one by one. `restoreArtifactMetadata` then rejects a
+      // package that gives one Artifact the same number twice (#1300).
       version.version = originalVersion;
       const artifact = this.catalog.artifacts.find((item) => item.id === version.artifactId)!;
       artifact.currentVersion = Math.max(...this.catalog.artifactVersions.filter((item) => item.artifactId === artifact.id).map((item) => item.version));
@@ -6283,7 +6628,10 @@ export class SessionStore {
       "remote_job",
       `remote_job:${host.id}:${input.mode}:${id}`,
       `Run ${input.mode.toUpperCase()} job on ${host.alias}: ${command.slice(0, 180)}`,
-      context,
+      {
+        ...context,
+        description: { command: command.slice(0, 180), hostAlias: host.alias, kind: "remote-job", mode: input.mode },
+      },
     );
     const autoAccepted = permission.allowed;
     const job: RemoteJob = {
@@ -6382,7 +6730,9 @@ export class SessionStore {
     const session = this.getSession(sessionId);
     if (!session) throw new Error("Session not found");
     if (isEvidenceSessionReadOnly(session) && !this.isResearchRestoring(sessionId)) throw new SessionEvidenceLockedError();
-    if (session.archivedAt) throw new Error("Session is archived and read-only");
+    // Typed like the evidence refusal beside it: both are the Session's own
+    // write policy, so every caller answers 409 instead of a generic 500.
+    if (session.archivedAt) throw new SessionStoreHttpError("Session is archived and read-only", 409);
     return session;
   }
 
@@ -6740,6 +7090,7 @@ export class SessionStore {
 
   private createPermissionAuthorization(input: {
     action: PermissionAction;
+    description?: PermissionDescription;
     executionId?: string;
     outcome: "allowed" | "denied";
     permissionEpochId: string;
@@ -6750,10 +7101,12 @@ export class SessionStore {
     source: PermissionAuthorizationSource;
     toolCallId?: string;
   }): PermissionAuthorization {
+    const description = normalizePermissionDescription(input.description);
     return {
       action: input.action,
       approvalMode: input.session.approvalMode,
       createdAt: new Date().toISOString(),
+      ...(description ? { description } : {}),
       ...(input.executionId ? { executionId: input.executionId } : {}),
       id: randomUUID(),
       outcome: input.outcome,
@@ -6811,7 +7164,7 @@ export class SessionStore {
     action: PermissionAction,
     resourceValue: string,
     summaryValue: string,
-    context: { executionId?: string; toolCallId?: string } = {},
+    context: { description?: PermissionDescription; executionId?: string; toolCallId?: string } = {},
   ): Promise<
     { allowed: true; authorization: PermissionAuthorization }
     | { allowed: false; request: PermissionRequest }
@@ -6887,9 +7240,11 @@ export class SessionStore {
       else await this.appendPermissionAuthorizations([authorization]);
       return { allowed: true, authorization: structuredClone(authorization) };
     }
+    const description = normalizePermissionDescription(context.description);
     const request: PermissionRequest = {
       action,
       createdAt: new Date().toISOString(),
+      ...(description ? { description } : {}),
       ...(context.executionId ? { executionId: context.executionId } : {}),
       id: randomUUID(),
       projectId: session.projectId,
@@ -6966,6 +7321,7 @@ export class SessionStore {
       if (grant) resolvedRequest.grantId = grant.id;
       const authorization = this.createPermissionAuthorization({
         action: resolvedRequest.action,
+        ...(resolvedRequest.description ? { description: resolvedRequest.description } : {}),
         ...(resolvedRequest.executionId ? { executionId: resolvedRequest.executionId } : {}),
         outcome: allowed ? "allowed" : "denied",
         permissionEpochId: permissionEpoch.id,
@@ -7066,6 +7422,7 @@ export class SessionStore {
       request.state = "allowed";
       const authorization = this.createPermissionAuthorization({
         action: request.action,
+        ...(request.description ? { description: request.description } : {}),
         ...(request.executionId ? { executionId: request.executionId } : {}),
         outcome: "allowed",
         permissionEpochId: permissionEpoch.id,
@@ -7206,6 +7563,8 @@ export class SessionStore {
   async createSessionRun(input: {
     notificationDelivery?: SessionRun["notificationDelivery"];
     automaticWake?: boolean;
+    wakeAfterRunId?: string;
+    wakeAttempt?: number;
     annotationIds?: string[];
     prompt: string;
     references?: ComposerReference[];
@@ -7226,6 +7585,8 @@ export class SessionStore {
       const run: SessionRun = {
         ...(input.notificationDelivery ? { notificationDelivery: structuredClone(input.notificationDelivery) } : {}),
         ...(input.automaticWake ? { automaticWake: true } : {}),
+        ...(input.wakeAfterRunId ? { wakeAfterRunId: input.wakeAfterRunId } : {}),
+        ...(input.wakeAttempt !== undefined ? { wakeAttempt: input.wakeAttempt } : {}),
         annotationIds: [...new Set(input.annotationIds ?? [])],
         createdAt: new Date().toISOString(),
         id: randomUUID(),
@@ -7267,7 +7628,7 @@ export class SessionStore {
     sessionId: string,
     runId: string,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun> {
     return await this.updateSessionRun(sessionId, runId, { ...details, status });
   }
@@ -7277,7 +7638,7 @@ export class SessionStore {
     runId: string,
     expectedStatus: SessionRunStatus,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun | undefined> {
     if (!this.getSession(sessionId)) throw new Error("Session not found");
     return await this.mutateArray<SessionRun, SessionRun | undefined>(this.sessionRunsPath(sessionId), (runs) => {
@@ -7377,6 +7738,30 @@ export class SessionStore {
       exported.push({ streamId, events: await this.listRunStreamEvents(sessionId, runId, streamId) });
     }
     return exported;
+  }
+
+  /**
+   * How many events `exportRunStreams` would return, without materialising them.
+   *
+   * The `necessary` package profile drops its run streams and only keeps the count
+   * for the receipt (#1365). Reading every event into arrays first made a small
+   * package pay for the whole run history twice; this walks the same streams and
+   * counts their records one line at a time, so the count stays exact while the
+   * events themselves never accumulate.
+   */
+  async countRunStreamEvents(sessionId: string, runId: string, excludeStreamIds?: ReadonlySet<string>): Promise<number> {
+    const names = await readdir(this.runStreamDir(sessionId, runId)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const streams = new Set([MAIN_RUN_STREAM, ...names.filter((name) => name.endsWith(".jsonl")).map((name) => name.slice(0, -6))]);
+    let count = 0;
+    for (const streamId of streams) {
+      if (excludeStreamIds?.has(streamId)) continue;
+      if (streamId === MAIN_RUN_STREAM) count += (await this.readArray<SessionRunEvent>(this.sessionRunEventsPath(sessionId, runId))).length;
+      for await (const _record of this.streamLines(this.runStreamPath(sessionId, runId, streamId))) count++;
+    }
+    return count;
   }
 
   /** Restore archived observations without publishing live events or replaying work. */

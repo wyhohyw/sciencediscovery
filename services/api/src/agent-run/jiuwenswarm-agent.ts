@@ -29,8 +29,8 @@ import { waitForRecording } from "./recording-wait.js";
 import { RunDeadlines } from "./run-deadlines.js";
 import { jiuwenSwarmWebResult } from "./jiuwenswarm-web-settings.js";
 
-import { resolveModelClientPolicy, type streamModelTurn } from "@sciencediscovery/model";
-import { subagentCapableParentRunTimeoutMs } from "@sciencediscovery/specialist";
+import { resolveModelClientPolicy, type ModelUsage, type streamModelTurn } from "@sciencediscovery/model";
+import { BUNDLED_SKILL_IDS, subagentCapableParentRunTimeoutMs } from "@sciencediscovery/specialist";
 
 import {
   composeSystemPrompt,
@@ -90,7 +90,7 @@ export interface JiuwenSwarmAgentConfig {
    */
   skills?: "jiuwenswarm" | "ours";
   /**
-   * Desktop catalog packages require explicit first enable (SCIENCE_AGENT_SKILL_SELECTION=desktop).
+   * Desktop managed catalog packages require explicit first enable (SCIENCE_AGENT_SKILL_SELECTION=desktop).
    * JiuwenSwarm owns the global switches; starting a run never changes them.
    */
   skillSelection?: "desktop";
@@ -185,6 +185,20 @@ const JIUWENSWARM_APPROVAL_RESOURCE: ReadonlyMap<string, string> = new Map([
   ["execution_cancel", "workspace-code"],
 ]);
 
+/**
+ * The arguments the question is about, when its `summary` names the tool and then the call it would make:
+ * `run_shell: rm -rf out`, `mcp__custom-1__to_kelvin: {"celsius": -40}`. The approval card must carry them: for
+ * run_shell the approved resource is the fixed `workspace-code`, so the command exists nowhere else on the request.
+ * A summary that does not name this tool yields no detail instead of a guess.
+ */
+function approvalCallDetail(question: ApprovalQuestion): string | undefined {
+  const toolName = question.toolName?.trim();
+  const summary = question.summary?.trim();
+  if (!toolName || !summary?.startsWith(`${toolName}:`)) return undefined;
+  const detail = summary.slice(toolName.length + 1).trim();
+  return detail || undefined;
+}
+
 /** JiuwenSwarm's own todo tools, left visible to the model unless planning is `update_plan`. */
 export const JIUWENSWARM_TODO_TOOLS = ["todo_create", "todo_modify", "todo_list", "todo_get"] as const;
 
@@ -237,6 +251,7 @@ export function createJiuwenSwarmAgentFactory(config: JiuwenSwarmAgentConfig) {
 
 class JiuwenSwarmAgent implements NativeAgentHandle {
   private readonly listeners = new Set<Listener>();
+  private readonly usage = new UsageReporter(event => this.emit(event));
   private readonly controller = new AbortController();
   private approvalDeliveryError?: Error;
   private executed = false;
@@ -329,7 +344,10 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
           const release = this.beginExternalWait();
           let decision: "allow_once" | "allow_matching" | "deny";
           try {
-            decision = await this.options.requestApproval?.({ resource, summary: `Call repaired MCP tool ${sourceId}/${toolId}`, toolCallId }, signal) ?? "deny";
+            decision = await this.options.requestApproval?.({
+              description: { kind: "mcp-tool", recovered: true, sourceId, toolId },
+              resource, summary: `Call repaired MCP tool ${sourceId}/${toolId}`, toolCallId,
+            }, signal) ?? "deny";
           } finally { release(); }
           signal?.throwIfAborted();
           if (decision === "deny") throw new Error(`MCP recovery approval denied: ${sourceId}/${toolId}`);
@@ -400,6 +418,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
         completed: (turn, history, call) => trajectory.modelCompleted(turn, history, call),
       } : undefined,
       { progress: () => this.markProgress("model:upstream"), beforeTurn: () => this.emit({ type: "turn_start" }),
+        onUsage: usage => this.usage.record(usage),
         // Only the run's own instance has the output-recovery boundary; JiuwenSwarm's sub-agents do not.
         recoversWithheldCalls: !jiuwenSwarmSubagents,
         // A call that leaves out an argument its tool cannot run without is withheld and re-issued
@@ -488,9 +507,11 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     this.enabledSkillIds = new Set(skills.filter((skill) => {
       const existing = installedById.get(skill.id);
       if (existing) return existing.enabled;
-      // Desktop catalog packages enter through explicit enable. Library references
-      // and non-Desktop runs retain first-use import; neither may override a saved disable.
-      return this.config.skillSelection !== "desktop" || skill.importOnRun === true;
+      // Bundled skills default to enabled until JiuwenSwarm has a saved switch.
+      // Managed Desktop packages still require explicit enable; Library references
+      // and non-Desktop runs retain first-use import.
+      return BUNDLED_SKILL_IDS.some((id) => id === skill.id)
+        || this.config.skillSelection !== "desktop" || skill.importOnRun === true;
     }).map((skill) => skill.id));
     return { ...this.options, skills: skills.filter((skill) => this.enabledSkillIds.has(skill.id)) };
   }
@@ -544,10 +565,18 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     // （当前模式默认需确认） > 选择「会话内记住」…") is internal wording that the card would show verbatim.
     const resource = (question.toolName && (JIUWENSWARM_APPROVAL_RESOURCE.get(question.toolName) ?? question.toolName))
       ?? question.resource ?? question.summary ?? "tool call";
+    // What the user is actually approving: the command or arguments the tool would run. `summary` is the only
+    // place JiuwenSwarm puts them, and the structured card replaces that sentence, so keep them as fields.
+    const detail = approvalCallDetail(question);
     // A human can take arbitrarily long to answer; that wait must not itself look "stalled".
     const release = this.beginExternalWait();
     const decided = (ask
-      ? ask({ resource, summary: question.summary ?? question.resource ?? "tool call",
+      ? ask({ description: {
+          ...(detail ? { detail } : {}),
+          kind: "tool-call",
+          ...(question.toolName ? { toolName: question.toolName } : {}),
+        },
+        resource, summary: question.summary ?? question.resource ?? "tool call",
         ...(question.toolCallId ? { toolCallId: question.toolCallId } : {}) }, this.controller.signal)
       : Promise.resolve("deny" as const));
     void decided.catch(() => "deny" as const).then(async (decision) => {
@@ -738,7 +767,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     }
     if (failure !== undefined) throw new Error(failure);
     if (!receivedTerminal) throw new Error("Swarm adapter stream ended without a terminal result");
-    translator.finish();
+    this.usage.finish();
     return finalText;
   }
 }
@@ -921,8 +950,6 @@ class Transcript {
  * bridge reporter, so the Swarm event is their authoritative fallback.
  */
 class EventTranslator {
-  private total: { cacheReadTokens: number | null; cacheWriteTokens: number | null; inputTokens: number; outputTokens: number; reasoningTokens: number | null; totalTokens: number } | undefined;
-
   constructor(
     private readonly emit: Listener,
     private readonly announcements: ToolAnnouncements,
@@ -1013,20 +1040,34 @@ class EventTranslator {
         this.transcript.settled();
         this.emit({ type: "response_settled", responseId: String(event.responseId), turn: Number(event.turn) });
         break;
-      case "model.usage": {
-        const reported = event as unknown as { reasoningTokens?: number | null; usage: { cacheReadTokens?: number | null; cacheWriteTokens?: number | null; inputTokens: number; outputTokens: number; reasoningTokens?: number | null; totalTokens: number } };
-        const usage = { ...reported.usage, reasoningTokens: reported.reasoningTokens ?? reported.usage.reasoningTokens ?? null };
-        this.emit({ type: "model_usage", usage, usageReported: true });
-        this.add(usage);
+      case "model.usage":
+        // Account at the model gateway instead: Swarm fills missing reasoning with zero
+        // and these events repeat calls already recorded there, including native children.
         break;
-      }
       default:
         break;
     }
   }
+}
+
+/** Each platform agent (main or task child) owns its provider-reported usage. */
+class UsageReporter {
+  private total: { cacheReadTokens: number | null; cacheWriteTokens: number | null; inputTokens: number; outputTokens: number; reasoningTokens: number | null; totalTokens: number } | undefined;
+
+  constructor(private readonly emit: Listener) {}
+
+  record(reported: ModelUsage | undefined): void {
+    if (!reported) {
+      this.emit({ type: "model_usage", usageReported: false });
+      return;
+    }
+    const usage = { ...reported, reasoningTokens: reported.reasoningTokens ?? null };
+    this.emit({ type: "model_usage", usage, usageReported: true });
+    this.add(usage);
+  }
 
   /** Sum of the model calls of the run; null stays null unless some call reported a number. */
-  private add(usage: { cacheReadTokens?: number | null; cacheWriteTokens?: number | null; inputTokens: number; outputTokens: number; reasoningTokens?: number | null; totalTokens: number }): void {
+  private add(usage: ModelUsage): void {
     const plus = (a: number | null, b: number | null | undefined) => (b === null || b === undefined ? a : (a ?? 0) + b);
     const total = this.total ?? { cacheReadTokens: null, cacheWriteTokens: null, inputTokens: 0, outputTokens: 0, reasoningTokens: null, totalTokens: 0 };
     // Key order matters: subagent summaries serialise this object into a tool result string.

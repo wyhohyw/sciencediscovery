@@ -32,7 +32,7 @@ import { CONFIGURATION_CONNECTOR_DISCOVERY_INSTRUCTIONS } from "../configuration
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { AgentTool } from "@sciencediscovery/tools";
-import { isEvidenceSessionReadOnly } from "@sciencediscovery/schema";
+import { isEvidenceSessionReadOnly, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { pluginEnabled } from "@sciencediscovery/plugin-sdk";
 import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
 import { versioningAuthorities } from "../agent-run/versioning-authorities.js";
@@ -70,6 +70,7 @@ import type {
   CancelRunResult,
   ChatMessage,
   ComposerReference,
+  DeclareChipEntry,
   MemoryGraphEdgeType,
   MemoryGraphNodeLabel,
   MemoryGraphTraceResult,
@@ -472,6 +473,44 @@ function resolveSubagentSpecialist(store: SessionStore, sessionSpecialistId: str
   return store.getSpecialist(sessionSpecialistId);
 }
 
+/**
+ * The connector and skill sets a Specialist contributes to a Session or child
+ * task. A `specific` Specialist replaces the inherited sets, so selection can
+ * only narrow what is available; `all` keeps the inherited sets and may add
+ * the Specialist's own. Installed and enabled sources are the upper bound in
+ * both cases, which keeps a stale or globally disabled entry unavailable.
+ */
+export function resolveSpecialistCapabilities(
+  specialist: Pick<Specialist, "capabilityAccess" | "connectorIds" | "enabledSkillIds"> | undefined,
+  inherited: { connectorIds: readonly string[]; skillIds: readonly string[] },
+  options: {
+    installedConnectorIds?: ReadonlySet<string>;
+    installedSkillIds?: ReadonlySet<string>;
+    plugins?: Readonly<Record<string, { enabled?: boolean }>>;
+    extraSkillIds?: readonly string[];
+    skillsEnabled?: boolean;
+  } = {},
+): { connectorIds: string[]; skillIds: string[] } {
+  const specificSpecialist = specialist !== undefined && specialistCapabilityAccess(specialist) === "specific"
+    ? specialist
+    : undefined;
+  const connectorIds = specificSpecialist
+    ? specificSpecialist.connectorIds
+    : [...inherited.connectorIds, ...(specialist?.connectorIds ?? [])];
+  const skillIds = specificSpecialist
+    ? specificSpecialist.enabledSkillIds
+    : [...inherited.skillIds, ...(specialist?.enabledSkillIds ?? [])];
+  return {
+    connectorIds: filterEnabledMcpSources([...new Set(connectorIds)].filter((id) => (
+      options.installedConnectorIds === undefined || options.installedConnectorIds.has(id)
+    )), options.plugins),
+    skillIds: options.skillsEnabled === false ? [] : [...new Set([
+      ...skillIds.filter((id) => options.installedSkillIds === undefined || options.installedSkillIds.has(id)),
+      ...(options.extraSkillIds ?? []),
+    ])],
+  };
+}
+
 /** Empty match-response shape with a degradation reason (feature off / unreachable). */
 export function emptyMatch(reason: "memory_graph_disabled" | "memory_graph_unreachable") {
   return { hits: [] as unknown[], total: 0, truncated: false, reason };
@@ -501,6 +540,36 @@ function writeSse(response: ServerResponse, event: RunStreamEvent, sequence?: nu
 
 function workspaceFileFingerprint(file: WorkspaceFile): string {
   return `${file.size}:${file.modifiedAt}`;
+}
+
+/**
+ * The workspace listing a terminal `run.cancelled` / `run.failed` event reports,
+ * or `undefined` when it cannot be read.
+ *
+ * A run stopped before the model's `declare_artifact` call leaves whatever it
+ * wrote in the workspace with no Artifact version, so the reader is handed the
+ * same list `run.completed` carries and decides which file to publish. The
+ * notice is worth having but never worth losing the terminal event over: a
+ * scan that fails omits the field and leaves the reason or the error intact.
+ *
+ * The same bounded listing `run.completed` carries: the first 500 files, not a
+ * full walk. The terminal event is written once per run, but it still sits
+ * inside the Stop request and the scheduler sweep, so a 5,000-file workspace
+ * must not turn one Stop into a 5,000-row event (the desktop would draw them
+ * all). The scan is taken fresh instead of joining the shared in-flight one, so
+ * a file written a moment before Stop is included when it sorts inside that
+ * bound — the same guarantee `run.completed` has. Freshness costs one bounded
+ * walk and one reconcile per terminal event, not an unbounded walk.
+ */
+async function terminalWorkspaceFiles(
+  store: SessionStore,
+  sessionId: string,
+): Promise<WorkspaceFile[] | undefined> {
+  try {
+    return await listWorkspaceFiles(store, sessionId, false, { fresh: true });
+  } catch {
+    return undefined;
+  }
 }
 
 export async function emitWorkspaceChanges(options: {
@@ -557,6 +626,38 @@ export function splitArtifactVersionSuffix(raw: string): { id: string; version: 
 }
 
 /**
+ * Map a `declare_artifact` tool call onto the recorder options that decide
+ * identity, publication idempotency and the version opt-outs.
+ *
+ * #1660: `forceNewVersion` used to be forwarded only when an `artifact_id` was
+ * present. The tool advertises `force_new_version` for either form, but a
+ * path-only declaration has no artifact id, so its opt-out never reached the
+ * store and the #1317 same-bytes no-op could not be overridden from the tool.
+ * `publicationId` stays explicit-only: it deduplicates an editor publish, which
+ * always names the Artifact it republishes.
+ */
+export function artifactDeclarationBindingOptions(input: {
+  artifactId?: string;
+  baseVersionId?: string;
+  forceNewArtifact?: boolean;
+  forceNewVersion?: boolean;
+  toolCallId?: string;
+}, turnId: string): {
+  artifactId?: string;
+  baseVersionId?: string;
+  forceNewArtifact?: boolean;
+  forceNewVersion?: boolean;
+  publicationId?: string;
+} {
+  return {
+    ...(input.artifactId ? { artifactId: input.artifactId, baseVersionId: input.baseVersionId } : {}),
+    ...(input.artifactId && input.toolCallId ? { publicationId: `${turnId}:${input.toolCallId}` } : {}),
+    ...(input.forceNewVersion ? { forceNewVersion: true } : {}),
+    ...(input.forceNewArtifact ? { forceNewArtifact: true } : {}),
+  };
+}
+
+/**
  * Builds the `/evolve-design` capability for one turn, or nothing when the deployment
  * has none.
  *
@@ -589,7 +690,37 @@ export interface EvolveTurnContext {
   sessionId: string;
 }
 
-export function skillAuthoringCommandPrompt(content: string): string | undefined {
+/**
+ * Whether a Session holds a conversation — something a Skill could be distilled
+ * from. Messages are the only evidence here: a cancelled wake run can leave
+ * executions with no message at all, so this does not speak for execution
+ * history.
+ *
+ * Not a plain role test: runtime wake and manual-review notices are stored with a
+ * user or assistant role and a `kind`, so a Session that has only ever been woken
+ * would otherwise look like it had history. `firstUserAuthoredMessage` draws the
+ * same line for the research objective.
+ */
+export function hasConversation(messages: readonly ChatMessage[]): boolean {
+  return messages.some((message) =>
+    (message.role === "user" || message.role === "assistant")
+    && (message.kind === undefined || message.kind === "message"));
+}
+
+/**
+ * The instruction an authoring slash command becomes.
+ *
+ * `hasHistory` is false for a Session with no prior conversation. `/distill-session`
+ * then has nothing to infer, and the unguarded wording ("infer the reusable
+ * workflow from the complete prior Session conversation ... supplied above") sent
+ * the model looking for that conversation with `run_shell` — 28 shell calls, 32
+ * turns and ~89k tokens on an empty Session, with no draft (#1262). The sibling
+ * `/skill-creator` branch already guards its missing description; this mirrors it.
+ */
+export function skillAuthoringCommandPrompt(
+  content: string,
+  options: { hasHistory?: boolean } = {},
+): string | undefined {
   const match = /^\/(skill-creator|distill-session)(?:\s+([\s\S]*))?$/i.exec(content.trim());
   if (!match) return undefined;
   const command = match[1]!.toLowerCase();
@@ -602,6 +733,18 @@ export function skillAuthoringCommandPrompt(content: string): string | undefined
         ? `Workflow description from the user:\n${request}`
         : "No workflow description was supplied. Ask one concise question for the workflow goal, inputs, outputs, and important checks; do not create a generic Skill yet.",
       "When the requirements are sufficient, call create_skill exactly once. The result must remain a pending review draft; tell the user they can open Skills Explorer to inspect the files and diff before confirmation.",
+    ].join("\n\n");
+  }
+  // Nothing to distil: answer, ask for the description, and stay out of the
+  // workspace. `hasHistory` defaults to true so a caller that does not know
+  // behaves as before rather than silently refusing every distill.
+  if (options.hasHistory === false) {
+    return [
+      "The user invoked /distill-session to turn this Session into a reusable Skill, but this Session has no prior "
+        + "conversation to distil.",
+      ...(request ? [`The user's direction:\n${request}`] : []),
+      "Do not call create_skill yet. This Session has nothing to distil, so say so in one short paragraph and ask one concise question for what the Skill should capture: the goal, its inputs and outputs, and the checks that make a result acceptable.",
+      "Do not explore for a conversation that is not there: do not read the workspace, the application data directory, project or session folders, and do not run shell commands to look for earlier work. There is nothing to find, and searching burns the user's tokens.",
     ].join("\n\n");
   }
   return [
@@ -751,6 +894,7 @@ async function executeAgentRun(
       await permission.requirePrivilege({
         action: "host", executionId, resource: host.id, signal,
         summary: `${input.direction} Runner ${host.id}: ${input.paths.join(", ")}`,
+        description: { direction: input.direction, kind: "workspace-sync", paths: input.paths, runnerId: host.id },
       });
       const result = await syncRemoteWorkspace({
         hostId: host.id, input, runnerClient: remoteCompute.runnerClient(host.id),
@@ -839,10 +983,15 @@ async function executeAgentRun(
   }
   const apiToken = store.getModelApiToken(selectedModel.id);
   if (!apiToken && !store.modelAllowsMissingToken(selectedModel)) {
-    throw new ApiStatusError(400, "The selected model does not have a saved API token");
+    throw new ApiStatusError(400, "The selected model does not have a saved API token", "model-credential-missing");
   }
   if (cancelledRuns.has(runId) || requestAbortController.signal.aborted) {
-    await emit({ reason: "Run cancelled", runId, type: "run.cancelled" });
+    await emit({
+      files: await terminalWorkspaceFiles(store, sessionId),
+      reason: "Run cancelled",
+      runId,
+      type: "run.cancelled",
+    });
     activeRunAbortControllers.delete(runId);
     return "cancelled";
   }
@@ -992,7 +1141,11 @@ async function executeAgentRun(
   const promptUserMessage = {
     ...userMessage,
     content: [
-      skillAuthoringCommandPrompt(userMessage.content) ?? messagePromptContent(userMessage),
+      skillAuthoringCommandPrompt(userMessage.content, {
+        // "Prior conversation" is what /distill-session infers from; a Session
+        // holding only runtime notices has none either (#1262).
+        hasHistory: hasConversation(previousMessages),
+      }) ?? messagePromptContent(userMessage),
       ...(pendingManualNotice ? [
         "A manual Reviewer notice is pending. Address its findings in this response by correcting the work or explaining why a finding does not apply, with record evidence.",
         pendingManualNotice.content,
@@ -1002,7 +1155,12 @@ async function executeAgentRun(
   };
   const promptMessages = [...manifestHistory, promptUserMessage];
   if (cancelledRuns.has(runId) || requestAbortController.signal.aborted) {
-    await emit({ reason: "Run cancelled", runId, type: "run.cancelled" });
+    await emit({
+      files: await terminalWorkspaceFiles(store, sessionId),
+      reason: "Run cancelled",
+      runId,
+      type: "run.cancelled",
+    });
     activeRunAbortControllers.delete(runId);
     return "cancelled";
   }
@@ -1023,7 +1181,12 @@ async function executeAgentRun(
     type: "run.started",
   });
   if (cancelledRuns.has(runId) || requestAbortController.signal.aborted) {
-    await emit({ reason: "Run cancelled", runId, type: "run.cancelled" });
+    await emit({
+      files: await terminalWorkspaceFiles(store, sessionId),
+      reason: "Run cancelled",
+      runId,
+      type: "run.cancelled",
+    });
     if (activeSessions.get(sessionId)?.runId === runId) activeSessions.delete(sessionId);
     activeRunAbortControllers.delete(runId);
     return "cancelled";
@@ -1041,6 +1204,16 @@ async function executeAgentRun(
   const claimIds: Array<{ turnId: string; claimId: string }> = [];
   const referenceKey = (reference: ComposerReference): string =>
     `${reference.id}#${reference.version ?? ""}#${reference.label}`;
+  /** A chip_map entry as the report version stores it. The owning Session
+   *  travels with it so the citation card reads a node created in another
+   *  Session where it actually lives. */
+  const chipReference = (alias: string, entry: DeclareChipEntry): ComposerReference => ({
+    id: entry.id,
+    kind: entry.kind,
+    label: alias,
+    ...(entry.sessionId === undefined ? {} : { sessionId: entry.sessionId }),
+    ...(entry.version === undefined ? {} : { version: entry.version }),
+  });
   const pushChipReference = (turnId: string, reference: ComposerReference): void => {
     // Dedup within the buffer: the same alias→node from multiple declare_claim
     // calls in one context should land once on the report, not N times.
@@ -1159,9 +1332,11 @@ async function executeAgentRun(
   const externalWaitByExecution = new Map<string, () => () => void>();
   const approvalsByJiuwenSwarm = Boolean(jiuwenSwarmConfigFromEnv());
   // A call JiuwenSwarm's permission engine stopped, put to the user as one of ours.
-  const requestApproval: NonNullable<WorkspaceAgentOptions["requestApproval"]> = async ({ resource, summary, toolCallId }, signal) => {
+  const requestApproval: NonNullable<WorkspaceAgentOptions["requestApproval"]> = async ({ description, resource, summary, toolCallId }, signal) => {
     // With the run as its execution: an approval given before the run (a preflight) must not answer this question.
-    const check = await store.requestPermission(sessionId, "code", resource, summary, { executionId: runId, ...(toolCallId ? { toolCallId } : {}) });
+    const check = await store.requestPermission(sessionId, "code", resource, summary, {
+      ...(description ? { description } : {}), executionId: runId, ...(toolCallId ? { toolCallId } : {}),
+    });
     if (check.allowed) return "allow_once";
     responseSink.emit({ request: check.request, type: "permission.required" });
     const decided = await waitForPermissionDecision(store, check.request, timeoutSettings.permissionWaitTimeoutMs, signal, { emit, runId, sessionId });
@@ -1248,8 +1423,7 @@ async function executeAgentRun(
       const normalizedInputPath = normalizeWorkspaceRelativePath(workspaceRoot, input.path);
       const sourcePath = sourcePathPrefix ? `${sourcePathPrefix}/${normalizedInputPath}` : normalizedInputPath;
       const result = await provenanceRecorder.declareWorkspaceArtifact({
-        artifactId: input.artifactId, baseVersionId: input.baseVersionId,
-        ...(input.artifactId && input.toolCallId ? { publicationId: `${turnId}:${input.toolCallId}` } : {}),
+        ...artifactDeclarationBindingOptions(input, turnId),
         ...(input.description ? { description: input.description } : {}),
         name: input.name?.trim() || defaultName,
         path: input.path,
@@ -1382,6 +1556,7 @@ async function executeAgentRun(
       permission: requestExecution.permission,
       permissionScopeLabel: "in the Session workspace",
       provenanceRecorder,
+      publishRunEvent: (event) => publishRunEvent(store, sessionId, runId, event),
       runnerClient,
       ...(remoteTargets.length ? { remoteTargets } : {}),
       ...(skillPackagesRoot ? { skillPackagesRoot } : {}),
@@ -1429,6 +1604,7 @@ async function executeAgentRun(
         signal,
         summary: `Publish ${input.proposalIds.length} Skill Library proposal(s) in this Session`,
         toolCallId,
+        description: { kind: "skill-publish", proposalCount: input.proposalIds.length },
       });
       return await skillLibraryCatalog.publishProposals(input.proposalIds);
     },
@@ -1513,12 +1689,7 @@ async function executeAgentRun(
         // Tagged with this run's id so the report this leader declares drains
         // only the leader's claims, not a subagent's.
         for (const [alias, entry] of Object.entries(result.chipMap)) {
-          pushChipReference(
-            runId,
-            entry.version != null
-              ? { id: entry.id, kind: entry.kind, label: alias, version: entry.version }
-              : { id: entry.id, kind: entry.kind, label: alias },
-          );
+          pushChipReference(runId, chipReference(alias, entry));
         }
         pushClaimId(runId, result.claimId);
       }
@@ -1853,12 +2024,18 @@ async function executeAgentRun(
           });
           await emit({ subagent, type: "subagent.updated" });
           const roleSkillId = skillIdForSubagentType(skillCatalog, subagent.input.subagentType);
-          const subagentSkillIds = !pluginEnabled(settingsSnapshot.plugins, "skill") ? [] : [...new Set([
-            ...settingsSnapshot.enabledSkillIds,
-            ...(specialist?.enabledSkillIds ?? []),
-            ...(roleSkillId ? [roleSkillId] : []),
-          ])];
-          const subagentConnectorIds = filterEnabledMcpSources([...new Set([...settingsSnapshot.enabledConnectorIds, ...(specialist?.connectorIds ?? [])])], settingsSnapshot.plugins);
+          const childCapabilities = resolveSpecialistCapabilities(specialist, {
+            connectorIds: settingsSnapshot.enabledConnectorIds,
+            skillIds: settingsSnapshot.enabledSkillIds,
+          }, {
+            extraSkillIds: roleSkillId ? [roleSkillId] : [],
+            installedConnectorIds: new Set(store.configurationConnectorResources().ids),
+            installedSkillIds: new Set(store.configurationSkillResources().ids),
+            plugins: settingsSnapshot.plugins,
+            skillsEnabled: pluginEnabled(settingsSnapshot.plugins, "skill"),
+          });
+          const subagentSkillIds = childCapabilities.skillIds;
+          const subagentConnectorIds = childCapabilities.connectorIds;
           const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
           const subagentSnapshots = scopeRuntimeSkills(skillCatalog.resolve(subagentSkillIds), "subagent");
           const subagentSkillPackagesRoot = subagentSnapshots.length
@@ -1924,8 +2101,10 @@ async function executeAgentRun(
               npuBrokerEnabled: runnerNpuBrokerEnabled(runnerHealth),
               permission: childExecution.permission,
               permissionScopeLabel: `in subagent ${subagent.id}`,
+              permissionSubagentId: subagent.id,
               artifactPathPrefix: handoff.privateWorkspacePath,
               provenanceRecorder,
+              publishRunEvent: (event) => publishRunEvent(store, sessionId, runId, event),
               runnerClient,
               ...(remoteTargets.length ? { remoteTargets: remoteTargets.map((target) => ({
                 ...target, workspaceKey: `${target.workspaceKey}/agents/${subagent.id}`,
@@ -2032,12 +2211,7 @@ async function executeAgentRun(
                   );
                   if (result.status === "ok") {
                     for (const [alias, entry] of Object.entries(result.chipMap)) {
-                      pushChipReference(
-                        childExecution.identity.executionId,
-                        entry.version != null
-                          ? { id: entry.id, kind: entry.kind, label: alias, version: entry.version }
-                          : { id: entry.id, kind: entry.kind, label: alias },
-                      );
+                      pushChipReference(childExecution.identity.executionId, chipReference(alias, entry));
                     }
                     pushClaimId(childExecution.identity.executionId, result.claimId);
                   }
@@ -2070,6 +2244,7 @@ async function executeAgentRun(
                 signal,
                 summary: `Publish ${input.proposalIds.length} Skill Library proposal(s) from subagent ${childExecution.identity.executionId}`,
                 toolCallId,
+                description: { kind: "skill-publish", proposalCount: input.proposalIds.length, subagentId: subagent.id },
               });
               return await skillLibraryCatalog.publishProposals(input.proposalIds);
             },
@@ -2183,6 +2358,7 @@ async function executeAgentRun(
                   action: "direct_code", executionId: subagent.id, signal: childSignal,
                   resource: `specialist-runtime:${subagent.id}:${subagentWorkspaceRoot}`,
                   summary: `Run ${codexRuntime.kind} directly on the API host in ${subagentWorkspaceRoot}. This removes the outer sandbox for this task; platform tools retain their own permissions.`,
+                  description: { kind: "specialist-runtime", runtime: codexRuntime.kind, workspaceRoot: subagentWorkspaceRoot },
                 }); },
                 configure: async runtime => {
                   subagent = { ...subagent, runtimeOptions: runtime, timeoutSeconds: runtime.timeoutSeconds ?? subagent.timeoutSeconds };
@@ -2480,6 +2656,9 @@ async function executeAgentRun(
       });
     }
     if (event.type === "turn_truncated") turnTruncated = true;
+    if (event.type === "turn_continued") {
+      void publish({ type: "turn.continued", ...(event.stalled ? { stalled: true } : {}) });
+    }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       assistantText += event.assistantMessageEvent.delta;
       void publish({
@@ -2738,7 +2917,12 @@ async function executeAgentRun(
         }
       }
       await flushWorkspaceRefresh();
-      await emit({ reason: "Run cancelled", runId, type: "run.cancelled" });
+      await emit({
+        files: await terminalWorkspaceFiles(store, sessionId),
+        reason: "Run cancelled",
+        runId,
+        type: "run.cancelled",
+      });
       return "cancelled";
     }
     runLog.error("run_execution_failed", {
@@ -2789,6 +2973,7 @@ async function executeAgentRun(
     await emit({
       error: runFailureMessage(error),
       errorCode: classifyRunFailure(error),
+      files: await terminalWorkspaceFiles(store, sessionId),
       type: "run.failed",
     });
     // Persisted here as well as emitted: this exit *returns* "failed" instead
@@ -2877,7 +3062,12 @@ export async function cancelQueuedRunBeforeExecution(
   });
   if (!cancelled) return undefined;
   runLog.info("run_cancelled", { reason: "cancelled_before_execution", runId, sessionId });
-  await publishRunEvent(store, sessionId, runId, { reason: "Run cancelled before execution", runId, type: "run.cancelled" });
+  await publishRunEvent(store, sessionId, runId, {
+    files: await terminalWorkspaceFiles(store, sessionId),
+    reason: "Run cancelled before execution",
+    runId,
+    type: "run.cancelled",
+  });
   await publishRunEvent(store, sessionId, runId, { reason: "Run cancelled before execution", run: cancelled, status: "cancelled", type: "run.status" });
   return cancelled;
 }
@@ -2907,10 +3097,16 @@ export async function cancelCurrentSessionRun(
   if (controller) controller.abort();
   else if (active.status === "blocked" && active.configurationWait) {
     const cancelled = await store.updateSessionRunStatusIfCurrent(sessionId, active.id, "blocked", "cancelled", {
+      blockedReason: undefined,
       finishedAt: new Date().toISOString(),
     });
     if (cancelled) {
-      await publishRunEvent(store, sessionId, active.id, { reason: "Configuration wait cancelled", runId: active.id, type: "run.cancelled" });
+      await publishRunEvent(store, sessionId, active.id, {
+        files: await terminalWorkspaceFiles(store, sessionId),
+        reason: "Configuration wait cancelled",
+        runId: active.id,
+        type: "run.cancelled",
+      });
       await publishRunEvent(store, sessionId, active.id, { reason: "Configuration wait cancelled", run: cancelled, status: "cancelled", type: "run.status" });
     }
   }
@@ -3308,15 +3504,31 @@ function refineSessionTitleInBackground(
     });
 }
 
-export function computeSettingsSnapshot(store: SessionStore, sessionId: string): EffectiveRuntimeSettings {
+export function computeSettingsSnapshot(store: SessionStore, sessionId: string): SessionRun["settingsSnapshot"] {
   const session = store.assertSessionWritable(sessionId);
   const sessionSpecialist = store.getSpecialist(session.specialistId);
   const resolved = store.resolveRuntimeSettings(sessionId).effective;
-  const snapshot: EffectiveRuntimeSettings = {
+  const capabilities = resolveSpecialistCapabilities(sessionSpecialist, {
+    connectorIds: resolved.enabledConnectorIds,
+    skillIds: resolved.enabledSkillIds,
+  }, {
+    installedConnectorIds: new Set(store.configurationConnectorResources().ids),
+    installedSkillIds: new Set(store.configurationSkillResources().ids),
+    plugins: resolved.plugins,
+    skillsEnabled: pluginEnabled(resolved.plugins, "skill"),
+  });
+  const snapshot: SessionRun["settingsSnapshot"] = {
     ...structuredClone(resolved),
-    enabledConnectorIds: [...new Set([...resolved.enabledConnectorIds, ...(sessionSpecialist?.connectorIds ?? [])])],
-    enabledSkillIds: [...new Set([...resolved.enabledSkillIds, ...(sessionSpecialist?.enabledSkillIds ?? [])])],
+    enabledConnectorIds: capabilities.connectorIds,
+    enabledSkillIds: capabilities.skillIds,
   };
+  // A specific Specialist's skill set is its own list. Pinned libraries are a
+  // separate Session-level way to recall skills, so they cannot remain in the
+  // snapshot or an empty specific selection would still receive their skills.
+  // Explicit per-message `skillLibraryRefs` are resolved later from the request.
+  if (sessionSpecialist !== undefined && specialistCapabilityAccess(sessionSpecialist) === "specific") {
+    snapshot.enabledSkillLibraries = [];
+  }
   if (!pluginEnabled(snapshot.plugins, "skill")) { snapshot.enabledSkillIds = []; snapshot.enabledSkillLibraries = []; }
   snapshot.enabledConnectorIds = filterEnabledMcpSources(snapshot.enabledConnectorIds, snapshot.plugins);
   const model = store.getModel(snapshot.modelId);
@@ -3574,6 +3786,26 @@ export async function createSkillEvolutionRun(
   }, ideaTreeRepository);
 }
 
+/** The reason recovery writes when the API process itself ended a run. It is
+ * the run-data marker that separates a restart interruption from the other
+ * paths that also persist `interrupted`. */
+export const RECOVERY_INTERRUPTION_REASON = "API process exited before this run reached a terminal state";
+
+/** `interrupted` is not restart-only: a turn that answered and waits for a
+ * configuration decision is persisted that way, and so is a run cut short by a
+ * storage failure. Only recovery's restart interruption continues the wake
+ * chain, and only when the turn reported neither an answer nor a pending
+ * configuration request. */
+function interruptionResume(store: SessionStore, sessionId: string, latest: SessionRun | undefined) {
+  if (latest?.status !== "interrupted" || latest.error !== RECOVERY_INTERRUPTION_REASON
+    || latest.assistantMessageId) return undefined;
+  const waitingForConfiguration = latest.configurationWait === true
+    || listConfigurationInteractions(store, sessionId).some((request) =>
+      request.runId === latest.id && CONFIGURATION_PENDING_STATES.has(request.state));
+  if (waitingForConfiguration) return undefined;
+  return { attempt: (latest.wakeAttempt ?? 1) + 1, runId: latest.id };
+}
+
 export async function createNotificationRun(store: SessionStore, skillLibraryCatalog: SkillLibraryCatalog, batch: NotificationBatch): Promise<SessionRun | undefined> {
   if (!store.notifications.deliveryAllowed(batch)) throw new Error("Notification delivery stopped");
   let settingsSnapshot: EffectiveRuntimeSettings;
@@ -3587,8 +3819,15 @@ export async function createNotificationRun(store: SessionStore, skillLibraryCat
   }
   const skillLibraryRefs = await skillLibraryCatalog.resolveEnabledRefs(settingsSnapshot.enabledSkillLibraries);
   if (!store.notifications.deliveryAllowed(batch)) throw new Error("Notification delivery stopped");
-  return store.createSessionRun({ sessionId: batch.sessionId, prompt: notificationPrompt(batch),
-    settingsSnapshot, skillLibraryRefs, notificationDelivery: batch, automaticWake: true });
+  // The notification inbox only wakes an idle Session. When the last turn was
+  // genuinely interrupted before reporting anything, this wake follows it: link
+  // the two runs so the transcript can explain the second run, and narrow the
+  // turn to reporting the interruption instead of replaying the unfinished task.
+  const latest = batch.agentId === "main" ? (await store.listSessionRuns(batch.sessionId)).at(-1) : undefined;
+  const resume = interruptionResume(store, batch.sessionId, latest);
+  return store.createSessionRun({ sessionId: batch.sessionId, prompt: notificationPrompt(batch, resume),
+    settingsSnapshot, skillLibraryRefs, notificationDelivery: batch, automaticWake: true,
+    ...(resume ? { wakeAttempt: resume.attempt, wakeAfterRunId: resume.runId } : {}) });
 }
 
 export function scheduleSessionRuns(
@@ -3684,7 +3923,10 @@ export function scheduleSessionRuns(
         const startedAt = new Date().toISOString();
         const requestAbortController = new AbortController();
         activeRunAbortControllers.set(next.id, requestAbortController);
-        const started = await store.updateSessionRunStatusIfCurrent(sessionId, next.id, "queued", "running", { startedAt });
+        const started = await store.updateSessionRunStatusIfCurrent(sessionId, next.id, "queued", "running", {
+          blockedReason: undefined,
+          startedAt,
+        });
         if (!started) {
           activeRunAbortControllers.delete(next.id);
           currentRun = undefined;
@@ -3709,10 +3951,23 @@ export function scheduleSessionRuns(
           const deliver = Boolean(delivery);
           if (next.automaticWake && !deliver) {
             status = "cancelled";
+            // A wake whose delivery is already gone is cancelled before the
+            // model runs. It is still a cancel exit, so it reports its (empty,
+            // or pre-existing) workspace listing like every other one; the
+            // finally block then publishes the terminal status.
+            await emit({
+              files: await terminalWorkspaceFiles(store, sessionId),
+              reason: "Automatic wake cancelled",
+              runId: next.id,
+              type: "run.cancelled",
+            });
             continue;
           }
           // Context was persisted with the queued run; Stop can still abort the active controller.
           if (delivery) store.notifications.acknowledge(delivery);
+          const resume = next.automaticWake && next.wakeAfterRunId && next.wakeAttempt
+            ? { attempt: next.wakeAttempt, runId: next.wakeAfterRunId }
+            : undefined;
           status = await executeAgentRun(
             store,
             runnerClient,
@@ -3747,7 +4002,7 @@ export function scheduleSessionRuns(
             memoryGraphClient,
             evolve,
             delivery && delivery.agentId !== "main" ? delivery : undefined,
-            delivery ? runtimeNotice(delivery, store.shellExecutions.list(delivery))
+            delivery ? runtimeNotice(delivery, store.shellExecutions.list(delivery), resume)
               : next.configurationResume ? {
                 executions: 0, timers: 0,
                 prompt: nativeConfigurationDecisionPrompt(store, sessionId, next),
@@ -3761,16 +4016,25 @@ export function scheduleSessionRuns(
         } catch (reason) {
           error = runFailureMessage(reason);
           status = cancelledRuns.has(next.id) ? "cancelled" : "failed";
+          const files = await terminalWorkspaceFiles(store, sessionId);
           await emit(status === "cancelled"
-            ? { reason: "Run cancelled", runId: next.id, type: "run.cancelled" }
-            : { error, errorCode: classifyRunFailure(reason), type: "run.failed" });
+            ? { files, reason: "Run cancelled", runId: next.id, type: "run.cancelled" }
+            : { error, errorCode: classifyRunFailure(reason), files, type: "run.failed" });
         } finally {
           await deltaSink.flush();
           await eventQueue;
           cancelledRuns.delete(next.id);
+          // The run parked for a configuration decision is the only non-terminal
+          // exit from this loop. Read the checkpoint committed during execution
+          // so the record names the request the user has to decide.
+          const configurationReason = status === "blocked"
+            ? (await store.getSessionRun(sessionId, next.id))?.configurationCheckpoint?.requestId
+            : undefined;
           const finished = await store.updateSessionRunStatus(sessionId, next.id, status, {
             ...(error && status === "failed" ? { error } : {}),
-            ...(status === "blocked" ? {} : { finishedAt: new Date().toISOString() }),
+            ...(status === "blocked"
+              ? configurationReason === undefined ? {} : { blockedReason: { kind: "configuration" as const, requestId: configurationReason } }
+              : { blockedReason: undefined, finishedAt: new Date().toISOString() }),
           });
           currentRun = finished;
           await publishRunEvent(store, sessionId, next.id, { run: finished, status, type: "run.status" });
@@ -3810,7 +4074,7 @@ export function scheduleSessionRuns(
             }
             const interrupted = isTerminalRunStatus(persisted.status) ? persisted
               : await store.updateSessionRunStatusIfCurrent(sessionId, recovery.run.id, persisted.status, "interrupted", {
-                error: recovery.error, finishedAt: recovery.finishedAt,
+                blockedReason: undefined, error: recovery.error, finishedAt: recovery.finishedAt,
               });
             if (!interrupted) continue;
             await publishRunEvent(store, sessionId, interrupted.id, {
@@ -3916,7 +4180,12 @@ export async function recoverSessionRuns(store: SessionStore, memoryGraphClient:
           ? getConfigurationInteraction(store, session.id, run.configurationCheckpoint.requestId)
           : undefined;
         if (run.status === "running" && CONFIGURATION_PENDING_STATES.has(pendingConfiguration?.state ?? "")) {
-          const blocked = await store.updateSessionRunStatusIfCurrent(session.id, run.id, "running", "blocked");
+          const configurationReason = run.configurationCheckpoint?.requestId === undefined
+            ? undefined
+            : { kind: "configuration" as const, requestId: run.configurationCheckpoint.requestId };
+          const blocked = await store.updateSessionRunStatusIfCurrent(session.id, run.id, "running", "blocked", {
+            blockedReason: configurationReason,
+          });
           if (blocked) await publishRunEvent(store, session.id, run.id, {
             reason: "Waiting for configuration decision", run: blocked, status: "blocked", type: "run.status",
           });
@@ -3929,8 +4198,9 @@ export async function recoverSessionRuns(store: SessionStore, memoryGraphClient:
         // A crash before committing the checkpoint must not expose an old
         // proposal as an actionable legacy continuation after interruption.
         store.invalidateConnectorConfigurationRequestsForStop(session.id, run.id);
-        const reason = "API process exited before this run reached a terminal state";
+        const reason = RECOVERY_INTERRUPTION_REASON;
         const interrupted = await store.updateSessionRunStatus(session.id, run.id, "interrupted", {
+          blockedReason: undefined,
           error: reason,
           finishedAt: new Date().toISOString(),
         });
@@ -4129,10 +4399,16 @@ export async function cancelSessionRun(
   }
   if (run.status === "blocked" && run.configurationWait) {
     const cancelled = await store.updateSessionRunStatusIfCurrent(sessionId, runId, "blocked", "cancelled", {
+      blockedReason: undefined,
       finishedAt: new Date().toISOString(),
     });
     if (cancelled) {
-      await publishRunEvent(store, sessionId, runId, { reason: "Configuration wait cancelled", runId, type: "run.cancelled" });
+      await publishRunEvent(store, sessionId, runId, {
+        files: await terminalWorkspaceFiles(store, sessionId),
+        reason: "Configuration wait cancelled",
+        runId,
+        type: "run.cancelled",
+      });
       await publishRunEvent(store, sessionId, runId, { reason: "Configuration wait cancelled", run: cancelled, status: "cancelled", type: "run.status" });
       sendJson(response, 200, cancelled);
       return;

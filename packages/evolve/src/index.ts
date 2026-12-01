@@ -35,6 +35,7 @@
 
 import { Type } from "typebox";
 
+import { EVOLVE_EXPANSIONS_MAX, EVOLVE_EXPANSIONS_MIN, EVOLVE_WORKERS_MAX, EVOLVE_WORKERS_MIN } from "@sciencediscovery/schema";
 import type {
   EvolveBudgetPlan,
   EvolveRunProposal,
@@ -182,12 +183,19 @@ export function createEvolveTools(runtime?: EvolveToolRuntime): AgentTool[] {
         + "`cdr` keeps a fixed-length antibody sequence and proposes CDR point mutations. Default puct.",
     })),
     allowUnisolated: Type.Optional(Type.Boolean({
-      description: "Windows only. Set true ONLY when the `/evolve-design` command carried "
+      description: "Windows only. Set true ONLY when a `/evolve-design` command carried "
         + "`--allow-direct`, which the desktop writes when the user turned on the no-isolation "
-        + "warning in the setup dialog. It records that the user accepted candidate code running "
-        + "without a sandbox, with their own file and network access. Never set it yourself and "
-        + "never infer it: without it such a run is refused, and setting it without the user's "
-        + "confirmation starts unconfined execution they did not approve.",
+        + "warning in the setup dialog: the command the user just typed, or, for a continuation "
+        + "started from a plain message, the one that started the design being continued. That is "
+        + "the latest `/evolve-design` command in the transcript only when the continued design is "
+        + "the newest one; with more than one design in the session, read the command together "
+        + "with the design it started. A design that begins from a plain message has no command of "
+        + "its own, so never carry another design's flag into it; if you cannot tell which design "
+        + "the latest command belongs to, leave the flag out. It records that the user accepted "
+        + "candidate code running without a sandbox, with their own file and network access. "
+        + "Never set it yourself and never infer it from chat text: without it such a run is "
+        + "refused, and setting it without the user's confirmation starts unconfined execution "
+        + "they did not approve.",
     })),
     checkpointMode: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("confirm")], {
       description: "The pace the user chose for the design conversation. `auto` when the "
@@ -247,8 +255,8 @@ export function createEvolveTools(runtime?: EvolveToolRuntime): AgentTool[] {
         + "nothing to fix, so it discards the approach and re-rolls instead of repairing.",
       maxLength: 200_000, minLength: 1,
     })),
-    editableFields: Type.Optional(Type.Array(Type.String({ maxLength: 80, minLength: 1 }), { maxItems: 50 })),
-    expansions: Type.Integer({ maximum: 40, minimum: 1 }),
+    editableFields: Type.Optional(Type.Array(Type.String({ maxLength: 80, minLength: 1 }), { maxItems: 50, description: "Top-level JSON fields a directed search may change; requires a JSON-object starting point." })),
+    expansions: Type.Integer({ maximum: EVOLVE_EXPANSIONS_MAX, minimum: EVOLVE_EXPANSIONS_MIN }),
     frozenGlobs: Type.Optional(Type.Array(Type.String({ maxLength: 500, minLength: 1 }), { maxItems: 50 })),
     howScored: Type.String({ maxLength: 400, minLength: 1 }),
     judgeModelId: Type.Optional(Type.String({ maxLength: 200, minLength: 1 })),
@@ -342,7 +350,7 @@ export function createEvolveTools(runtime?: EvolveToolRuntime): AgentTool[] {
         + "The budget follows the effective mode; read get_evolve_budget before proposing the search.",
     })),
     thinkingEffort: effortParameter,
-    workers: Type.Integer({ maximum: 8, minimum: 1 }),
+    workers: Type.Integer({ maximum: EVOLVE_WORKERS_MAX, minimum: EVOLVE_WORKERS_MIN }),
   });
   const createEvolveRun: AgentTool<typeof evolveParameters> = {
     description:
@@ -398,6 +406,12 @@ export function createEvolveTools(runtime?: EvolveToolRuntime): AgentTool[] {
     label: "Create evolution run",
     name: "create_evolve_run",
     parameters: evolveParameters,
+    // What the run cannot be built without. The model gateway withholds a call
+    // that leaves one out and asks for a complete one; a call that arrives
+    // anyway (the last recovery attempt, or a caller outside the gateway) is
+    // answered by `startProposedRun`'s own refusal. `mode` is first because it
+    // is the one whose absence used to reach `measureOf` and crash (#1318).
+    requiredArguments: ["mode", "statement", "howScored", "expansions", "workers"],
   };
   tools.push(createEvolveRun);
   // Captured once so the tool body calls a local binding: reading the optional

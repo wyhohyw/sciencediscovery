@@ -21,13 +21,17 @@ import type {
   ModelProfile,
   ModelProvider,
   Project,
+  ReviewerSpecialistLevel,
   SkillDescriptor,
   Specialist,
 } from "../api/types.js";
+import { REVIEWER_LEVELS } from "../api/reviewer.js";
 import type { Attachment } from "../app/attachments.js";
 import { commitsOnEnter } from "../app/ime-enter.js";
 import type { LandingCategory, LandingSeed } from "../app/landing.js";
 import { skillChoices, skillDraft, skillMark, slashQuery } from "../app/slash.js";
+import { useLoaded } from "../app/use-loaded.js";
+import { isIdeaTreeCommand } from "../idea/command.js";
 import { TEXT } from "../text.js";
 import type { EvolveDirectionInput } from "@sciencediscovery/schema";
 import { AttachmentTray } from "./AttachmentTray.js";
@@ -36,6 +40,7 @@ import { filterExperts } from "./expert-catalog.js";
 import { modelBrand } from "./model-brand.js";
 import { modelLabel, providerName } from "./provider-name.js";
 import { ProjectPicker } from "./ProjectPicker.js";
+import { Switch } from "./settings/rows.js";
 
 /** The category chip the welcome page puts in front of the input. */
 export interface ComposerTag {
@@ -52,14 +57,22 @@ export interface ComposerTag {
  *  collected becomes the first draft after it. Both leave together, joined at
  *  submit time — until then the token is part of the input, not a message. */
 export interface SeededCommand {
-  /** The flags, exactly as they will be sent. */
-  command: string;
+  /** The flags, exactly as they will be sent. Absent when the seed is only
+   *  restoring a sentence — an Idea Tree draft the parameters card handed back
+   *  (#1277) has no token of its own. */
+  command?: string;
   /** The parameters the dialog confirmed, if its panel was used. They travel
    *  with the token because the dialog closes before the user sends, and are
    *  dropped with the token if the reader takes the flags back. */
   direction?: EvolveDirectionInput;
   /** Bumped on every seed, so choosing the same design twice still lands. */
   nonce: number;
+  /** The surface that created it — an open Session's id, or the welcome page's
+   *  draft key. A composer drawing any other surface ignores the seed (#1434).
+   *  The shell also drops it when the session changes, but that runs in an
+   *  effect: the newly opened session's composer has already mounted, so
+   *  ownership is what keeps the sentence from arriving there. */
+  owner: string;
   /** What the dialog collected, written after the token for the user to
    *  finish or replace. */
   text: string;
@@ -67,6 +80,24 @@ export interface SeededCommand {
 
 interface Props {
   approvalMode?: ApprovalMode;
+  /** The open session's Reviewer preferences. `undefined` before the session's
+   *  own record has been read — the menu then leaves the switch at its product
+   *  default rather than claiming the user turned it off. */
+  automaticReviewEnabled?: boolean;
+  /** The system-wide Reviewer switch. `false` means the session's own switch
+   *  has no effect, and the menu says why instead of pretending it works. */
+  reviewerEnabled?: boolean;
+  /** The Reviewer has a run queued or in flight for this session. The row
+   *  then offers 停止审查 instead of 立即审查: one control, one state. */
+  reviewerRunning?: boolean;
+  reviewLevel?: ReviewerSpecialistLevel;
+  onAutomaticReview?: (enabled: boolean) => void;
+  onReviewLevel?: (level: ReviewerSpecialistLevel) => void;
+  /** Review the session's current artifacts now, without waiting for a new
+   *  version. Independent of 自动审阅: that decides whether a run happens by
+   *  itself, this one asks for it explicitly. */
+  onRunReview?: () => void;
+  onStopReview?: () => void;
   /** The Project the next conversation would go into, for the landing strip's
    *  picker to mark. Undefined until the boot knows which Projects exist. */
   activeProjectId?: string;
@@ -84,6 +115,9 @@ interface Props {
    *  JiuwenSwarm cluster is still starting. A reason rather than a flag so
    *  the placeholder can say what is being waited on. */
   jwBlocked?: string;
+  /** Why this conversation cannot send at all — an archived Session is
+   *  read-only. A reason rather than a flag, so the placeholder can say it. */
+  readOnlyReason?: string;
   /** The welcome page's arrangement: the card floats, and a grey strip under
    *  it carries the project and the permission mode. */
   landing?: boolean;
@@ -91,11 +125,16 @@ interface Props {
   onApprovalMode: (mode: ApprovalMode) => void;
   /** 新建项目 from the landing strip: a Project needs nothing but a name. */
   onCreateProject: (name: string) => void;
-  /** Opens the session's searches, or starts a new experiment when it has
-   *  none. It is a row in 会话设置 rather than a control of its own: the
-   *  header no longer carries a second entry point. The composer's draft rides
+  /** Starts a new experiment. It is a row in 会话设置 rather than a control of
+   *  its own: the header no longer carries a second entry point. Existing
+   *  searches keep their cards in the transcript. The composer's draft rides
    *  along, so a sentence already written becomes the new design's task. */
   onEvolve?: (draft: string) => void;
+  /** Opens the Idea Tree parameters card. The composer's draft rides along, so
+   *  the research the card starts carries the objective already written instead
+   *  of asking for it again. Absent where there is nothing to configure — a
+   *  static render, for one. */
+  onIdeaTree?: (draft: string) => void;
   onOpenSettings: () => void;
   /** A skill whose choice has more to it than its command: the pick is handed
    *  here with the draft it would have replaced, and `true` means the surface
@@ -115,7 +154,7 @@ interface Props {
   /** `command` is the seeded token when the draft started from a setup
    *  dialog; the two are one message, but only the caller knows how to join
    *  them. */
-  onSend: (content: string, command?: string, direction?: EvolveDirectionInput) => void;
+  onSend: (content: string, command?: string, direction?: EvolveDirectionInput) => boolean | void;
   onStop: () => void;
   onUpload: (files: File[]) => void;
   /** Shown in the landing strip, beside the folder. Absent when the next
@@ -133,11 +172,23 @@ interface Props {
   /** A design command a setup dialog placed here, drawn as a token before the
    *  input. Distinct from `seed`: the token is sent with the draft. */
   seededCommand?: SeededCommand;
+  /** The surface this composer draws, named the way the shell names the page it
+   *  is on. A seed whose `owner` is another surface belongs to the composer
+   *  that surface draws, not to this one (#1434). Required rather than derived
+   *  from `seededCommand`, so a mount that forgot it is a compile error and not
+   *  a card whose confirm silently does nothing. */
+  surfaceKey: string;
   /** Told when the reader drops that token. The seed is owned by the shell, so
    *  the composer cannot clear it alone: the other mount would keep drawing it. */
   onClearCommand?: () => void;
   selectedModelId?: string;
+  /** Bumped by the shell when the skill catalog may have changed under this
+   *  composer — 设置 was just closed. See the palette's read below. */
+  skillsEpoch?: number;
   unavailableModel?: boolean;
+  /** Why the selection is unusable, when the shell knows better than the
+   *  default "the model was deleted" copy — a signed-out credits model, say. */
+  unavailableModelText?: string;
   /** The expert the open session is bound to, if any. */
   selectedSpecialistId?: string;
   /** The category the welcome page attached to this turn. */
@@ -145,7 +196,7 @@ interface Props {
   uploading: boolean;
 }
 
-type Menu = "model" | "settings";
+type Menu = "model" | "permission" | "settings";
 
 function PlusGlyph() {
   return (
@@ -166,7 +217,42 @@ function SlidersGlyph() {
   );
 }
 
-type SettingsPanel = "experts" | "permission";
+type SettingsPanel = "experts" | "reviewer";
+
+/** The page-with-check that marks 自动审阅. */
+function ReviewGlyph() {
+  return (
+    <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="18">
+      <path d="M7 4.5h10a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 17 20.5H7A1.5 1.5 0 0 1 5.5 19V6A1.5 1.5 0 0 1 7 4.5z" />
+      <path d="m9 12.6 2.2 2.2L15 10.6" />
+    </svg>
+  );
+}
+
+/** A triangle while a run can be started, a square while it can be stopped. */
+function RunGlyph({ stop = false }: { stop?: boolean }) {
+  if (stop) {
+    return (
+      <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="18">
+        <rect height="11" rx="1.8" width="11" x="6.5" y="6.5" />
+      </svg>
+    );
+  }
+  return (
+    <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="18">
+      <path d="M8 5.6 18 12 8 18.4z" />
+    </svg>
+  );
+}
+
+/** Three shrinking bars: the level row, which is about how much is checked. */
+function LevelGlyph() {
+  return (
+    <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" strokeLinecap="round" strokeWidth="1.7" viewBox="0 0 24 24" width="18">
+      <path d="M5 8.5h14M7.5 12.5h9M10.5 16.5h3" />
+    </svg>
+  );
+}
 
 /** The shield that marks permission, and its warning form for 完全访问. */
 function ShieldGlyph({ alert = false }: { alert?: boolean }) {
@@ -179,7 +265,7 @@ function ShieldGlyph({ alert = false }: { alert?: boolean }) {
           <path d="M12 15.6h.01" />
         </>
       ) : (
-        <path d="M12 9.2v3.1" />
+        <path d="m8.8 12.15 2.15 2.15 4.3-4.45" />
       )}
     </svg>
   );
@@ -231,6 +317,68 @@ function NoneGlyph() {
 }
 
 /**
+ * Scroll a list so its current row is visible, scrolling the list alone.
+ *
+ * `scrollIntoView` moves every scrollable ancestor, and the shell hides its
+ * horizontal overflow: opening 专家 scrolled the shell sideways and dragged the
+ * whole composer with it, so the flyout was measured against a position the
+ * page no longer had. Nothing outside the list may move.
+ */
+function scrollRowIntoList(list: HTMLDivElement | null) {
+  if (list === null) return;
+  const row = list.querySelector<HTMLElement>('[aria-current="true"]');
+  if (row === null) return;
+  const listRect = list.getBoundingClientRect();
+  const rowRect = row.getBoundingClientRect();
+  if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top;
+  else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom;
+}
+
+/**
+ * Where a flyout goes when the window cannot hold it beside its column.
+ *
+ * A flyout opens to the right of the card it belongs to. Near the window's
+ * right edge that puts its own right edge outside the viewport, where the
+ * shell's `overflow-x: hidden` clips it: the border and the end of every line
+ * disappear, and there is no scrollbar that could reach them. Measured on mount
+ * and on resize, so the flyout slides left just enough to fit instead of
+ * crossing the edge.
+ *
+ * `style` stays `undefined` while the stylesheet's own `left: calc(100% + 4px)`
+ * fits, so the ordinary window carries no inline geometry at all.
+ */
+function useFlyoutPlacement() {
+  const [node, setNode] = useState<HTMLDivElement | null>(null);
+  const [left, setLeft] = useState<number>();
+
+  useLayoutEffect(() => {
+    if (node === null) return;
+    const place = () => {
+      const host = node.offsetParent as HTMLElement | null;
+      if (host === null) return;
+      const margin = 8;
+      const hostRect = host.getBoundingClientRect();
+      // An absolutely positioned box is laid out from its containing block's
+      // padding box, which is where the stylesheet's percentage starts too.
+      const hostLeft = hostRect.left + host.clientLeft;
+      const width = node.getBoundingClientRect().width;
+      const room = window.innerWidth - margin;
+      setLeft(hostLeft + host.clientWidth + 4 + width <= room
+        ? undefined
+        : Math.max(0, room - width - hostLeft));
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [node]);
+
+  return {
+    ref: setNode,
+    style: left === undefined ? undefined : { left: `${left}px` },
+  };
+}
+
+/**
  * 权限模式's choices, beside the row that opened them.
  *
  * Each option says under its name what it allows. That sentence used to be a
@@ -241,20 +389,28 @@ function NoneGlyph() {
  * Exported because it is only mounted while its row is open.
  */
 export function PermissionFlyout({
-  fullAccess,
+  mode,
   onApprovalMode,
   onClose,
+  running = false,
 }: {
-  fullAccess: boolean;
+  /** The current mode, or `undefined` while nothing has been chosen. */
+  mode?: ApprovalMode;
   onApprovalMode: (mode: ApprovalMode) => void;
   onClose: () => void;
+  /** A turn is in progress: the switch applies to what has not run yet, stops
+   *  the session's kernels and shell sessions, and settles a waiting approval
+   *  only when the new policy covers it. */
+  running?: boolean;
 }) {
+  const flyout = useFlyoutPlacement();
+
   return (
-    <div className="session-menu-flyout">
+    <div className="session-menu-flyout" ref={flyout.ref} style={flyout.style}>
       <button
         aria-describedby="session-permission-ask-desc"
         aria-label={TEXT.composer.permission}
-        className={`session-flyout-row${fullAccess ? "" : " is-selected"}`}
+        className={`session-flyout-row${mode === "ask_for_dangerous" ? " is-selected" : ""}`}
         onClick={() => {
           onApprovalMode("ask_for_dangerous");
           onClose();
@@ -270,16 +426,16 @@ export function PermissionFlyout({
             {TEXT.composer.permissionAskDesc}
           </span>
         </span>
-        {fullAccess ? null : (
+        {mode === "ask_for_dangerous" ? (
           <span className="session-flyout-check">
             <CheckGlyph />
           </span>
-        )}
+        ) : null}
       </button>
       <button
         aria-describedby="session-permission-full-desc"
         aria-label={TEXT.composer.permissionFull}
-        className={`session-flyout-row is-danger${fullAccess ? " is-selected" : ""}`}
+        className={`session-flyout-row is-danger${mode === "always_allow" ? " is-selected" : ""}`}
         onClick={() => {
           onApprovalMode("always_allow");
           onClose();
@@ -295,12 +451,20 @@ export function PermissionFlyout({
             {TEXT.composer.permissionFullDesc}
           </span>
         </span>
-        {fullAccess ? (
+        {mode === "always_allow" ? (
           <span className="session-flyout-check">
             <CheckGlyph />
           </span>
         ) : null}
       </button>
+      {running ? (
+        /* Visible, not only a title (#1330): the reader who opened this flyout
+           mid-run is deciding what the rest of the running turn may do. The
+           copy states the server's actual scope: teardown of the session's
+           kernels and shell sessions, and a `direct_code` request that still
+           asks on its own. */
+        <p className="session-flyout-note">{TEXT.composer.permissionRunningHint}</p>
+      ) : null}
     </div>
   );
 }
@@ -310,37 +474,64 @@ export function PermissionFlyout({
  * rows and, beside the open one, its choices. The two columns are separate
  * cards so a flyout is never clipped by the row column's own scroll box.
  *
+ * 权限模式 is not one of these rows. It has its own control beside them in the
+ * footer (#1204), and a second door to the same two choices only made this menu
+ * look like it still held a setting the footer had taken over.
+ *
  * Exported because it is only mounted while open, and a static render of the
  * composer never gets there.
  */
 export function SessionSettingsMenu({
   approvalMode,
+  automaticReviewEnabled,
+  reviewerEnabled,
+  reviewerRunning = false,
   experts,
   expertsLoading,
   onApprovalMode,
+  onAutomaticReview,
   onClose,
   onEvolve,
+  onIdeaTree,
+  onReviewLevel,
+  onRunReview,
   onSelectSpecialist,
+  onStopReview,
+  reviewLevel,
   running,
   selectedSpecialistId,
 }: {
   approvalMode?: ApprovalMode;
+  /** Absent until the session's Reviewer record has been read. */
+  automaticReviewEnabled?: boolean;
+  /** Absent while the system-wide switch has not been read. */
+  reviewerEnabled?: boolean;
+  onApprovalMode?: (mode: ApprovalMode) => void;
+  reviewerRunning?: boolean;
+  onAutomaticReview?: (enabled: boolean) => void;
+  onReviewLevel?: (level: ReviewerSpecialistLevel) => void;
+  onRunReview?: () => void;
+  onStopReview?: () => void;
+  reviewLevel?: ReviewerSpecialistLevel;
+  /** True while a run holds the menu's choices locked. */
+  running?: boolean;
   /** The experts a session can be bound to, already read by the composer.
    *  Held there rather than here so reopening the menu does not blank the row
    *  above it back to 无 while the catalog is fetched again. */
   experts?: Specialist[];
   expertsLoading?: boolean;
-  onApprovalMode: (mode: ApprovalMode) => void;
   onClose: () => void;
   /** Opens the evolve surface. Absent in a static render, where the entry has
    *  nowhere to go. */
   onEvolve?: () => void;
+  /** Opens the Idea Tree parameters card; absent in a static render. */
+  onIdeaTree?: () => void;
   onSelectSpecialist?: (specialistId?: string) => void;
-  running: boolean;
   selectedSpecialistId?: string;
 }) {
   const [panel, setPanel] = useState<SettingsPanel>();
-  const fullAccess = approvalMode === "always_allow";
+  const reviewerFlyout = useFlyoutPlacement();
+  const expertsFlyout = useFlyoutPlacement();
   const selectedExpert = (experts ?? []).find((row) => row.id === selectedSpecialistId);
   const toggle = (next: SettingsPanel) => setPanel((current) => (current === next ? undefined : next));
 
@@ -369,30 +560,95 @@ export function SessionSettingsMenu({
               <div className="session-menu-divider" />
             </>
           )}
+          {/* 程序演进实验's sibling: the same kind of action, one row lower, and
+              the only way into Idea Tree's parameters from a conversation. */}
+          {onIdeaTree === undefined ? null : (
+            <>
+              <button
+                className="session-menu-row"
+                onClick={() => {
+                  onClose();
+                  onIdeaTree();
+                }}
+                type="button"
+              >
+                <span className="session-menu-icon">
+                  <EvolveTreeGlyph size={18} />
+                </span>
+                <span className="session-menu-label">{TEXT.composer.ideaTree}</span>
+              </button>
+              <div className="session-menu-divider" />
+            </>
+          )}
+          {/* The reviewer rows belong to a Session: with none open there is
+              nothing to review, and the handlers would return early. */}
+          {onRunReview === undefined ? null : (<>
+          {/* 自动审阅 is a switch, not a flyout: it has one value and no
+              choices behind it, exactly as the permission row's neighbour in
+              the reference. The level row below is the one with options. */}
+          <div className="session-menu-row is-static">
+            <span className="session-menu-icon">
+              <ReviewGlyph />
+            </span>
+            <span className="session-menu-label">{TEXT.reviewer.settings}</span>
+            {onAutomaticReview === undefined ? null : (
+              <Switch
+                disabled={reviewerEnabled === false}
+                label={TEXT.reviewer.settings}
+                onChange={onAutomaticReview}
+                value={automaticReviewEnabled ?? true}
+              />
+            )}
+          </div>
+          {/* This window offers no way to switch the reviewer back on: the
+              system-wide switch is another client's or an older
+              configuration's. A row that still offered a working switch
+              would be lying about the outcome. */}
+          {reviewerEnabled === false ? (
+            <p className="session-menu-note" role="status">{TEXT.reviewer.unavailable}</p>
+          ) : null}
+          {/* Not gated on 自动审阅 either: the coordinator reads this level for
+              a manual run as well, so turning automatic review off must not
+              take away the only way to choose what 立即审查 will do. */}
           <button
-            aria-expanded={panel === "permission"}
+            aria-expanded={panel === "reviewer"}
             aria-haspopup="true"
-            className={`session-menu-row${panel === "permission" ? " is-open" : ""}`}
-            disabled={running}
-            onClick={() => toggle("permission")}
-            title={running ? TEXT.composer.permissionLocked : undefined}
+            className={`session-menu-row${panel === "reviewer" ? " is-open" : ""}`}
+            disabled={reviewerEnabled === false}
+            onClick={() => toggle("reviewer")}
+            title={automaticReviewEnabled === false ? TEXT.reviewer.levelManualHint : undefined}
             type="button"
           >
             <span className="session-menu-icon">
-              <ShieldGlyph />
+              <LevelGlyph />
             </span>
-            <span className="session-menu-label">{TEXT.composer.permissionMode}</span>
+            <span className="session-menu-label">{TEXT.reviewer.level}</span>
             <span className="session-menu-value">
-              <span className="session-menu-value-icon">
-                <ShieldGlyph />
-              </span>
               <span className="session-menu-value-text">
-                {fullAccess ? TEXT.composer.permissionFull : TEXT.composer.permissionAskShort}
+                {TEXT.reviewer.levelName(reviewLevel ?? "quick")}
               </span>
               <ChevronRightGlyph />
             </span>
           </button>
+          {/* Not gated on 自动审阅: that switch decides whether a review happens
+              by itself, while this row is the reader asking for one now. The
+              label carries the state, so the same row starts and stops. Like
+              程序演进实验, an action with nowhere to go is not drawn at all. */}
+          <button
+            className="session-menu-row"
+            disabled={reviewerEnabled === false}
+            onClick={() => (reviewerRunning ? onStopReview?.() : onRunReview())}
+            type="button"
+          >
+            <span className="session-menu-icon">
+              <RunGlyph stop={reviewerRunning} />
+            </span>
+            <span className="session-menu-label">
+              {reviewerRunning ? TEXT.reviewer.stopRun : TEXT.reviewer.runNow}
+            </span>
+          </button>
           <div className="session-menu-divider" />
+          </>)}
           <button
             aria-describedby="session-experts-hint"
             aria-expanded={panel === "experts"}
@@ -407,7 +663,8 @@ export function SessionSettingsMenu({
             <span className="session-menu-label">{TEXT.composer.experts}</span>
             <span className="session-menu-value">
               <span className="session-menu-value-text">
-                {selectedExpert?.name ?? TEXT.composer.expertsNone}
+                {selectedExpert === undefined ? TEXT.composer.expertsNone
+                  : `${selectedExpert.name}${selectedExpert.enabled === false ? ` · ${TEXT.composer.expertsDisabled}` : ""}`}
               </span>
               <ChevronRightGlyph />
             </span>
@@ -416,14 +673,40 @@ export function SessionSettingsMenu({
                 part of the row's name; the hidden sentence below carries the
                 same words to assistive technology. */}
             <span aria-hidden="true" className="session-menu-tip">
-              {TEXT.composer.expertsHint}
+              {selectedExpert?.enabled === false ? TEXT.composer.boundExpertDisabledHint : TEXT.composer.expertsHint}
             </span>
           </button>
-          <span className="sr-only" id="session-experts-hint">{TEXT.composer.expertsHint}</span>
+          <span className="sr-only" id="session-experts-hint">
+            {selectedExpert?.enabled === false ? TEXT.composer.boundExpertDisabledHint : TEXT.composer.expertsHint}
+          </span>
         </div>
 
-        {panel === "permission" ? (
-          <PermissionFlyout fullAccess={fullAccess} onApprovalMode={onApprovalMode} onClose={onClose} />
+        {panel === "reviewer" ? (
+          <div className="session-menu-flyout" ref={reviewerFlyout.ref} style={reviewerFlyout.style}>
+            {REVIEWER_LEVELS.map((level) => (
+              <button
+                className={`session-flyout-row${reviewLevel === level ? " is-selected" : ""}`}
+                key={level}
+                onClick={() => {
+                  onReviewLevel?.(level);
+                  onClose();
+                }}
+                type="button"
+              >
+                <span className="session-flyout-text">
+                  <span className="session-flyout-label">{TEXT.reviewer.levelName(level)}</span>
+                  <span className="session-flyout-desc">
+                    {level === "deep" ? TEXT.reviewer.levelDeepDesc : TEXT.reviewer.levelQuickDesc}
+                  </span>
+                </span>
+                {reviewLevel === level ? (
+                  <span className="session-flyout-check">
+                    <CheckGlyph />
+                  </span>
+                ) : null}
+              </button>
+            ))}
+          </div>
         ) : null}
 
         {panel === "experts" ? (
@@ -505,17 +788,18 @@ export function ExpertFlyout({
 }) {
   const [query, setQuery] = useState("");
   const list = useRef<HTMLDivElement>(null);
+  const flyout = useFlyoutPlacement();
   const shown = filterExperts(specialists, query);
 
   // The list can be longer than the card; opening it on the bound expert is
   // what shows the reader where the session stands, without hunting for the
   // tick.
   useEffect(() => {
-    list.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+    scrollRowIntoList(list.current);
   }, []);
 
   return (
-    <div className="session-menu-flyout is-experts">
+    <div className="session-menu-flyout is-experts" ref={flyout.ref} style={flyout.style}>
       <label className="expert-search">
         <SearchGlyph />
         <input
@@ -552,6 +836,7 @@ export function ExpertFlyout({
             <button
               aria-current={selected ? "true" : undefined}
               className={`expert-row${selected ? " is-selected" : ""}`}
+              disabled={specialist.enabled === false}
               key={specialist.id}
               onClick={() => onSelect(specialist.id)}
               type="button"
@@ -560,7 +845,9 @@ export function ExpertFlyout({
                 {specialist.name.slice(0, 1)}
               </span>
               <span className="expert-text">
-                <span className="expert-name">{specialist.name}</span>
+                <span className="expert-name">
+                  {specialist.name}{specialist.enabled === false ? ` · ${TEXT.composer.expertsDisabled}` : ""}
+                </span>
                 {specialist.description === "" ? null : (
                   <span className="expert-desc">{specialist.description}</span>
                 )}
@@ -580,6 +867,7 @@ export function ExpertFlyout({
           <p className="expert-note">{TEXT.composer.expertsEmpty}</p>
         ) : null}
       </div>
+      <p className="expert-note expert-binding-hint">{TEXT.composer.expertsBindingHint}</p>
     </div>
   );
 }
@@ -628,7 +916,7 @@ export function ModelMenu({
   // With more models than the list can show, the one in use may start below
   // the fold. Put it in view without moving the card.
   useEffect(() => {
-    list.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+    scrollRowIntoList(list.current);
   }, [selectedId]);
 
   return (
@@ -684,18 +972,27 @@ export function ModelMenu({
 export function Composer({
   activeProjectId,
   approvalMode,
+  automaticReviewEnabled,
+  reviewerEnabled,
+  reviewerRunning,
+  onRunReview,
+  onStopReview,
   attachBlocked,
   attachLimit,
   attachments,
   jwBlocked,
+  readOnlyReason,
   client,
   landing = false,
   models,
   onApprovalMode,
+  onAutomaticReview,
+  onReviewLevel,
   onClearAttachments,
   onClearCommand,
   onCreateProject,
   onEvolve,
+  onIdeaTree,
   onOpenSettings,
   onPickSkill,
   onRemoveAttachment,
@@ -709,21 +1006,40 @@ export function Composer({
   projectName,
   projects,
   providers = [],
+  reviewLevel,
   running,
   seed,
   seededCommand,
   selectedModelId,
+  skillsEpoch = 0,
+  surfaceKey,
   unavailableModel = false,
+  unavailableModelText,
   selectedSpecialistId,
   tag,
   uploading,
 }: Props) {
-  const [text, setText] = useState(seededCommand?.text ?? "");
+  // The shell resolves a mode for every surface (the session's, the reader's last
+  // choice, or the project/global default); asking is only the last fallback, so
+  // there is no third "follow settings" state (#1204 owner decision).
+  const mode = approvalMode ?? "ask_for_dangerous";
+  const fullAccess = mode === "always_allow";
+  /** The seed this surface may draw: only the one it created itself.
+   *
+   *  The shell drops a seed when the session changes, but as an effect, so the
+   *  composer of the session being opened renders once with the old seed still
+   *  in hand — and its initial state is exactly what that first render reads
+   *  (#1434). Ownership is checked here, where the surface being drawn is
+   *  known, so no later mount can adopt another surface's sentence. */
+  const ownSeed = seededCommand !== undefined && seededCommand.owner === surfaceKey
+    ? seededCommand
+    : undefined;
+  const [text, setText] = useState(ownSeed?.text ?? "");
   /** The dialog's flags, kept apart from the sentence so the token cannot be
    *  edited into something the agent no longer understands. Seeded in the
    *  initial state as well as in the effect below, so a composer mounted with
    *  a token already in hand draws it on the first frame. */
-  const [command, setCommand] = useState<string | undefined>(seededCommand?.command);
+  const [command, setCommand] = useState<string | undefined>(ownSeed?.command);
   const [menu, setMenu] = useState<Menu>();
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -733,34 +1049,16 @@ export function Composer({
   const row = useRef<HTMLDivElement>(null);
   const token = useRef<HTMLSpanElement>(null);
 
-  /** 专家's catalog. Read once per client, not per menu opening: the row's
-   *  value is the bound expert's name, and reopening the menu must not show 无
-   *  for the half second a fresh fetch takes. A disabled expert cannot be
-   *  bound — the server drops it — so it is not listed here. */
-  const [experts, setExperts] = useState<Specialist[]>([]);
-  const [expertsLoading, setExpertsLoading] = useState(false);
-  useEffect(() => {
-    if (client === undefined) return;
-    let cancelled = false;
-    setExpertsLoading(true);
-    void listSpecialists(client)
-      .then((rows) => {
-        if (!cancelled) setExperts(rows.filter((row) => row.enabled !== false));
-      })
-      .catch(() => {
-        if (!cancelled) setExperts([]);
-      })
-      .finally(() => {
-        if (!cancelled) setExpertsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client]);
+  // Keep the bound expert's name visible while refreshing after a settings change.
+  const experts = useLoaded(
+    () => client === undefined ? Promise.resolve([]) : listSpecialists(client),
+    client === undefined ? undefined : { client, key: "composer-specialists" },
+  );
 
   /** The skills `/` can offer. Read once with the experts: both are small
    *  catalogs, and the palette has to have something to draw the moment the
-   *  slash is typed. */
+   *  slash is typed. `skillsEpoch` re-reads it after 设置 closes, where a skill
+   *  may have been imported or edited. */
   const [skills, setSkills] = useState<SkillDescriptor[]>([]);
   useEffect(() => {
     if (client === undefined) return;
@@ -775,7 +1073,7 @@ export function Composer({
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, skillsEpoch]);
 
   // The palette is derived from the draft rather than opened by a key: it is
   // showing exactly while the draft is one `/` command (see `slashQuery`), so
@@ -814,7 +1112,8 @@ export function Composer({
   /** The stored name is the server's; the pill shows it in the interface's
    *  language. */
   const selectedName = selected ? providerName(selected.name) : undefined;
-  const canSend = text.trim() !== "" && !running && jwBlocked === undefined && selected !== undefined;
+  const canSend = text.trim() !== "" && !running && jwBlocked === undefined
+    && readOnlyReason === undefined && selected !== undefined;
 
   // Grow with the content up to the CSS max-height, then scroll. Done by hand
   // because a textarea cannot size to its content.
@@ -881,22 +1180,24 @@ export function Composer({
   // and the caret at the end: the next keystroke continues the sentence, which
   // is the whole point of placing it in the input instead of sending it.
   //
-  // A seed that is taken away takes the token with it. The shell drops it when
-  // the session changes, and this composer outlives that switch, so a token
-  // left behind would turn the next ordinary message into a search in a
-  // session that never asked for one. The sentence stays: it is the reader's,
-  // and the only thing the dialog contributed is the flags.
+  // A seed the reader takes away takes the token with it. That is the reader
+  // dropping the flags — the composer is the surface `ownSeed` was drawn for —
+  // and a token left behind would turn the next ordinary message into a search
+  // in a session that never asked for one. The sentence stays: it is the
+  // reader's, and the only thing the dialog contributed is the flags. A seed
+  // another surface owns is not this composer's to drop, so it is simply
+  // ignored above: nothing was drawn for it here and nothing is taken away.
   useEffect(() => {
-    if (seededCommand === undefined) {
+    if (ownSeed === undefined) {
       setCommand(undefined);
       return;
     }
-    setCommand(seededCommand.command);
-    setText(seededCommand.text);
+    setCommand(ownSeed.command);
+    setText(ownSeed.text);
     const node = area.current;
     if (!node) return;
     return focusAtEnd(node);
-  }, [seededCommand]);
+  }, [ownSeed]);
 
   useEffect(() => {
     if (!menu) return;
@@ -906,8 +1207,11 @@ export function Composer({
   }, [menu]);
 
   const sendDraft = (content: string, selectedCommand?: string, direction?: EvolveDirectionInput) => {
-    if (direction) onSend(content, selectedCommand, direction);
-    else onSend(content, selectedCommand);
+    // `false` means the shell took the draft somewhere else — the Idea Tree card
+    // asks for parameters before the command leaves (#1277). The draft stays,
+    // because nothing was sent.
+    const sent = direction ? onSend(content, selectedCommand, direction) : onSend(content, selectedCommand);
+    if (sent === false) return;
     setText("");
     setCommand(undefined);
   };
@@ -917,7 +1221,7 @@ export function Composer({
     // The token and the sentence are one message; the parameters the dialog
     // confirmed belong to that token, so they leave with it and with nothing
     // else.
-    sendDraft(text, command, command === undefined ? undefined : seededCommand?.direction);
+    sendDraft(text, command, command === undefined ? undefined : ownSeed?.direction);
   };
 
   /** Drop the dialog's flags and keep the sentence: the reader changed their
@@ -1007,7 +1311,7 @@ export function Composer({
           </button>
         </span>}
         <textarea
-          disabled={running || jwBlocked !== undefined}
+          disabled={running || jwBlocked !== undefined || readOnlyReason !== undefined}
           id="composer-textarea"
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
@@ -1051,8 +1355,12 @@ export function Composer({
               `${-event.currentTarget.scrollTop}px`,
             );
           }}
-          placeholder={jwBlocked ?? (command !== undefined ? TEXT.composer.evolvePlaceholder
-            : landing ? TEXT.landing.placeholder : TEXT.composer.placeholder)}
+          // The token decides what the box is asking for: a design token wants an
+          // optimization target and its scoring, an Idea Tree token wants a
+          // research task, and no token falls back to the ordinary invitation.
+          placeholder={readOnlyReason ?? jwBlocked ?? (command === undefined
+            ? landing ? TEXT.landing.placeholder : TEXT.composer.placeholder
+            : isIdeaTreeCommand(command) ? TEXT.composer.ideaTreePlaceholder : TEXT.composer.evolvePlaceholder)}
           ref={area}
           rows={1}
           value={text}
@@ -1077,7 +1385,11 @@ export function Composer({
             className="composer-plus composer-settings"
             onClick={(event) => {
               event.stopPropagation();
-              setMenu(menu === "settings" ? undefined : "settings");
+              if (menu === "settings") setMenu(undefined);
+              else {
+                experts.reload();
+                setMenu("settings");
+              }
             }}
             title={TEXT.composer.sessionSettings}
             type="button"
@@ -1087,17 +1399,57 @@ export function Composer({
           {menu === "settings" ? (
             <SessionSettingsMenu
               approvalMode={approvalMode}
-              experts={experts}
-              expertsLoading={expertsLoading}
+              automaticReviewEnabled={automaticReviewEnabled}
+              reviewerEnabled={reviewerEnabled}
+              reviewerRunning={reviewerRunning}
+              experts={experts.value?.filter((expert) => expert.enabled !== false || expert.id === selectedSpecialistId) ?? []}
+              expertsLoading={experts.loading}
+              onAutomaticReview={onAutomaticReview}
+              onReviewLevel={onReviewLevel}
+              onRunReview={onRunReview}
+              onStopReview={onStopReview}
+              reviewLevel={reviewLevel}
               onApprovalMode={onApprovalMode}
               onClose={() => setMenu(undefined)}
               // The draft is carried into the setup dialog: a sentence already
               // written is the task the new design would start from.
               onEvolve={onEvolve === undefined ? undefined : () => onEvolve(text)}
+              onIdeaTree={onIdeaTree === undefined ? undefined : () => onIdeaTree(text)}
               onSelectSpecialist={onSelectSpecialist}
-              running={running}
               selectedSpecialistId={selectedSpecialistId}
             />
+          ) : null}
+        </span>
+
+        {/* The active permission mode, and now its only door (#1204): 会话设置 no
+            longer repeats the row. The shield says which policy the next turn runs
+            under; the label names it. */}
+        <span className="composer-menu-anchor is-permission">
+          <button
+            aria-expanded={menu === "permission"}
+            aria-label={fullAccess ? TEXT.composer.permissionFull : TEXT.composer.permission}
+            className={`composer-permission${fullAccess ? " is-danger" : ""}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              setMenu(menu === "permission" ? undefined : "permission");
+            }}
+            title={running ? TEXT.composer.permissionModeRunning : TEXT.composer.permissionMode}
+            type="button"
+          >
+            <ShieldGlyph alert={fullAccess} />
+            <span className="composer-permission-label">
+              {fullAccess ? TEXT.composer.permissionFull : TEXT.composer.permission}
+            </span>
+          </button>
+          {menu === "permission" ? (
+            <div className="composer-dropdown is-permission" onPointerDown={(event) => event.stopPropagation()}>
+              <PermissionFlyout
+                mode={mode}
+                onApprovalMode={onApprovalMode}
+                onClose={() => setMenu(undefined)}
+                running={running}
+              />
+            </div>
           ) : null}
         </span>
 
@@ -1132,7 +1484,7 @@ export function Composer({
             type="button"
           >
             <span className="model-name" title={selectedName}>
-              {selectedName ?? (unavailableModel ? TEXT.errors.modelUnavailable : TEXT.errors.modelRequired)}
+              {selectedName ?? (unavailableModel ? unavailableModelText ?? TEXT.errors.modelUnavailable : TEXT.errors.modelRequired)}
             </span>
             <Chevron down={menu !== "model"} />
           </button>

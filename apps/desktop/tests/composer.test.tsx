@@ -20,6 +20,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { Attachment } from "../src/app/attachments.js";
+import { setLanguage, TEXT } from "../src/text.js";
+import { EN } from "../src/text/en.js";
 import { Composer, ExpertFlyout, ModelMenu, PermissionFlyout, SessionSettingsMenu } from "../src/views/Composer.js";
 import { filterExperts } from "../src/views/expert-catalog.js";
 import { modelBrand } from "../src/views/model-brand.js";
@@ -38,10 +40,12 @@ function render(
     limit?: string;
     projectName?: string;
     projects?: { id: string; name: string }[];
-    seededCommand?: { command: string; nonce: number; text: string };
+    seededCommand?: { command: string; nonce: number; owner: string; text: string };
+    surfaceKey?: string;
     tag?: { kind: "research" | "experiment" | "analysis"; label: string };
     uploading?: boolean;
     modelName?: string;
+    approvalMode?: "ask_for_dangerous" | "always_allow";
     selectedModelId?: string | null;
     unavailableModel?: boolean;
   } = {},
@@ -49,6 +53,7 @@ function render(
   return renderToStaticMarkup(
     <Composer
       activeProjectId={options.activeProjectId}
+      approvalMode={options.approvalMode}
       attachBlocked={options.blocked}
       attachLimit={options.limit}
       attachments={options.attachments ?? []}
@@ -69,6 +74,7 @@ function render(
       projects={(options.projects ?? []) as never}
       running={running}
       seededCommand={options.seededCommand}
+      surfaceKey={options.surfaceKey}
       selectedModelId={options.selectedModelId === null ? undefined : options.selectedModelId ?? "m1"}
       unavailableModel={options.unavailableModel}
       tag={options.tag === undefined ? undefined : { ...options.tag, onClear: () => {} }}
@@ -79,18 +85,12 @@ function render(
 
 /** 会话设置's rows are rendered directly, since the menu they belong to is
  *  only mounted while open. */
-function settingsMenu(
-  approvalMode?: "ask_for_dangerous" | "always_allow",
-  running = false,
-  evolve = false,
-): string {
+function settingsMenu(evolve = false, ideaTree = false, onIdeaTree?: (draft: string) => void): string {
   return renderToStaticMarkup(
     <SessionSettingsMenu
-      approvalMode={approvalMode}
-      onApprovalMode={() => {}}
       onClose={() => {}}
       onEvolve={evolve ? () => {} : undefined}
-      running={running}
+      onIdeaTree={ideaTree ? (onIdeaTree ?? (() => {})) : undefined}
     />,
   );
 }
@@ -100,8 +100,8 @@ test("the composer offers the model pill, upload and session settings", () => {
   assert.match(markup, /class="composer-model-pill"/);
   assert.match(markup, /aria-label="上传文件"/);
   assert.match(markup, /aria-label="会话设置"/);
-  // The approval pill moved into 会话设置; a second copy in the footer would
-  // give the same choice two homes.
+  // The footer selector is the only door to the mode (#1204) now that 会话设置
+  // no longer lists it; the retired pilot class must not come back.
   assert.doesNotMatch(markup, /composer-permission-pill/);
   assert.doesNotMatch(markup, /class="composer-options"/);
   const longName = "Desktop configuration 长模型名称 85fedd8a-9420-47f7-9790-1ece4fd4cfa4";
@@ -151,31 +151,137 @@ test("the files the turn carries sit above the input, and an empty tray takes no
   assert.match(empty, /class="composer"/u);
 });
 
-test("会话设置 carries 权限模式 and 专家, each with its current value", () => {
-  const markup = settingsMenu("ask_for_dangerous");
-  assert.match(markup, />权限模式</);
-  assert.match(markup, />询问</);
+test("会话设置 carries 专家 and leaves 权限模式 to the footer control", () => {
+  const markup = settingsMenu();
   assert.match(markup, />专家</);
   assert.match(markup, />无</);
-  // Both rows open a panel; neither is a dead end.
+  // The mode has its own control beside these settings (#1204); the row here was
+  // the same two choices behind a second door.
+  assert.doesNotMatch(markup, /权限模式/);
+  assert.doesNotMatch(markup, /询问|完全访问/);
+  assert.doesNotMatch(markup, /编辑外部文件和使用互联网时始终询问/);
+  // The row that is left opens a panel; it is not a dead end.
   assert.match(markup, /aria-haspopup="true"/);
   assert.match(markup, /为此对话绑定一位个人专家。/);
 });
 
 test("会话设置 carries the way into program evolution above its own settings", () => {
-  const markup = settingsMenu("ask_for_dangerous", false, true);
+  const markup = settingsMenu(true);
   assert.match(markup, />程序演进实验</);
   // It is an action, not a setting: it has no current value and no flyout.
-  assert.ok(markup.indexOf("程序演进实验") < markup.indexOf("权限模式"));
+  assert.ok(markup.indexOf("程序演进实验") < markup.indexOf("专家"));
   assert.doesNotMatch(markup, /aria-haspopup="true"[\s\S]*?程序演进实验/);
 
   // Without somewhere to go — a static render — the row is not drawn.
   assert.doesNotMatch(settingsMenu(), /程序演进实验/);
 });
 
+test("会话设置 carries the idea-tree entry under 程序演进实验", () => {
+  const markup = settingsMenu(true, true);
+  assert.match(markup, />研究思路树</);
+  // It sits below the evolve entry and above the expert row, the order the
+  // handoff gives the menu.
+  assert.ok(markup.indexOf("程序演进实验") < markup.indexOf("研究思路树"));
+  assert.ok(markup.indexOf("研究思路树") < markup.indexOf(">专家<"));
+  // A settings menu that cannot open the card does not offer the row.
+  assert.doesNotMatch(settingsMenu(true), /研究思路树/);
+});
+
+test("会话设置 can ask for a review now, and the same row stops one under way", async () => {
+  const calls: string[] = [];
+  const menu = (runningReview: boolean, reviewerEnabled = true) => (
+    <SessionSettingsMenu
+      automaticReviewEnabled={false}
+      onApprovalMode={() => {}}
+      onClose={() => {}}
+      onRunReview={() => { calls.push("run"); }}
+      onStopReview={() => { calls.push("stop"); }}
+      reviewerEnabled={reviewerEnabled}
+      reviewerRunning={runningReview}
+      running={false}
+    />
+  );
+
+  // 自动审阅 is off, and the row is still there: one decides whether a review
+  // happens by itself, the other is the reader asking for one.
+  const idle = renderToStaticMarkup(menu(false));
+  assert.match(idle, />立即审查</u);
+  assert.doesNotMatch(idle, />停止审查</u);
+
+  const busy = renderToStaticMarkup(menu(true));
+  assert.match(busy, />停止审查</u);
+  assert.doesNotMatch(busy, />立即审查</u);
+
+  // A row with nowhere to go is not drawn, as with 程序演进实验 above.
+  assert.doesNotMatch(settingsMenu(), /立即审查/u);
+
+  const row = (view: ReturnType<typeof create>) =>
+    view.root.findAllByType("span").find((node) => node.props.className === "session-menu-label"
+      && (node.props.children === "立即审查" || node.props.children === "停止审查"))?.parent;
+
+  let view;
+  await act(async () => { view = create(menu(true)); });
+  try {
+    const stop = row(view);
+    assert.ok(stop);
+    await act(async () => { (stop.props.onClick as () => void)(); });
+    assert.deepEqual(calls, ["stop"]);
+    // The master switch being off leaves a row that cannot do anything, so it
+    // says so rather than accepting a click the server would ignore.
+    await act(async () => { view.update(menu(false, false)); });
+    const off = row(view);
+    assert.ok(off);
+    assert.equal(off.props.disabled, true);
+  } finally {
+    await act(async () => { view.unmount(); });
+  }
+});
+
+test("without a Session there is nothing to review, so the reviewer rows are not drawn", () => {
+  const markup = renderToStaticMarkup(
+    <SessionSettingsMenu
+      automaticReviewEnabled={undefined}
+      onApprovalMode={() => {}}
+      onClose={() => {}}
+      running={false}
+    />,
+  );
+  // The welcome and draft composers pass no handlers, and rows that would
+  // return early are not offered.
+  assert.doesNotMatch(markup, /自动审阅|审查档位|立即审查|停止审查/u);
+});
+
+test("审查档位 stays open while automatic review is off, because 立即审查 reads it", () => {
+  const menu = (reviewerEnabled: boolean) => renderToStaticMarkup(
+    <SessionSettingsMenu
+      automaticReviewEnabled={false}
+      onApprovalMode={() => {}}
+      onClose={() => {}}
+      onReviewLevel={() => {}}
+      onRunReview={() => {}}
+      reviewerEnabled={reviewerEnabled}
+      reviewLevel="quick"
+      running={false}
+    />,
+  );
+  // The markup of the whole row, up to the label: a `disabled` attribute there
+  // is what takes the choice away.
+  const levelRow = (markup: string) => {
+    const label = markup.indexOf(">审查档位<");
+    return markup.slice(markup.lastIndexOf("<button", label), label);
+  };
+
+  // Automatic review off: the row still chooses what a manual run will do.
+  const available = menu(true);
+  assert.doesNotMatch(levelRow(available), /disabled/u);
+  assert.match(available, /title="自动审阅已关闭；立即审查仍会使用这个档位。"/u);
+  // The master switch off: nothing can run at all, so the row says so.
+  assert.match(levelRow(menu(false)), /disabled=""/u);
+});
+
 test("a permission option says on screen what it allows", () => {
   const markup = renderToStaticMarkup(
-    <PermissionFlyout fullAccess={false} onApprovalMode={() => {}} onClose={() => {}} />,
+    <PermissionFlyout mode="ask_for_dangerous" onApprovalMode={() => {}} onClose={() => {}} />,
   );
   // Both consequences are text in the row. They were `title`s, which only a
   // mouse reaches, and this is the one switch that widens the session's reach.
@@ -188,6 +294,43 @@ test("a permission option says on screen what it allows", () => {
   assert.match(markup, /aria-describedby="session-permission-full-desc"/);
   // The mode in force is the one marked.
   assert.equal(markup.split("is-selected").length - 1, 1);
+  // Idle: no running-turn note, so the flyout is not longer than its choices.
+  assert.doesNotMatch(markup, /session-flyout-note/u);
+});
+
+test("opening the mode switch mid-run says when the change lands", () => {
+  const markup = renderToStaticMarkup(
+    <PermissionFlyout mode="ask_for_dangerous" onApprovalMode={() => {}} onClose={() => {}} running />,
+  );
+  // The note promises exactly what the server does: the switch stops the
+  // session's kernels and shell sessions, and only a request the new policy
+  // covers is settled (a direct-on-machine request still asks separately).
+  assert.match(
+    markup,
+    /class="session-flyout-note">本轮仍在运行：切换影响后续工具调用，并会停掉本会话的科研内核与 Shell 会话（其中的内存状态会丢失；正在执行的工具会先跑完，切换随后生效）；仅结算新策略覆盖的批准，本机直接执行仍需单独确认；只放行当前请求请用「仅允许一次」。/u,
+  );
+});
+
+test("the mid-run note is English in the English interface", () => {
+  // The note is a sentence, not a key: the English interface has to get the
+  // copy from en.ts. The language is module state, so the test puts it back for
+  // whatever runs next.
+  setLanguage("en");
+  try {
+    const markup = renderToStaticMarkup(
+      <PermissionFlyout mode="ask_for_dangerous" onApprovalMode={() => {}} onClose={() => {}} running />,
+    );
+    // React escapes the apostrophes in "session's" as &#x27;, so the sentence is
+    // compared in the form it reaches the document.
+    const expected = EN.composer.permissionRunningHint.replace(/'/gu, "&#x27;");
+    assert.ok(
+      markup.includes(`class="session-flyout-note">${expected}<`),
+      "the English flyout note is the English sentence from en.ts",
+    );
+    assert.doesNotMatch(markup, /本轮仍在运行/u, "the English interface does not print the Chinese note");
+  } finally {
+    setLanguage("zh-CN");
+  }
 });
 
 /** Two experts, enough to tell a catalog from a list of fixed choices. */
@@ -226,14 +369,23 @@ test("the 专家 row names the bound expert rather than saying 无", () => {
   const markup = renderToStaticMarkup(
     <SessionSettingsMenu
       experts={EXPERTS}
-      onApprovalMode={() => {}}
       onClose={() => {}}
-      running={false}
       selectedSpecialistId="e2"
     />,
   );
   assert.match(markup, />literature-searcher</);
   assert.doesNotMatch(markup, />无</);
+});
+
+test("a disabled bound expert stays named with a truthful session hint", () => {
+  const expert = { description: "Searches the literature", id: "e2", name: "literature-searcher", enabled: false } as never;
+  const markup = renderToStaticMarkup(<SessionSettingsMenu experts={[expert]} onClose={() => {}} selectedSpecialistId="e2" />);
+  assert.ok(markup.includes(`literature-searcher · ${TEXT.composer.expertsDisabled}`));
+  assert.ok(markup.includes(TEXT.composer.boundExpertDisabledHint));
+  assert.doesNotMatch(markup, />无</);
+  const flyout = renderToStaticMarkup(<ExpertFlyout loading={false} onClose={() => {}} onSelect={() => {}} selectedId="e2" specialists={[expert]} />);
+  assert.match(flyout, /aria-current="true"[^>]*disabled=""/);
+  assert.ok(flyout.includes(`literature-searcher · ${TEXT.composer.expertsDisabled}`));
 });
 
 test("the search matches names, not words inside a description", () => {
@@ -273,13 +425,16 @@ test("the 专家 row is named by its label and value, and its hint is attached",
   assert.doesNotMatch(markup, /role="tooltip"/);
 });
 
-test("the permission row reads the mode the session is in", () => {
-  assert.match(settingsMenu("always_allow"), />完全访问</);
-  assert.match(settingsMenu("ask_for_dangerous"), />询问</);
-});
-
-test("permission cannot be switched mid-run", () => {
-  assert.match(settingsMenu(undefined, true), /<button[^>]*aria-expanded="false"[^>]*disabled=""/);
+test("the permission mode can be switched mid-run and says it affects later calls", () => {
+  // The server switches the session's policy while a run is active and settles
+  // the request the turn is blocked on (#1330). The footer control is the only
+  // door, so it must stay open — with a title that scopes the change to the
+  // tool calls still to come rather than claiming the run cannot be re-scoped.
+  const markup = render(true, { approvalMode: "ask_for_dangerous" });
+  const trigger = markup.match(/<button[^>]*class="composer-permission[^"]*"[^>]*>/u)?.[0];
+  assert.ok(trigger !== undefined, "the permission control is drawn while running");
+  assert.doesNotMatch(trigger, /disabled=""/, "the run no longer locks the control");
+  assert.match(trigger, /title="权限模式（本轮进行中，更改会影响后续工具调用）"/u);
 });
 
 test("the landing arrangement carries the project and the approval mode under the card", () => {
@@ -355,7 +510,8 @@ test("a row's mark comes from its provider, then from its name", () => {
 
 test("a design's command is a token in front of the sentence, not text", () => {
   const markup = render(false, {
-    seededCommand: { command: "/evolve-design --algorithm puct", nonce: 1, text: "让压缩比更高" },
+    seededCommand: { command: "/evolve-design --algorithm puct", nonce: 1, owner: "s1", text: "让压缩比更高" },
+    surfaceKey: "s1",
   });
   assert.match(markup, /class="composer-command"/u);
   assert.match(markup, /composer-command-text">\/evolve-design --algorithm puct</u);
@@ -393,7 +549,8 @@ test("sending a seeded design joins the token to the sentence once", async () =>
         onUpload={() => {}}
         projects={[]}
         running={false}
-        seededCommand={{ command: "/evolve-design --algorithm puct", nonce: 1, text: "让压缩比更高" }}
+        seededCommand={{ command: "/evolve-design --algorithm puct", nonce: 1, owner: "s1", text: "让压缩比更高" }}
+        surfaceKey="s1"
         selectedModelId="m1"
         uploading={false}
       />,
@@ -446,7 +603,8 @@ test("a seeded design carries the parameters the dialog collected", async () => 
         onUpload={() => {}}
         projects={[]}
         running={false}
-        seededCommand={{ command: "/evolve-design --algorithm puct", direction, nonce: 1, text: "让压缩比更高" }}
+        seededCommand={{ command: "/evolve-design --algorithm puct", direction, nonce: 1, owner: "s1", text: "让压缩比更高" }}
+        surfaceKey="s1"
         selectedModelId="m1"
         uploading={false}
       />,
@@ -465,7 +623,7 @@ test("a seeded design carries the parameters the dialog collected", async () => 
 
 test("a design's flags can be taken back without losing the sentence", async () => {
   const cleared: string[] = [];
-  const element = (seededCommand: { command: string; nonce: number; text: string } | undefined) => (
+  const element = (seededCommand: { command: string; nonce: number; owner: string; text: string } | undefined) => (
     <Composer
       attachments={[]}
       landing
@@ -486,10 +644,11 @@ test("a design's flags can be taken back without losing the sentence", async () 
       running={false}
       seededCommand={seededCommand}
       selectedModelId="m1"
+      surfaceKey="s1"
       uploading={false}
     />
   );
-  const seeded = { command: "/evolve-design --algorithm puct", nonce: 1, text: "让压缩比更高" };
+  const seeded = { command: "/evolve-design --algorithm puct", nonce: 1, owner: "s1", text: "让压缩比更高" };
   let view;
   await act(async () => { view = create(element(seeded)); });
   try {
@@ -516,4 +675,360 @@ test("a deleted model is shown as unavailable instead of selecting the first pro
   const markup = render(false, { selectedModelId: null, unavailableModel: true });
   assert.match(markup, /原模型已删除，请重新选择/u);
   assert.doesNotMatch(markup, /class="model-name">测试模型/u);
+});
+
+test("the permission selector follows the + and settings buttons and names the active mode", () => {
+  const markup = render(false, { approvalMode: "ask_for_dangerous" });
+  const plus = markup.indexOf('class="composer-plus"');
+  const settings = markup.indexOf("composer-settings");
+  const selector = markup.indexOf("composer-permission");
+  assert.ok(plus >= 0 && settings > plus, "+ then settings are drawn first");
+  assert.ok(selector > settings, "the selector is the third control, not tucked into the menu");
+  assert.match(markup, /aria-label="请求批准"/u);
+  assert.match(markup, /composer-permission-label">请求批准</u);
+  assert.doesNotMatch(markup, /composer-permission is-danger/u, "the asking mode is not the warning colour");
+});
+
+test("full access is the one mode drawn in the warning colour", () => {
+  const markup = render(false, { approvalMode: "always_allow" });
+  assert.match(markup, /class="composer-permission is-danger"/u);
+  assert.match(markup, /composer-permission-label">完全访问</u);
+  assert.match(markup, /aria-label="完全访问"/u);
+});
+
+test("the selector opens the two scope explanations and reports the choice", async () => {
+  const chosen: string[] = [];
+  // Opening a composer menu registers a document-level dismissal listener; this
+  // suite mounts React without a DOM, so the one call it makes is stubbed.
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  let view;
+  await act(async () => {
+    view = create(
+      <Composer
+        surfaceKey="s1"
+        approvalMode="always_allow"
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={(mode) => { chosen.push(mode); }}
+        onClearAttachments={() => {}}
+        onCreateProject={() => {}}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={() => {}}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        running={false}
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    );
+  });
+  try {
+    const trigger = view.root.findByProps({ "aria-label": "完全访问" });
+    await act(async () => {
+      (trigger.props.onClick as (event: { stopPropagation: () => void }) => void)({ stopPropagation() {} });
+    });
+    const opened = JSON.stringify(view.toJSON());
+    assert.match(opened, /编辑外部文件和使用互联网时始终询问/u);
+    assert.match(opened, /可不受限制地访问互联网和您电脑上的任何文件/u);
+    const asking = view.root.findByProps({ "aria-label": "请求批准" });
+    await act(async () => { (asking.props.onClick as () => void)(); });
+    assert.deepEqual(chosen, ["ask_for_dangerous"]);
+  } finally {
+    await act(async () => { view.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("with nothing remembered the control asks for approval", () => {
+  // The shell resolves the effective default (project or global defaultApprovalMode)
+  // before the composer sees it; when nothing is set anywhere that default is asking,
+  // so the closed control never needs a third state (#1204 owner decision).
+  const markup = render();
+  assert.match(markup, /aria-label="请求批准"/u);
+  assert.match(markup, /composer-permission-label">请求批准</u);
+  assert.doesNotMatch(markup, /is-danger/u, "asking is not the warning colour");
+});
+
+test("with no mode chosen neither permission option claims to be the choice", () => {
+  const markup = renderToStaticMarkup(<PermissionFlyout onApprovalMode={() => {}} onClose={() => {}} />);
+  assert.equal(markup.split("is-selected").length - 1, 0, "no row is marked");
+  assert.equal(markup.split("session-flyout-check").length - 1, 0, "no tick is drawn");
+});
+
+test("a send that answers false keeps the draft, and the same send then goes out", async () => {
+  // The Idea Tree card defers by answering `false`; the words have to stay in the
+  // box until it confirms, or the reader loses what they typed.
+  const attempts: string[] = [];
+  let accept = false;
+  let view: { root: never; unmount: () => void };
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  await act(async () => {
+    view = create(
+      <Composer
+        surfaceKey="s1"
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={() => {}}
+        onClearAttachments={() => {}}
+        onCreateProject={() => {}}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={(content) => { attempts.push(content); return accept; }}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    ) as never;
+  });
+  try {
+    const textarea = (view!.root as unknown as { findByType: (type: string) => { props: { onChange?: (event: { target: { value: string } }) => void; value?: string } } })
+      .findByType("textarea");
+    await act(async () => { textarea.props.onChange?.({ target: { value: "/idea-tree-team 分析钙钛矿" } }); });
+
+    const send = (view!.root as unknown as { findAllByType: (type: string) => { props: { "aria-label"?: string; onClick?: () => void } }[] })
+      .findAllByType("button")
+      .find((node) => node.props["aria-label"] === TEXT.composer.send);
+    assert.ok(send, "the send button is drawn");
+
+    await act(async () => { send!.props.onClick?.(); });
+    assert.deepEqual(attempts, ["/idea-tree-team 分析钙钛矿"], "the send was attempted");
+    // The deferred send answered false, so the draft is untouched.
+    assert.equal(textarea.props.value, "/idea-tree-team 分析钙钛矿");
+
+    // The card confirmed: the same words, sent once, and the box is cleared.
+    accept = true;
+    await act(async () => { send!.props.onClick?.(); });
+    assert.deepEqual(attempts, ["/idea-tree-team 分析钙钛矿", "/idea-tree-team 分析钙钛矿"]);
+    assert.equal(textarea.props.value, "");
+  } finally {
+    await act(async () => { view!.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("the idea-tree row hands the composer draft to the parameters card", async () => {
+  // The card's token carries the objective, and `create_idea_research` needs
+  // one, so a sentence the reader already wrote is handed to the card instead of
+  // being dropped when it opens — the row used to be called with no text at all.
+  const received: string[] = [];
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  const mounted: Array<ReturnType<typeof create>> = [];
+  await act(async () => {
+    mounted.push(create(
+      <Composer
+        surfaceKey="s1"
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={() => {}}
+        onClearAttachments={() => {}}
+        onCreateProject={() => {}}
+        onIdeaTree={(draft) => { received.push(draft); }}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={() => true}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        running={false}
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    ));
+  });
+  const view = mounted[0];
+  assert.ok(view, "the composer mounted");
+  try {
+    const textarea = view.root.findByType("textarea");
+    await act(async () => { textarea.props.onChange?.({ target: { value: "研究钙钛矿带隙" } }); });
+
+    const trigger = view.root.findAllByType("button").find((node) => node.props["aria-label"] === "会话设置");
+    assert.ok(trigger, "会话设置 is drawn");
+    await act(async () => { trigger.props.onClick?.({ stopPropagation() {} }); });
+
+    const row = view.root.findAllByType("span")
+      .find((node) => node.props.className === "session-menu-label" && node.props.children === TEXT.composer.ideaTree)?.parent;
+    assert.ok(row, "the idea-tree row is drawn");
+    await act(async () => { row.props.onClick?.(); });
+
+    assert.deepEqual(received, ["研究钙钛矿带隙"], "the draft rides with the row");
+  } finally {
+    await act(async () => { view.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("a seeded idea-tree token sends the command with the task written under it", async () => {
+  // The parameters card seeds this token instead of sending anything, so the
+  // send is the reader's: the composer hands the shell the command and the
+  // sentence as the two halves of one message.
+  const sent: { content: string; command?: string }[] = [];
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  const mounted: Array<ReturnType<typeof create>> = [];
+  await act(async () => {
+    mounted.push(create(
+      <Composer
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={() => {}}
+        onClearAttachments={() => {}}
+        onClearCommand={() => {}}
+        onCreateProject={() => {}}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={(content, command) => { sent.push({ content, command }); return true; }}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        running={false}
+        seededCommand={{ command: "/idea-tree-team", nonce: 1, owner: "s1", text: "研究钙钛矿带隙" }}
+        surfaceKey="s1"
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    ));
+  });
+  const view = mounted[0];
+  assert.ok(view, "the composer mounted");
+  try {
+    const send = view.root.findAllByType("button").find((node) => node.props["aria-label"] === TEXT.composer.send);
+    assert.ok(send, "the send button is drawn");
+    await act(async () => { send.props.onClick?.(); });
+    assert.deepEqual(sent, [{ command: "/idea-tree-team", content: "研究钙钛矿带隙" }],
+      "the token and its task leave as one message");
+  } finally {
+    await act(async () => { view.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("an idea-tree token without a task cannot be sent, and asks for a research task", async () => {
+  // The parameters card seeds the token with an empty box; the reader has to
+  // write the question before anything can leave, and the box has to ask for a
+  // research task rather than a design goal.
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  const mounted: Array<ReturnType<typeof create>> = [];
+  await act(async () => {
+    mounted.push(create(
+      <Composer
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={() => {}}
+        onClearAttachments={() => {}}
+        onClearCommand={() => {}}
+        onCreateProject={() => {}}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={() => true}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        running={false}
+        seededCommand={{ command: "/idea-tree-team", nonce: 1, owner: "s1", text: "" }}
+        surfaceKey="s1"
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    ));
+  });
+  const view = mounted[0];
+  assert.ok(view, "the composer mounted");
+  try {
+    const send = () => view.root.findAllByType("button").find((node) => node.props["aria-label"] === TEXT.composer.send);
+    const button = send();
+    assert.ok(button, "the send button is drawn");
+    const textarea = view.root.findByType("textarea");
+
+    assert.equal(button.props.disabled, true, "an empty task cannot be sent");
+    assert.equal(textarea.props.placeholder, TEXT.composer.ideaTreePlaceholder,
+      "the token asks for a research task, not a design goal");
+
+    await act(async () => { textarea.props.onChange?.({ target: { value: "研究钙钛矿带隙" } }); });
+    const enabled = send();
+    assert.ok(enabled, "the send button is drawn");
+    assert.equal(enabled.props.disabled, false, "writing the task enables the send");
+  } finally {
+    await act(async () => { view.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("a seed belongs to the session that created it, not to the one opened next", async () => {
+  // #1434: the parameters card seeds the command instead of sending it, and the
+  // shell clears that seed in an effect — after the composer of the session
+  // being opened has already mounted. So the composer itself has to ignore a
+  // seed whose owner is another surface, in its initial state as well: a
+  // sentence typed in one session must not arrive in the other one's input.
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  const seed = { command: "/idea-tree-team", nonce: 1, owner: "session-b", text: "这是一个测试" };
+  const element = (surfaceKey: string) => (
+    <Composer
+      attachments={[]}
+      models={[{ id: "m1", name: "测试模型" } as never]}
+      onApprovalMode={() => {}}
+      onClearAttachments={() => {}}
+      onCreateProject={() => {}}
+      onOpenSettings={() => {}}
+      onRemoveAttachment={() => {}}
+      onRetryAttachment={() => {}}
+      onSelectModel={() => {}}
+      onSelectProject={() => {}}
+      onSend={() => true}
+      onStop={() => {}}
+      onUpload={() => {}}
+      projects={[]}
+      running={false}
+      seededCommand={seed}
+      selectedModelId="m1"
+      surfaceKey={surfaceKey}
+      uploading={false}
+    />
+  );
+  try {
+    for (const [surfaceKey, expected] of [["session-a", ""], ["session-b", "这是一个测试"]] as const) {
+      let view;
+      await act(async () => { view = create(element(surfaceKey)); });
+      try {
+        const area = view.root.findByProps({ id: "composer-textarea" });
+        assert.equal(area.props.value, expected,
+          `the composer of ${surfaceKey} shows ${expected === "" ? "nothing" : "the sentence"} for a seed owned by session-b`);
+        const drawn = view.root.findAllByType("span").some((node) => node.props.className === "composer-command");
+        assert.equal(drawn, expected !== "", "the token is drawn with the sentence it belongs to, and nowhere else");
+      } finally {
+        await act(async () => { view.unmount(); });
+      }
+    }
+  } finally {
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
 });

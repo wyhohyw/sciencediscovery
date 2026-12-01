@@ -28,6 +28,7 @@ set -a && source .env && set +a
 | `SCIENCE_AGENT_JIUWENSWARM_SKILLS` | `jiuwenswarm` | Install selected Skills into Swarm when default prompt/tools are used; `ours` uses product loading. |
 | `SCIENCE_AGENT_GATEWAY_IDLE_TIMEOUT_MS` | `240000` | Initial no-output/no-progress timeout (`0` is unlimited) |
 | `SCIENCE_AGENT_GATEWAY_TURN_TIMEOUT_MS` | `0` | Initial whole-turn timeout (`0` is unlimited) |
+| `SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS` | `10000` | Model-provider connectivity probe timeout in milliseconds. Values are clamped to 1–60000. The merge-profile real Desktop CI job sets it to `30000`. |
 | `SCIENCE_AGENT_MAX_PARALLEL_TOOL_CALLS` | `10` | Maximum concurrency for explicitly parallel-safe tool calls in one Agent step; positive integer, and `1` makes tool execution serial |
 | `SCIENCE_AGENT_RUNNER_HOST` | `127.0.0.1` | Runner bind address |
 | `SCIENCE_AGENT_RUNNER_PORT` | `4311` | Runner port |
@@ -63,7 +64,7 @@ set -a && source .env && set +a
 | `SCIENCE_AGENT_PACKAGE_CACHE_DIR` | — | Optional pre-populated offline cache; source safety checks still apply. Also the only knob that relocates the package cache: on Windows the cache does not follow the data directory, because a member path has to stay at or under 259 characters. Re-seed it with the current starter-package set (including `pysocks`) before upgrading: a starter upgrade that cannot be served from the cache is skipped with a setup message, and SOCKS-routed pip installs into old task environments expect the package in the cache |
 | `SCIENCE_AGENT_SCIENTIFIC_CHANNELS` | `conda-forge` | Comma-separated allowed channels; built-in TUNA/USTC presets are always recognized |
 | `SCIENCE_AGENT_KERNEL_IDLE_MS` | `0` | Initial persistent-kernel idle timeout (`0` is unlimited) |
-| `SCIENCE_AGENT_WEB_DIR` | `apps/web/dist` | Static UI assets |
+| `SCIENCE_AGENT_WEB_DIR` | `apps/desktop/dist` | Static UI assets; point at `apps/web/dist` to keep serving the older browser UI |
 | `SCIENCE_AGENT_SAMPLE_SESSION` | `1` | Seed one sample Project and Session — a finished analysis with its transcript, runs and workspace — into a data directory that has no conversation of its own. A marker in the data directory keeps a deleted sample from coming back; a data directory that already has conversations is never touched. Set to `0` to start empty |
 | `SCIENCE_AGENT_PAPER_PYTHON_PATH` | `<data-dir>/envs/paper/bin/python` | PDF-worker Python |
 | `SCIENCE_AGENT_PAPER_WORKER_PATH` | `services/paper/paper_worker.py` | PDF-worker entry point |

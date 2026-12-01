@@ -19,7 +19,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ModelRequestError, type ModelTurn, type ModelWireDiagnostics, type streamModelTurn } from "@sciencediscovery/model";
+import { ModelRequestError, type ModelTurn, type ModelUsage, type ModelWireDiagnostics, type streamModelTurn } from "@sciencediscovery/model";
 
 import { isSwarmCompaction, MODEL_RESPONSE_ID_HEADER, startModelGateway, toModelRequest, withoutWithheldNotice, type ModelGatewayLifecycle } from "./jiuwenswarm-model-gateway.js";
 
@@ -29,9 +29,11 @@ test("task admission counts plain replies and rejects excess calls before upstre
   const controller = new AbortController();
   let turns = 0;
   let progress = 0;
+  const usages: Array<ModelUsage | undefined> = [];
   const { calls, streamer } = fakeStreamer(answer(), [["text", "working"]]);
   const g = await startModelGateway(ENDPOINT, POLICY, controller.signal, streamer, undefined, {
     progress() { progress++; }, beforeTurn() { if (++turns > 1) controller.abort(); },
+    onUsage(usage) { usages.push(usage); },
   });
   const compaction = { messages: [{ role: "user", content: "## NON-NEGOTIABLE OUTPUT RULES\nDo NOT call any tools.\nYou are an Execution State Compression Assistant.\n<coverage_check>\n<state_snapshot>" }],
     tools: [{ type: "function", function: { name: "task" } }] };
@@ -52,6 +54,7 @@ test("task admission counts plain replies and rejects excess calls before upstre
     assert.equal(turns, 1, "a task with no tools is still a model turn");
     assert.equal((await post(g, { stream: true, messages: [] })).status, 502);
     assert.equal(calls.length, 3, "the over-budget request must never reach the model");
+    assert.equal(usages.length, 1, "only the admitted task call is accounted, not compaction, housekeeping or refused calls");
   } finally { await g.close(); }
 });
 
@@ -136,6 +139,34 @@ const post = (g: { url: string; token: string }, body: unknown, token = g.token)
 
 const events = async (response: Response) => (await response.text()).split("\n\n").filter((part) => part.startsWith("data: ") && !part.includes("[DONE]"))
   .map((part) => JSON.parse(part.slice(6)));
+
+test("gateway accounting and chat usage preserve reasoning values and missing reports in unary and streaming responses", async () => {
+  for (const stream of [false, true]) for (const reasoningTokens of [undefined, null, 0, 71]) {
+    const usage: ModelUsage = { inputTokens: 100, outputTokens: 80, totalTokens: 180, reasoningTokens };
+    const original = structuredClone(usage);
+    const recorded: Array<ModelUsage | undefined> = [];
+    const { streamer } = fakeStreamer(answer({ usage }));
+    const g = await gatewayWithLifecycle(streamer, { progress() {}, onUsage(value) { recorded.push(value); } });
+    try {
+      const response = await post(g, { stream, messages: [] });
+      const payload = stream ? (await events(response)).at(-1) : await response.json();
+      assert.deepEqual(recorded, [usage]);
+      assert.equal(payload.usage.completion_tokens_details?.reasoning_tokens, reasoningTokens ?? undefined);
+      assert.equal(payload.usage.total_tokens, 180, "reasoning is not added to total again");
+      assert.deepEqual(usage, original);
+    } finally { await g.close(); }
+  }
+  const recorded: Array<ModelUsage | undefined> = [];
+  const { streamer } = fakeStreamer(answer({ usage: undefined }));
+  const g = await gatewayWithLifecycle(streamer, { progress() {}, onUsage(value) { recorded.push(value); } });
+  try {
+    const response = await post(g, { messages: [] });
+    const body: unknown = await response.json();
+    assert.ok(body && typeof body === "object");
+    assert.equal("usage" in body, false);
+    assert.deepEqual(recorded, [undefined], "a call with no provider usage is still an unreported call");
+  } finally { await g.close(); }
+});
 
 test("gateway accepts Swarm's tool-less modality probe controls without changing the configured model", async () => {
   const { calls, streamer } = fakeStreamer(answer());
@@ -1065,6 +1096,71 @@ test("gateway reports an empty terminal turn after reasoning-only output as a mi
   } finally { await g.close(); }
 });
 
+test("gateway retries a reasoning-only empty terminal turn within the same request", async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, "info", (line: string) => lines.push(String(line)));
+  const { createServer } = await import('node:http');
+  let requests = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    requests += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (requests === 1) {
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "weighed the evidence, wrote nothing" } }] })}\n\n`);
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "recovered answer" } }] })}\n\n`);
+    res.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const g = await startModelGateway({ baseUrl: `http://127.0.0.1:${(server.address() as any).port}`, model: 'synthetic', proxy: { mode: 'direct' } }, POLICY, AbortSignal.timeout(5000));
+  try {
+    const response = await fetch(g.url + '/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${g.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'synthetic' }], stream: true }) });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.equal(requests, 2, "the empty terminal turn is replayed once instead of ending the agent turn");
+    assert.equal((body.match(/weighed the evidence/g) ?? []).length, 1, "the retry does not replay hidden reasoning");
+    assert.match(body, /recovered answer/);
+    assert.match(body, /\[DONE\]/);
+    assert.doesNotMatch(body, /empty terminal turn/i, "the recovered request does not surface the hiccup");
+    const summaries = lines.filter(line => line.startsWith("[model-sse-summary] "))
+      .map(line => JSON.parse(line.slice("[model-sse-summary] ".length)));
+    assert.equal(summaries.length, 1, "one summary line for the request that succeeded");
+    assert.deepEqual(summaries[0].retryErrors, ["reasoning_only"]);
+    assert.equal(summaries[0].retries, 1);
+    assert.equal(summaries[0].error, undefined);
+  } finally { await g.close(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
+});
+
+test("gateway stops retrying an empty terminal turn at the bound and reports a readable failure", async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, "info", (line: string) => lines.push(String(line)));
+  const { createServer } = await import('node:http');
+  let requests = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    requests += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const g = await startModelGateway({ baseUrl: `http://127.0.0.1:${(server.address() as any).port}`, model: 'synthetic', proxy: { mode: 'direct' } }, POLICY, AbortSignal.timeout(5000));
+  try {
+    const response = await fetch(g.url + '/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${g.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'synthetic' }] }) });
+    assert.equal(response.status, 502);
+    const body = await response.text();
+    assert.equal(requests, 3, "two retries plus the initial request");
+    assert.match(body, /returned no answer for this step after 2 retries/i);
+    assert.match(body, /empty terminal turn/i);
+    assert.match(body, /requestId=model-/);
+    const summaries = lines.filter(line => line.startsWith("[model-sse-summary] "))
+      .map(line => JSON.parse(line.slice("[model-sse-summary] ".length)));
+    assert.deepEqual(summaries[0].retryErrors, ["empty_completion", "empty_completion"]);
+    assert.deepEqual(summaries[0].error, { classification: "empty_completion" });
+  } finally { await g.close(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
+});
+
 test("gateway retries one reasoning-only network interruption without replaying the hidden thought", async (t) => {
   const lines: string[] = [];
   t.mock.method(console, "info", (line: string) => lines.push(String(line)));
@@ -1091,6 +1187,34 @@ test("gateway retries one reasoning-only network interruption without replaying 
     const record = JSON.parse(summary.slice("[model-sse-summary] ".length));
     assert.deepEqual(record.retryErrors, ["network"]);
     assert.equal(record.retries, 1);
+  } finally { await g.close(); }
+});
+
+test("gateway retries a partial tool-call stream before the call is committed", async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, "info", (line: string) => lines.push(String(line)));
+  let calls = 0;
+  const toolCall = { id: "call-1", name: "echo", args: { word: "a" } };
+  const streamer = (async (_endpoint, _systemPrompt, _history, _tools, _policy, _signal, callbacks) => {
+    calls += 1;
+    callbacks?.onToolCallDelta?.({ index: 0, id: toolCall.id, name: toolCall.name, arguments: '{"word":"a"' });
+    if (calls === 1) throw new Error("terminated");
+    callbacks?.onToolCallDelta?.({ index: 0, arguments: "}" });
+    callbacks?.onWireDiagnostics?.({ ...EMPTY_WIRE, hasToolCalls: true, retryErrors: [], retries: 0 });
+    return answer({ assistantMessage: { role: "assistant", content: "" }, toolCalls: [toolCall] });
+  }) as typeof streamModelTurn;
+  const g = await gateway(streamer);
+  try {
+    const response = await post(g, { stream: true, messages: [] });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.equal(calls, 2);
+    assert.equal((body.match(/"tool_calls":/g) ?? []).length, 1, "the recovered tool call is committed once");
+    assert.match(body, /\[DONE\]/);
+    const summary = lines.find((line) => line.startsWith("[model-sse-summary] "));
+    assert.ok(summary);
+    const record = JSON.parse(summary.slice("[model-sse-summary] ".length));
+    assert.deepEqual(record.retryErrors, ["network"]);
   } finally { await g.close(); }
 });
 
@@ -1137,12 +1261,12 @@ test("gateway stops replaying after the bounded stream retry budget", async (t) 
     const response = await post(g, { stream: false, messages: [] });
     assert.equal(response.status, 502);
     assert.match(await response.text(), /terminated/);
-    assert.equal(calls, 3, "two retries plus the initial request");
+    assert.equal(calls, 5, "four retries plus the initial request");
     const summary = lines.find((line) => line.startsWith("[model-sse-summary] "));
     assert.ok(summary);
     const record = JSON.parse(summary.slice("[model-sse-summary] ".length));
-    assert.deepEqual(record.retryErrors, ["network", "network"]);
-    assert.equal(record.retries, 2);
+    assert.deepEqual(record.retryErrors, ["network", "network", "network", "network"]);
+    assert.equal(record.retries, 4);
     assert.deepEqual(record.error, { classification: "network" });
   } finally { await g.close(); }
 });

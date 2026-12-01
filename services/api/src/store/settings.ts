@@ -20,7 +20,6 @@ import {
   DEFAULT_WEB_SETTINGS,
   type EnabledSkillLibrary,
   FREE_SEARCH_ORDER,
-  IDEA_TREE_THINKING_ROLES,
   isSkillSelectionMode,
   migrateLegacyWebSettings,
   MODEL_THINKING_EFFORTS,
@@ -28,9 +27,8 @@ import {
   SKILL_SELECTION_FIELDS,
   type ConnectorId,
   type FreeSearchEngine,
-  type IdeaTreeRoleThinkingEfforts,
   type IdeaTreeSettings,
-  type IdeaTreeThinkingRole,
+  type IdeaTreeSettingsOverride,
   type PaidSearchProvider,
   type McpProxyPolicies,
   type MemoryGraphSettings,
@@ -74,6 +72,7 @@ export const RUNTIME_SETTINGS_FIELDS = [
   "enabledConnectorIds",
   "enabledSkillLibraries",
   "enabledSkillIds",
+  "ideaTreeOverride",
   "modelId",
   "reviewModelId",
   "reviewThinkingEffort",
@@ -248,7 +247,87 @@ export function normalizeRuntimeSettings(
       normalized[field] = effort;
     }
   }
+  if (hasOwn(value, "ideaTreeOverride")) {
+    const ideaTree = normalizeIdeaTreeOverride(value.ideaTreeOverride, strict);
+    if (ideaTree) normalized.ideaTreeOverride = ideaTree;
+  }
   return normalized;
+}
+
+/** The Idea Tree override belongs to a Session alone: the catalog declares
+ *  `["system", "session"]`, and a Global or Project value would silently become
+ *  every Session's research parameters. Those layers drop it on write. */
+export function withoutIdeaTreeOverride(overrides: RuntimeSettingsOverrides): RuntimeSettingsOverrides {
+  const stripped = { ...overrides };
+  delete stripped.ideaTreeOverride;
+  return stripped;
+}
+
+/** The five Idea Tree fields a Session may override, with the range each
+ *  accepts. Anything else is an unknown field: rejected in strict mode so a typo
+ *  cannot silently leave the global value in place. */
+const IDEA_TREE_OVERRIDE_FIELDS = [
+  "templateId",
+  "explorationIntensity",
+  "maxDepth",
+  "maxNodes",
+  "scoreDirection",
+] as const;
+
+export function normalizeIdeaTreeOverride(
+  value: unknown,
+  strict: boolean,
+): IdeaTreeSettingsOverride | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) {
+    if (strict) throw new Error("ideaTreeOverride must be an object");
+    return undefined;
+  }
+  if (strict) {
+    const unknown = Object.keys(value).find(
+      (key) => !IDEA_TREE_OVERRIDE_FIELDS.includes(key as (typeof IDEA_TREE_OVERRIDE_FIELDS)[number]),
+    );
+    if (unknown) throw new Error(`ideaTreeOverride has an unknown field: ${unknown}`);
+  }
+  const override: IdeaTreeSettingsOverride = {};
+  if (hasOwn(value, "templateId")) {
+    const templateId = value.templateId;
+    if (templateId === "scientific-hypothesis-general/v1" || templateId === "water-treatment-materials/v1") {
+      override.templateId = templateId;
+    } else if (strict) {
+      throw new Error("ideaTreeOverride.templateId is not a registered template");
+    }
+  }
+  if (hasOwn(value, "explorationIntensity")) {
+    const intensity = value.explorationIntensity;
+    if (intensity === "quick" || intensity === "standard" || intensity === "deep") {
+      override.explorationIntensity = intensity;
+    } else if (strict) {
+      throw new Error("ideaTreeOverride.explorationIntensity must be quick, standard, or deep");
+    }
+  }
+  if (hasOwn(value, "scoreDirection")) {
+    const direction = value.scoreDirection;
+    if (direction === "maximize" || direction === "minimize") {
+      override.scoreDirection = direction;
+    } else if (strict) {
+      throw new Error("ideaTreeOverride.scoreDirection must be maximize or minimize");
+    }
+  }
+  const bounds: Record<string, readonly [number, number]> = {
+    maxDepth: [1, 20],
+    maxNodes: [2, 10_000],
+  };
+  for (const [field, [min, max]] of Object.entries(bounds)) {
+    if (!hasOwn(value, field)) continue;
+    const numeric = value[field];
+    if (typeof numeric !== "number" || !Number.isInteger(numeric) || numeric < min || numeric > max) {
+      if (strict) throw new Error(`ideaTreeOverride.${field} must be an integer between ${min} and ${max}`);
+      continue;
+    }
+    override[field as "maxDepth" | "maxNodes"] = numeric;
+  }
+  return Object.keys(override).length ? override : undefined;
 }
 
 const TIMEOUT_SETTING_FIELDS = [
@@ -515,26 +594,6 @@ function boundedInteger(
   return numeric;
 }
 
-/** Per-stage efforts in canonical stage order. A `null` stage inherits. On
- *  write an unknown stage or level is rejected; on load it is dropped. */
-function normalizeRoleThinkingEfforts(input: unknown, strict: boolean): IdeaTreeRoleThinkingEfforts | undefined {
-  if (input === undefined || input === null) return undefined;
-  if (!isRecord(input)) {
-    if (strict) throw new Error("roleThinkingEfforts must be an object");
-    return undefined;
-  }
-  const unknownRole = Object.keys(input).find((role) => !IDEA_TREE_THINKING_ROLES.includes(role as IdeaTreeThinkingRole));
-  if (strict && unknownRole) throw new Error(`roleThinkingEfforts has an unknown stage: ${unknownRole}`);
-  const efforts: IdeaTreeRoleThinkingEfforts = {};
-  for (const role of IDEA_TREE_THINKING_ROLES) {
-    const effort = input[role];
-    if (effort === undefined || effort === null) continue;
-    if (isThinkingEffort(effort)) efforts[role] = effort;
-    else if (strict) throw new Error(`roleThinkingEfforts.${role} must be low, medium, high, xhigh, or max`);
-  }
-  return Object.keys(efforts).length ? efforts : undefined;
-}
-
 /**
  * Normalize an Idea Tree settings update against the current stored value.
  *
@@ -543,11 +602,18 @@ function normalizeRoleThinkingEfforts(input: unknown, strict: boolean): IdeaTree
  * - Numeric fields are range-validated and omitted fields retain the current
  *   value. Template and exploration intensity own research budgets and
  *   assessor definitions, so callers cannot configure them here.
+ * - `roleThinkingEfforts` is no longer a setting: every stage follows the
+ *   research model's own thinking level. A payload that still carries it is
+ *   ignored, and a stored map is dropped on load, so the old per-stage
+ *   overrides stop applying without failing anyone's save.
  */
 export function normalizeIdeaTreeSettings(
   input: UpdateIdeaTreeSettingsRequest,
   current: IdeaTreeSettings,
 ): IdeaTreeSettings {
+  // `maxTokensPerCall` used to live here (#1281). A stored settings row or a
+  // stale client may still send it; it is dropped silently rather than rejected,
+  // so an upgraded deployment reads its own catalog without a migration.
   const retiredField = [
     "maxRounds",
     "candidatesPerRound",
@@ -559,7 +625,6 @@ export function normalizeIdeaTreeSettings(
   if (retiredField) throw new Error(`${retiredField} is configured by the selected template and exploration intensity`);
   const templateId = input.templateId ?? current.templateId;
   const explorationIntensity = input.explorationIntensity ?? current.explorationIntensity;
-  const maxTokensPerCall = boundedInteger(input.maxTokensPerCall, "maxTokensPerCall", 256, 32768, current.maxTokensPerCall ?? 32768);
   const maxTokens = input.maxTokens === null ? null : input.maxTokens === undefined ? current.maxTokens ?? null
     : boundedInteger(input.maxTokens, "maxTokens", 1, Number.MAX_SAFE_INTEGER, 1);
   const maxDepth = boundedInteger(input.maxDepth, "maxDepth", 1, 20, current.maxDepth);
@@ -576,20 +641,16 @@ export function normalizeIdeaTreeSettings(
   const propagateInsightSystemPrompt = hasOwn(input, "propagateInsightSystemPrompt")
     ? optionalString(input.propagateInsightSystemPrompt)
     : current.propagateInsightSystemPrompt;
-  const roleThinkingEfforts = hasOwn(input, "roleThinkingEfforts")
-    ? normalizeRoleThinkingEfforts(input.roleThinkingEfforts, true)
-    : current.roleThinkingEfforts;
   return {
     templateId,
     explorationIntensity,
-    maxTokens, maxTokensPerCall,
+    maxTokens,
     maxDepth,
     maxNodes,
     scoreDirection,
     ...(designSystemPrompt ? { designSystemPrompt } : {}),
     ...(aggregatorSystemPrompt ? { aggregatorSystemPrompt } : {}),
     ...(propagateInsightSystemPrompt ? { propagateInsightSystemPrompt } : {}),
-    ...(roleThinkingEfforts ? { roleThinkingEfforts: structuredClone(roleThinkingEfforts) } : {}),
   };
 }
 
@@ -609,7 +670,6 @@ export function resolveIdeaTreeSettings(value: unknown): IdeaTreeSettings {
       ? value.explorationIntensity
       : DEFAULT_IDEA_TREE_SETTINGS.explorationIntensity,
     maxTokens: typeof value.maxTokens === "number" ? value.maxTokens : null,
-    maxTokensPerCall: typeof value.maxTokensPerCall === "number" ? value.maxTokensPerCall : 32768,
     maxDepth: typeof value.maxDepth === "number" ? value.maxDepth : DEFAULT_IDEA_TREE_SETTINGS.maxDepth,
     maxNodes: typeof value.maxNodes === "number" ? value.maxNodes : DEFAULT_IDEA_TREE_SETTINGS.maxNodes,
     scoreDirection: value.scoreDirection === "maximize" || value.scoreDirection === "minimize"
@@ -625,7 +685,5 @@ export function resolveIdeaTreeSettings(value: unknown): IdeaTreeSettings {
       ? { propagateInsightSystemPrompt: value.propagateInsightSystemPrompt.trim() }
       : {}),
   };
-  const roleThinkingEfforts = normalizeRoleThinkingEfforts(value.roleThinkingEfforts, false);
-  if (roleThinkingEfforts) current.roleThinkingEfforts = roleThinkingEfforts;
   return current;
 }

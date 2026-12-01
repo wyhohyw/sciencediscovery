@@ -36,7 +36,8 @@ import type {
   ShellExecutionResult,
 } from "@sciencediscovery/schema";
 
-import { appendBounded, executePython, executeShell, localPythonPackageCandidatePaths, RESOURCE_LIMIT_MODE, sandboxLaunchProfile, truncateToBudget, validatedWorkspace } from "./executor.js";
+import { waitUntil } from "../../../test/helpers/wait-until.js";
+import { appendBounded, boundedExecutionTimeoutMs, executePython, executeShell, localPythonPackageCandidatePaths, RESOURCE_LIMIT_MODE, sandboxLaunchProfile, truncateToBudget, validatedWorkspace } from "./executor.js";
 import { EnvironmentStore } from "./environment-store.js";
 import { ExecutionManager } from "./execution-manager.js";
 import { RunnerReadiness } from "./readiness.js";
@@ -58,6 +59,19 @@ const protenixPipelineScriptsDir = resolve(
   "antibody-design",
   "scripts",
 );
+
+test("managed execution keeps the stricter of the request and Runner execution limits", () => {
+  // Both sides are upper bounds; 0 means unlimited on either side.
+  assert.equal(boundedExecutionTimeoutMs(undefined, 0), 0);
+  assert.equal(boundedExecutionTimeoutMs(undefined, 60_000), 60_000);
+  assert.equal(boundedExecutionTimeoutMs(5_000, 0), 5_000);
+  assert.equal(boundedExecutionTimeoutMs(0, 60_000), 60_000);
+  assert.equal(boundedExecutionTimeoutMs(0, 0), 0);
+  assert.equal(boundedExecutionTimeoutMs(5_000, 60_000), 5_000);
+  assert.equal(boundedExecutionTimeoutMs(60_000, 5_000), 5_000);
+  assert.throws(() => boundedExecutionTimeoutMs(-1, 0), /non-negative integer/);
+  assert.throws(() => boundedExecutionTimeoutMs(1.5, 0), /non-negative integer/);
+});
 
 test("appendBounded treats remaining room 0 as empty, not unlimited", () => {
   const exhausted = appendBounded("already-full", Buffer.from("more-stderr"), 10, 10);
@@ -158,6 +172,21 @@ function pythonForTest(): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * Poll a submitted NPU job until it leaves `queued` and `running`. The broker runs it as a separate
+ * process, so the wait is a wall-clock deadline: a count of short polls ran out on a loaded host
+ * while the job was still correct.
+ */
+async function settledNpuJob(origin: string, submitted: NpuJob): Promise<NpuJob> {
+  return await waitUntil(async () => await (await fetch(`${origin}/npu/jobs/${submitted.id}?session_id=session-test`, {
+    headers: { authorization: "Bearer runner-test-token" },
+  })).json() as NpuJob, (job) => job.state !== "queued" && job.state !== "running", {
+    intervalMs: 10,
+    description: `NPU job ${submitted.id} finishing`,
+    describe: (job) => `state ${job.state}`,
+  });
 }
 
 function createNpuTestServer(runnerConfig: RunnerConfig, pythonPath: string) {
@@ -806,7 +835,9 @@ test("managed Shell HTTP submission detaches, exposes incremental logs, queues w
     }
   };
   const first = await fetch(`${origin}/shell-executions`, signedExecutionInit("runner-test-token", {
-    agentId: "main", executionId: "managed-first", workspaceRoot, permissionEpoch: epoch(), executionTimeoutMs: 1,
+    // 0 leaves only the Runner's 60s bound in effect, so returning the HTTP
+    // response early must not kill the job.
+    agentId: "main", executionId: "managed-first", workspaceRoot, permissionEpoch: epoch(), executionTimeoutMs: 0,
     code: "printf 'training-started\\n'; while :; do sleep 1; done",
   }));
   assert.equal(first.status, 202, await first.text());
@@ -832,6 +863,42 @@ test("managed Shell HTTP submission detaches, exposes incremental logs, queues w
   }));
   assert.equal(replay.status, 409);
   assert.equal((await replay.json() as { code: string }).code, "EXECUTION_ID_CONFLICT");
+});
+
+test("managed Shell HTTP submission enforces the request's Execution timeout when the Runner has none", async (context) => {
+  const { dataDir, workspaceRoot } = await workspaceFixture(context);
+  // Settings > Timeouts > Execution timeout is persisted as runnerExecTimeoutMs
+  // and the API relays it as executionTimeoutMs. The Runner env default is
+  // unlimited, so discarding the request's bound let `sleep 10` run to the end.
+  const server = createRunnerServer({ ...config(dataDir), execTimeoutMs: 0 });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  context.after(() => new Promise<void>((done) => server.close(() => done())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const headers = { authorization: "Bearer runner-test-token" };
+  const owner = new URLSearchParams({ sessionId: epoch().sessionId, agentId: "main" });
+  const get = async () => (await fetch(`${origin}/shell-executions/managed-request-timeout?${owner}`, { headers }))
+    .json() as Promise<import("@sciencediscovery/schema").ManagedExecution>;
+
+  const submitted = await fetch(`${origin}/shell-executions`, signedExecutionInit("runner-test-token", {
+    agentId: "main", executionId: "managed-request-timeout", workspaceRoot, permissionEpoch: epoch(),
+    executionTimeoutMs: 5_000, code: "sleep 10; echo finished",
+  }));
+  assert.equal(submitted.status, 202, await submitted.text());
+
+  // Wait past the payload's natural 10s lifetime: before the fix the execution
+  // completes and echoes `finished` instead of failing at the 5s bound.
+  let execution = await get();
+  const deadline = Date.now() + 20_000;
+  while (execution.state !== "failed" && execution.state !== "completed" && Date.now() < deadline) {
+    await new Promise((done) => setTimeout(done, 20));
+    execution = await get();
+  }
+  assert.equal(execution.state, "failed");
+  assert.match(execution.error ?? "", /Shell execution timed out after 5000 ms/);
+  const logs = await (await fetch(`${origin}/shell-executions/managed-request-timeout/logs?${owner}`, { headers }))
+    .json() as import("@sciencediscovery/schema").ExecutionLogPage;
+  assert.equal(logs.chunks.some((chunk: { text: string }) => chunk.text.includes("finished")), false,
+    "the command must be terminated before its final output");
 });
 
 test("an unavailable managed Shell accepts the managed request and records a deterministic pre-admission failure", async (context) => {
@@ -1106,13 +1173,7 @@ test("runner NPU Broker runs a signed allowlisted smoke job", async (context) =>
   }))).json() as NpuJob;
   assert.equal(submitted.state, "queued");
 
-  let job = submitted;
-  for (let attempt = 0; attempt < 300 && job.state !== "succeeded"; attempt += 1) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    job = await (await fetch(`${origin}/npu/jobs/${job.id}?session_id=session-test`, {
-      headers: { authorization: "Bearer runner-test-token" },
-    })).json() as NpuJob;
-  }
+  const job = await settledNpuJob(origin, submitted);
   assert.equal(job.state, "succeeded", job.logs.stderr || job.logs.stdout);
   assert.equal(job.exitCode, 0);
   assert.equal(job.logs.truncated, false);
@@ -1333,13 +1394,7 @@ test("runner NPU Broker runs the Protenix manager workload through its own allow
   }))).json() as NpuJob;
   assert.equal(submitted.state, "queued");
 
-  let job = submitted;
-  for (let attempt = 0; attempt < 300 && job.state !== "succeeded"; attempt += 1) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    job = await (await fetch(`${origin}/npu/jobs/${job.id}?session_id=session-test`, {
-      headers: { authorization: "Bearer runner-test-token" },
-    })).json() as NpuJob;
-  }
+  const job = await settledNpuJob(origin, submitted);
   assert.equal(job.state, "succeeded", job.logs.stderr || job.logs.stdout);
   assert.equal(job.exitCode, 0);
   assert.match(job.logs.stdout, /RUN_DIR=.*broker-protenix-test/);
@@ -1472,13 +1527,7 @@ test("runner NPU Broker rewrites workspace helper directory arguments even when 
   }))).json() as NpuJob;
   assert.equal(submitted.state, "queued");
 
-  let job = submitted;
-  for (let attempt = 0; attempt < 300 && job.state !== "succeeded"; attempt += 1) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    job = await (await fetch(`${origin}/npu/jobs/${job.id}?session_id=session-test`, {
-      headers: { authorization: "Bearer runner-test-token" },
-    })).json() as NpuJob;
-  }
+  const job = await settledNpuJob(origin, submitted);
   assert.equal(job.state, "succeeded", job.logs.stderr || job.logs.stdout);
   assert.match(job.logs.stdout, /no workspace helpers run ok/);
   await stat(resolve(fixture.workspaceRoot, "antibody_pipeline", "helpers"));
@@ -1866,13 +1915,7 @@ test("runner NPU Broker loads allowlisted workloads from config", async (context
   }))).json() as NpuJob;
   assert.equal(submitted.state, "queued");
 
-  let job = submitted;
-  for (let attempt = 0; attempt < 300 && job.state !== "succeeded"; attempt += 1) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    job = await (await fetch(`${origin}/npu/jobs/${job.id}?session_id=session-test`, {
-      headers: { authorization: "Bearer runner-test-token" },
-    })).json() as NpuJob;
-  }
+  const job = await settledNpuJob(origin, submitted);
   assert.equal(job.state, "succeeded", job.logs.stderr || job.logs.stdout);
   assert.match(job.logs.stdout, /custom workload ok/);
   assert.equal(await readFile(resolve(fixture.workspaceRoot, "antibody_pipeline", "custom-result.txt"), "utf8"), "custom:configured-workload-test");
@@ -1906,13 +1949,7 @@ test("runner NPU Broker rejects repo command templates that resolve outside the 
   }))).json() as NpuJob;
   assert.equal(submitted.state, "queued");
 
-  let job = submitted;
-  for (let attempt = 0; attempt < 300 && job.state !== "failed"; attempt += 1) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-    job = await (await fetch(`${origin}/npu/jobs/${job.id}?session_id=session-test`, {
-      headers: { authorization: "Bearer runner-test-token" },
-    })).json() as NpuJob;
-  }
+  const job = await settledNpuJob(origin, submitted);
   assert.equal(job.state, "failed");
   assert.match(job.error ?? "", /repo: path must resolve inside the repository/);
 });
@@ -2300,11 +2337,12 @@ test("managed recovery HTTP contract returns original receipts, scoped conflicts
   }
   const owner = new URLSearchParams({ sessionId: input.permissionEpoch.sessionId, agentId: input.agentId });
   const headers = { authorization: "Bearer runner-test-token" };
-  let execution = accepted;
-  for (let poll = 0; poll < 100 && execution.state !== "completed"; poll++) {
-    await new Promise(done => setTimeout(done, 5));
-    execution = await fetch(`${origin}/shell-executions/cpu-http?${owner}`, { headers }).then(response => response.json()) as typeof execution;
-  }
+  // The execution finishes in the background; wait against a deadline, not a count of polls.
+  const execution = await waitUntil(
+    async () => await fetch(`${origin}/shell-executions/cpu-http?${owner}`, { headers }).then(response => response.json()) as typeof accepted,
+    (current) => current.state !== "queued" && current.state !== "running",
+    { intervalMs: 5, description: "managed execution cpu-http finishing", describe: (current) => `state ${current.state}` },
+  );
   assert.equal(execution.state, "completed");
   assert.equal(launches, 1);
   assert.equal(execution.evidence?.processTerminated, true);

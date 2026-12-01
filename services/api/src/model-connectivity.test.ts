@@ -22,7 +22,7 @@ import type { AddressInfo } from "node:net";
 
 import { setModelCatalogSnapshot, type ModelConnectivityTestResult, type ModelProfile } from "@sciencediscovery/schema";
 
-import { ModelConnectivityTestCoordinator, testModelConnectivity } from "./model-connectivity.js";
+import { DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS, ModelConnectivityTestCoordinator, modelConnectivityTimeoutMs, testModelConnectivity } from "./model-connectivity.js";
 
 function profile(baseUrl: string): ModelProfile {
   return {
@@ -62,6 +62,15 @@ async function withProvider<T>(
 }
 
 const directProxy = () => ({ mode: "direct" } as const);
+
+test("model connectivity timeout configuration keeps the product default and bounds CI overrides", () => {
+  assert.equal(modelConnectivityTimeoutMs({}), DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS);
+  assert.equal(modelConnectivityTimeoutMs({ SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS: "" }), DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS);
+  assert.equal(modelConnectivityTimeoutMs({ SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS: "30000" }), 30_000);
+  assert.equal(modelConnectivityTimeoutMs({ SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS: "not-a-number" }), DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS);
+  assert.equal(modelConnectivityTimeoutMs({ SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS: "999999" }), 60_000);
+  assert.equal(modelConnectivityTimeoutMs({ SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS: "0" }), 1);
+});
 
 test("CFG-R02: every compatibility dispatch has a final destination guard, including the tool-result round trip", async () => {
   const provider = await protocolProvider("all"); let checks = 0;
@@ -122,7 +131,7 @@ test("an endpoint that rejects the variant's thinking control is still reported 
     // model whose streaming chat works must not fail this check.
     assert.equal(tested.ok, true);
     assert.equal(tested.category, "ok");
-    assert.match(tested.message, /retrying without the thinking control/);
+    assert.match(tested.message, /retrying without the field this endpoint rejects/);
     assert.equal(bodies.length, 2, "one rejected attempt plus one retry");
     assert.deepEqual(bodies[0]?.thinking, { type: "disabled" });
     assert.equal("thinking" in (bodies[1] ?? {}), false, "the retry must not resend the control the endpoint named");
@@ -165,7 +174,7 @@ test("the retry strips the named control even when the catalog rewrites the thin
         resolveProxy: directProxy,
       });
       assert.equal(tested.ok, true);
-      assert.match(tested.message, /retrying without the thinking control/);
+      assert.match(tested.message, /retrying without the field this endpoint rejects/);
       assert.equal(bodies.length, 2, "one rejected attempt plus one retry");
       assert.equal(bodies[0]?.reasoning_effort, "max", "the catalog turns the requested mode into the declared default");
       assert.equal("reasoning_effort" in (bodies[1] ?? {}), false, "the retry strips the control the endpoint named");

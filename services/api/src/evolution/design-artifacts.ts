@@ -18,7 +18,6 @@ import { dirname, join } from "node:path";
 
 import type { RemoteComputeClient } from "@sciencediscovery/executor";
 import {
-  effectiveRunnerIds,
   type ScientificArtifactKind,
   type ScientificArtifactVersion,
 } from "@sciencediscovery/schema";
@@ -141,7 +140,7 @@ export async function publishMeasuredDesign(options: {
   if (!session) return;
   const project = options.store.getProject(session.projectId);
   if (!project) return;
-  const hostId = effectiveRunnerIds(project, session).find((id) => id !== "local");
+  const hostId = options.store.effectiveRunnerIds(options.sessionId).find((id) => id !== "local");
   if (hostId) {
     const indexPath = `antigen_epitope/results/${digest}/index.json`;
     try {

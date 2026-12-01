@@ -49,6 +49,10 @@ import { EvolveRuntimeDialog } from "./EvolveRuntimeDialog.js";
 
 
 export interface EvolveCreateDialogProps {
+  /** A search already owns this Session. The server starts one at a time, so
+   *  the form stays readable but cannot be sent; the card in the transcript is
+   *  how that search is reached. */
+  activeRun: boolean;
   archived: boolean;
   error?: string;
   /** The search a command already chose, carried through the setup detour so
@@ -69,6 +73,13 @@ export interface EvolveCreateDialogProps {
    *  still work. */
   onGenerateDirection?: (task: string, signal: AbortSignal) => Promise<EvolveDirectionInput>;
   onInitialize: () => void;
+  /** Re-read the runtime when the form opens. The dialog is handed the state
+   *  the app read earlier; a sidecar that died since then would otherwise
+   *  still show 就绪, hide the "runtime cannot run the search" banner and let
+   *  开始设计 spend a design turn on a runtime that cannot execute it. One
+   *  cheap read on open; while the form stays open the hook's own slow poll
+   *  keeps it current. */
+  onRefreshStatus?: () => Promise<void>;
   /** The command with the task after it, plus the confirmed parameters when
    *  the panel was used. It is placed in the composer, never sent here. */
   onSend: (command: string, direction?: EvolveDirectionInput) => void;
@@ -79,6 +90,7 @@ export interface EvolveCreateDialogProps {
 const VARIANTS = ["puct", "openevolve", "cdr"] as const;
 
 export function EvolveCreateDialog({
+  activeRun,
   archived,
   error,
   initialAlgorithm,
@@ -88,6 +100,7 @@ export function EvolveCreateDialog({
   onClose,
   onGenerateDirection,
   onInitialize,
+  onRefreshStatus,
   onSend,
   running,
   status,
@@ -121,6 +134,11 @@ export function EvolveCreateDialog({
   const task = useRef<HTMLTextAreaElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
   const fields = useRef<HTMLDivElement>(null);
+  /** The custom-parameter panel. Below the task and the settings, so in a short
+   *  window switching it on used to change nothing visible: the panel opened
+   *  under the fold. Turning the switch on is the request to edit parameters,
+   *  so the panel is brought to the top of the scrolling area. */
+  const directionPanel = useRef<HTMLDivElement>(null);
   /** Whether the fields continue below the fold. The actions stay pinned, so
    *  without this the form looks complete at the cut and the parameters are
    *  never found in a short window. */
@@ -135,6 +153,19 @@ export function EvolveCreateDialog({
     const end = node.value.length;
     node.setSelectionRange(end, end);
   }, []);
+
+  // Opening the form is the moment readiness decides a purchase: re-read it
+  // rather than trust a state the app may have read minutes ago. Cheap and
+  // once per open — a dead sidecar turns into the banner below and a disabled
+  // 开始设计 before the user has typed anything.
+  useEffect(() => {
+    void onRefreshStatus?.();
+  }, [onRefreshStatus]);
+
+  useEffect(() => {
+    if (!customScope) return;
+    directionPanel.current?.scrollIntoView({ block: "start" });
+  }, [customScope]);
 
   useEffect(() => {
     const node = scrollArea.current;
@@ -186,8 +217,9 @@ export function EvolveCreateDialog({
     if (ready) setDetails(false);
   }, [ready]);
   const blocked = archived ? TEXT.evolve.create.blockedArchived
-    : running ? TEXT.evolve.create.blockedRunning
-      : undefined;
+    : activeRun ? TEXT.evolve.create.blockedSearch
+      : running ? TEXT.evolve.create.blockedRunning
+        : undefined;
   const canSend = ready && blocked === undefined
     && goal.trim() !== ""
     && (!customScope || Boolean(direction?.editable.length));
@@ -385,6 +417,7 @@ export function EvolveCreateDialog({
               <div
                 className="evolve-create-direction"
                 hidden={!customScope}
+                ref={directionPanel}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
                 }}

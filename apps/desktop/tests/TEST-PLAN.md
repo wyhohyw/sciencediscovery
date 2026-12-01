@@ -177,21 +177,20 @@
    形成层叠上下文；`.ctx-menu` 虽然 `z-index: 300`，但被限制在这个上下文里，
    超出 296px 侧栏的部分被右侧 `.main-area` 盖住。真实点击落在空白页面上。
    用例改为点击菜单左缘（`position: { x: 10, y: 10 }`）并在此记录。
-3. **从设置页打开的确认框点不到“删除/确认”。** `SystemSettingsDialog` 的
-   `.config-backdrop` 是 `z-index: 1200` 的全屏层，确认框的遮罩在其下方，
-   确认按钮虽然被画出来，但真实点击会落在设置层的 `.settings-group-detail` 上。
-   键盘（Enter）仍能触发同一个动作，所以不是无法完成，而是只能用键盘。
-   证据：`settings-interactions.spec.ts`（删除专家、删除 MCP）与
-   `remote-hosts.spec.ts`（删除机器）都只能用 `press("Enter")`。
+3. **已验证修复：设置页确认框支持鼠标删除。** 当前 `.modal-backdrop`
+   的 `z-index: 1300` 高于 `.config-backdrop` 的 `1200`。
+   `settings-interactions.spec.ts` 的专家删除已使用真实 `click()`；
+   `journey-desktop-specialist-toggle.spec.ts` 在真实 API 上覆盖中英文取消及
+   鼠标确认删除。其他用例保留 Enter 不代表指针操作不可用。
 4. **设置页没有任何关闭控件，“点遮罩关闭”也永远触发不了。** 关闭逻辑挂在
    `.config-backdrop` 的 `onMouseDown`（只有 `event.target === currentTarget`
    才关），但 `.config-panel { flex: 1 }` 填满整个 backdrop，中间没有可点的
    空隙；#565 又去掉了页脚与“关闭设置”按钮。于是只剩两条出路：键盘 Escape，
    或侧栏的「会话」。指针用户如果不知道后者，会觉得被困在设置里。
    `settings-interactions.spec.ts` 与 `settings.spec.ts` 都按 Escape 退出。
-5. **MCP 测试的 toast 打印原始状态值。** `TEXT.settings.system.mcp.tested(status)`
-   直接拼接服务端返回的 `ready`/`error`，中文界面上出现
-   “测试结果：ready”。用例按现状断言并在此记录。
+5. **MCP 测试反馈。** 本次修改用本地化文案及提示颜色区分连接成功、服务端错误与待授权状态；
+   不再将 `ready`/`error` 原始状态拼入提示。待授权的停用服务器也不能报告测试成功。
+   覆盖入口：`settings-interactions.spec.ts` 与 `mcp-servers-create.test.tsx`。
 6. **SessionBar 在时间不可解析时留下一个孤立的圆点。** `stamp()` 对非法时间
    返回空串，但分隔符 `<span className="sep" />` 无条件渲染，于是标题栏出现
    “项目 · ”后面什么都没有。纯视觉问题，`session-bar.test.tsx` 固定了现状。

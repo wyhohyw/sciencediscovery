@@ -15,6 +15,7 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
 
 import { Markdown } from "../Markdown.js";
+import { formatBytes } from "../app/format-bytes.js";
 import type { ApiClient } from "../api/client.js";
 import type { ToolDetail } from "../app/tool-io.js";
 import { RunFailureCard } from "./RunFailureCard.js";
@@ -26,13 +27,18 @@ import type {
   ComposerReference,
   PermissionDecision,
   PermissionRequest,
+  SessionRunBlockedReason,
   SessionRunStatus,
   Subagent,
+  WorkspaceFile,
+  WorkspaceFileOrigin,
 } from "../api/types.js";
 import { CheckpointAnsweredProvider } from "./CheckpointCard.js";
 import { collapseHint } from "./collapse-hint.js";
 import { PermissionCard } from "./PermissionCard.js";
 import { ThinkingBlock } from "./ThinkingBlock.js";
+import { TurnArtifactStrip } from "./TurnArtifactStrip.js";
+import type { TurnArtifact, TurnArtifacts } from "../app/turn-artifacts.js";
 import { ToolCard } from "./ToolCard.js";
 import { RowMenu, type MenuState } from "./RowMenu.js";
 
@@ -51,7 +57,7 @@ export function AssistantAvatar() {
 }
 
 /** Actions belong to the completed reply they act on. */
-function AnswerTools({ content, onBranch }: { content: string; onBranch?: () => void }) {
+function AnswerTools({ content, onBranch, usage }: { content: string; onBranch?: () => void; usage?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const [menu, setMenu] = useState<MenuState>();
 
@@ -80,6 +86,7 @@ function AnswerTools({ content, onBranch }: { content: string; onBranch?: () => 
         )}
       </button>
       {onBranch ? <button className="answer-tool" aria-label={TEXT.researchPackage.messageMenu} aria-haspopup="menu" type="button" onClick={event => setMenu({ x: event.clientX, y: event.clientY, items: [{ label: TEXT.researchPackage.branch, onSelect: onBranch }] })}>⋯</button> : null}
+      {usage}
       <RowMenu menu={menu} onClose={() => setMenu(undefined)} />
     </div>
   );
@@ -102,7 +109,9 @@ export function AnswerBlock({
   onReferenceClick,
   references,
   truncated,
+  usage,
 }: {
+  usage?: ReactNode;
   onBranch?: () => void;
   /** The copy/feedback row belongs under a finished answer, not under the
    *  prose a folded run wrote on its way to one. */
@@ -127,7 +136,7 @@ export function AnswerBlock({
         <div className="workspace-empty">{TEXT.conversation.truncatedBody}</div>
       ) : null}
       {live ? <span className="spinner" /> : null}
-      {actions === true && !live ? <AnswerTools content={content} onBranch={onBranch} /> : null}
+      {actions === true && !live ? <AnswerTools content={content} onBranch={onBranch} usage={usage} /> : null}
     </div>
   );
 }
@@ -135,6 +144,7 @@ export function AnswerBlock({
 /** What the tool cards need beyond the turn itself. Bundled because every one
  *  of them threads through unchanged. */
 interface ToolContext {
+  blockedReason?: SessionRunBlockedReason;
   client: ApiClient;
   deciding: ReadonlySet<string>;
   interactive: boolean;
@@ -269,6 +279,7 @@ function TurnBlock({
         <ToolCard
           authorized={tools.permissions.some((entry) =>
             entry.request.state === "allowed" && entry.request.toolCallId === tool.trace.id)}
+          blockedReason={tools.blockedReason}
           client={tools.client}
           key={`tool-${tool.id}`}
           onOpenTool={tools.onOpenTool}
@@ -347,6 +358,118 @@ function StopDivider({ reason, word }: { reason?: string; word: string }) {
   );
 }
 
+/** Imported files are registered as artifacts when they arrive, so the notice
+ *  offers no publish action for them; the server refuses to stamp them with a
+ *  run that did not write them. */
+const IMPORTED_FILE_ORIGINS: ReadonlySet<WorkspaceFileOrigin> = new Set([
+  "mcp-download",
+  "remote-compute",
+  "upload",
+]);
+
+/**
+ * The workspace a stopped run leaves on screen, with the reader's route into
+ * 产物.
+ *
+ * A model declares artifacts at the end of its turn; a run stopped (or failed)
+ * before that call leaves files in the workspace with nothing in the transcript
+ * saying so. The terminal event carries the same workspace listing
+ * `run.completed` does, and this notice lists it.
+ *
+ * The heading names the workspace, not this run's output: the listing is the
+ * whole workspace (the aborted write is not always attributable), so it can
+ * include uploads and files an earlier run published. Rows the server cannot
+ * attribute to a run — imports — therefore carry no action, and publishing is
+ * always explicit: declaring automatically would deliver intermediates the
+ * model never meant to publish (`analysis.py`, a backup plan). Nothing reaches
+ * 产物 until the reader presses one row.
+ *
+ * Every file in the event gets a row and its own action: the event is already
+ * bounded at the workspace listing bound, the list scrolls, and a row the
+ * reader cannot see is a file the reader cannot publish anywhere in the desktop.
+ * The heading says "at least" once the listing reaches that bound, because the
+ * scan stops there and the received count is then a floor, not the total.
+ *
+ * The bound duplicates the server's `MAX_WORKSPACE_SCAN_FILES`
+ * (packages/workspace/src/workspace.ts): the desktop cannot import that package,
+ * so the number is repeated here and a test reads the server source to fail when
+ * either side moves alone.
+ */
+export const WORKSPACE_LISTING_BOUND = 500;
+
+function StoppedRunFiles({
+  failed,
+  files,
+  onPublishArtifact,
+  runId,
+}: {
+  failed: boolean;
+  files: WorkspaceFile[];
+  onPublishArtifact?: (path: string, runId: string) => Promise<unknown>;
+  runId?: string;
+}) {
+  const [outcome, setOutcome] = useState<ReadonlyMap<string, "failed" | "published" | "publishing">>(new Map());
+  if (files.length === 0) return null;
+  // Without a run id there is nothing to record the version under, and a
+  // read-only transcript has no writer at all: the list stays information.
+  const publishable = onPublishArtifact !== undefined && runId !== undefined;
+  const settle = (path: string, next: "failed" | "published" | "publishing") => {
+    setOutcome((current) => new Map(current).set(path, next));
+  };
+  const publish = (path: string) => {
+    if (!publishable) return;
+    settle(path, "publishing");
+    void onPublishArtifact(path, runId).then(
+      () => settle(path, "published"),
+      () => settle(path, "failed"),
+    );
+  };
+  const failure = [...outcome.values()].includes("failed");
+  // The scan stops at this many files, so a listing that reaches it is a floor:
+  // saying "the workspace has 500 files" would understate a larger workspace.
+  const atLeast = files.length >= WORKSPACE_LISTING_BOUND;
+  // Deliberately not the marked notice row: the reader stopped this run, so it
+  // gets no warning mark — the divider already says it stopped, and this block
+  // only answers "what is left and what can I do with it".
+  return (
+    <div className="stopped-files">
+      <div className="status-strip">
+        {failed ? TEXT.conversation.failedFiles(files.length, atLeast) : TEXT.conversation.cancelledFiles(files.length, atLeast)}
+      </div>
+      <ul className="stopped-file-list">
+        {files.map((file) => {
+          const status = outcome.get(file.path);
+          const imported = file.provenance !== undefined && IMPORTED_FILE_ORIGINS.has(file.provenance.origin);
+          return (
+            <li className="stopped-file" key={file.path}>
+              <span className="stopped-file-name" title={file.path}>{file.path}</span>
+              <span className="stopped-file-size">{formatBytes(file.size)}</span>
+              {imported ? (
+                <span className="stopped-file-published">{TEXT.conversation.importedFile}</span>
+              ) : !publishable ? null : status === "published" ? (
+                <span className="stopped-file-published">{TEXT.conversation.artifactPublished}</span>
+              ) : (
+                <button
+                  aria-label={TEXT.conversation.publishArtifactNamed(file.path)}
+                  className="stopped-file-publish"
+                  disabled={status === "publishing"}
+                  onClick={() => publish(file.path)}
+                  type="button"
+                >
+                  {status === "publishing" ? TEXT.conversation.publishingArtifact
+                    : status === "failed" ? TEXT.conversation.publishArtifactRetry
+                      : TEXT.conversation.publishArtifact}
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {failure ? <div className="stopped-file-error" role="alert">{TEXT.conversation.publishArtifactFailed}</div> : null}
+    </div>
+  );
+}
+
 /** The status band under a finished turn. It only appears when it has
  *  something to say, so a clean run leaves no residue.
  *
@@ -354,7 +477,13 @@ function StopDivider({ reason, word }: { reason?: string; word: string }) {
  *  that stopped without failing gets the divider (cancelled, interrupted), and
  *  anything that went wrong or is worth investigating — an error, dropped
  *  events, a stream that ended without saying — keeps the marked notice row. */
-function RunStatusLine({ run }: { run: RunStreamState }) {
+function RunStatusLine({
+  onPublishArtifact,
+  run,
+}: {
+  onPublishArtifact?: (path: string, runId: string) => Promise<unknown>;
+  run: RunStreamState;
+}) {
   const lines: ReactNode[] = [];
   if (run.droppedEvents > 0) lines.push(<div className="status-strip" key="dropped">{TEXT.conversation.droppedEvents(run.droppedEvents)}</div>);
   if (run.unknownEvents > 0) lines.push(<div className="status-strip" key="unknown">{TEXT.conversation.unknownEvents(run.unknownEvents)}</div>);
@@ -373,6 +502,12 @@ function RunStatusLine({ run }: { run: RunStreamState }) {
     <>
       {run.error && run.error.code !== "SESSION_MODEL_UNAVAILABLE" && <RunFailureCard code={run.error.code} message={run.error.message} timeout={run.error.timeout} />}
       {stop === undefined ? null : <StopDivider reason={stop.reason} word={stop.word} />}
+      <StoppedRunFiles
+        failed={run.error !== undefined || run.status === "failed"}
+        files={run.terminalFiles ?? []}
+        onPublishArtifact={onPublishArtifact}
+        runId={run.runId}
+      />
       {run.error?.code === "SESSION_MODEL_UNAVAILABLE" && (
         <div className="message assistant is-notice">
           <div aria-hidden="true" className="avatar-mini">!</div>
@@ -393,6 +528,18 @@ function RunStatusLine({ run }: { run: RunStreamState }) {
   );
 }
 
+/** The duration of a terminal run that has no fold line to carry it.
+ *
+ *  `用时` is produced by the fold's summary, so a run that never produced
+ *  anything foldable — a failure before the model answered, a stop before the
+ *  first turn — used to end with no time on it at all (#1304), even though
+ *  `startedAt`/`finishedAt` are both in the run state. Drawn only where the
+ *  fold is absent, so a folded run still prints the span exactly once. */
+function RunDuration({ run }: { run: RunStreamState }) {
+  if (!run.terminal || run.startedAt === undefined || run.finishedAt === undefined) return null;
+  return <div className="run-duration">{TEXT.conversation.elapsed(run.finishedAt - run.startedAt)}</div>;
+}
+
 /** The status words the folded line falls back on when a run has no measured
  *  span — a record written before the times existed. Read from `TEXT` when
  *  asked rather than captured, so a language switch reaches the fold too. */
@@ -407,6 +554,16 @@ function statusLabel(status: SessionRunStatus): string {
     case "queued": return text.queued;
     case "running": return text.running;
   }
+}
+
+/** The specific wait a blocked run is in, when the record names one. Returns
+ *  undefined for records written before the reason was persisted, so those
+ *  keep the generic status word rather than inventing a cause. */
+function blockedReasonLabel(reason: SessionRunBlockedReason | undefined): string | undefined {
+  if (reason === undefined) return undefined;
+  return reason.kind === "permission"
+    ? TEXT.conversation.blockedPermission
+    : TEXT.conversation.blockedConfiguration;
 }
 
 /** Where a run's visible answer came from, so the fold can hand exactly that
@@ -458,18 +615,70 @@ function hasMiddleContent(run: RunStreamState, answer: ShownAnswer | undefined):
       && !(answer !== undefined && answer.turn === turn.turn && answer.response === index)));
 }
 
+/**
+ * What the run is doing at this instant, read off the events already in hand:
+ * the newest child or tool the stream has not reported finished. A real long
+ * run spends its minutes inside one of these, so naming it is what tells the
+ * reader the wait has a shape — the folded line otherwise says the same
+ * sentence for all 77 of them.
+ *
+ * The newest recorded position wins: tools and subagents each remember the
+ * response index they followed, which is the only ordering the run state keeps.
+ * A child is preferred to a call that followed the same response, because the
+ * delegation is the activity the transcript is watching.
+ */
+function runningActivity(run: RunStreamState): string | undefined {
+  for (let turnIndex = run.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+    const turn = run.turns[turnIndex]!;
+    let latest: { after: number; label: string } | undefined;
+    for (const tool of turn.tools) {
+      if (tool.trace.status !== "running") continue;
+      if (latest === undefined || tool.after >= latest.after) {
+        latest = { after: tool.after, label: TEXT.conversation.workingTool(tool.trace.name) };
+      }
+    }
+    for (const entry of turn.subagents) {
+      if (entry.subagent.status !== "running") continue;
+      const task = subagentTask(entry.subagent);
+      if (task === "") continue;
+      if (latest === undefined || entry.after >= latest.after) {
+        latest = { after: entry.after, label: TEXT.conversation.workingSubagent(task) };
+      }
+    }
+    if (latest !== undefined) return latest.label;
+  }
+  return undefined;
+}
+
 /** The one line that stands in for everything a run did. `working` marks the
  *  lines whose icon is a turning ring rather than a still glyph: a live run
- *  that is thinking, not one that is waiting. */
-function foldLabel(run: RunStreamState): { icon: string; title: string; working: boolean } {
+ *  that is thinking, not one that is waiting. `elapsed` is the live clock,
+ *  drawn apart from the title so a long stage name can be cut short while the
+ *  time stays readable. `now` is passed in rather than read here so the line is
+ *  a pure function of the run and the clock. */
+function foldLabel(
+  run: RunStreamState,
+  now: number,
+): { elapsed?: string; icon: string; title: string; working: boolean } {
   if (!run.terminal) {
     // Waiting and thinking are different things to the person watching: one
-    // means the run is working, the other means it is waiting on them.
-    const waiting = run.status === "queued" || run.status === "blocked"
+    // means the run is working, the other means it is waiting on them. A
+    // waiting run has no progress to measure — the clock would count the row,
+    // not the model.
+    const waiting = run.status === "queued"
       ? statusLabel(run.status)
-      : undefined;
+      : run.status === "blocked"
+        ? blockedReasonLabel(run.blockedReason) ?? statusLabel(run.status)
+        : undefined;
     if (waiting !== undefined) return { icon: "💭", title: waiting, working: false };
-    return { icon: "💭", title: TEXT.conversation.thinkingNow, working: true };
+    return {
+      elapsed: run.startedAt === undefined
+        ? undefined
+        : TEXT.conversation.elapsedNow(Math.max(0, now - run.startedAt)),
+      icon: "💭",
+      title: runningActivity(run) ?? TEXT.conversation.thinkingNow,
+      working: true,
+    };
   }
   if (run.startedAt !== undefined && run.finishedAt !== undefined) {
     return { icon: "⏱", title: TEXT.conversation.elapsed(run.finishedAt - run.startedAt), working: false };
@@ -482,14 +691,58 @@ function foldLabel(run: RunStreamState): { icon: string; title: string; working:
   };
 }
 
+/** Re-render once a second while a run is live, for the clock on its line. A
+ *  finished run's span never changes, so it freezes there and costs nothing. */
+function useRunClock(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+/**
+ * The folded line's own contents, split out from the run so the once-a-second
+ * clock re-renders this sentence instead of every Markdown body under it. The
+ * title carries its full text as a tooltip: a narrow column truncates a stage
+ * name, and the time beside it has to stay readable either way.
+ */
+function RunFoldSummary({ run }: { run: RunStreamState }) {
+  const label = foldLabel(run, useRunClock(!run.terminal));
+  return (
+    <>
+      {/* The sentence starts the line, at the column's left edge, where the
+          name above it and the composer below it start. The ring that turns
+          while the model works follows the words rather than leading them: a
+          leading ring would push the sentence in by its own width, which is
+          what made the line look indented against everything else. */}
+      <span className="collapse-title" title={label.title}>{label.title}</span>
+      {label.elapsed === undefined
+        ? null
+        : <span className="collapse-elapsed">{label.elapsed}</span>}
+      <span className="collapse-icon">
+        {label.working
+          ? <span aria-hidden="true" className="spinner run-spinner" />
+          : label.icon}
+      </span>
+      <span className="collapse-meta" {...collapseHint()} />
+      <span aria-hidden="true" className="collapse-chev">›</span>
+    </>
+  );
+}
+
 /**
  * The reconstructed run, rendered in place of the persisted assistant message.
  *
  * Everything the run did between the question and its answer — the reasoning,
  * the tool calls, the prose the model produced on the way — is folded into a
- * single line: "正在规划下一步" while it works, "用时 12 分 3 秒" once it is done.
- * Only the answer stays out, which is the point of the shape: a hundred-turn
- * run costs one line of transcript instead of a hundred.
+ * single line: "正在运行 execute  已用 12 分 3 秒" while it works, "用时 12 分 3
+ * 秒" once it is done. Only the answer stays out, which is the point of the
+ * shape: a hundred-turn run costs one line of transcript instead of a hundred.
+ * The live line keeps counting and names the step it is on, because an
+ * unchanging sentence is what makes a long run look stuck (#1315).
  *
  * `finalContent` is the run's own completion payload. It is shown only when no
  * streamed body survives: a replayed run whose early deltas were dropped still
@@ -506,17 +759,23 @@ function foldLabel(run: RunStreamState): { icon: string; title: string; working:
  * reason.
  */
 export const AssistantTurns = memo(function AssistantTurns({
+  usage,
+  artifacts,
   onBranch,
   answered,
   client,
   onDecide,
+  onOpenArtifactPanel,
   onOpenSubagent,
   onOpenTool,
+  onPreviewArtifact,
+  onPublishArtifact,
   onReferenceClick,
   references,
   run,
   sessionId,
 }: {
+  usage?: ReactNode;
   onBranch?: () => void;
   /** A later turn exists in the transcript, so this run's checkpoint cards
    *  fold. The conversation is the only place that knows this. */
@@ -534,6 +793,16 @@ export const AssistantTurns = memo(function AssistantTurns({
    *  (from `run.completed`); this is the stored message's copy, which is what
    *  survives a record whose completion event was pruned. */
   references?: ComposerReference[];
+  /** The artifacts this turn wrote, already selected per run (#1252). The
+   *  strip is only drawn once the run is terminal. */
+  artifacts?: TurnArtifacts;
+  /** Show one artifact in the right panel, at the version its card names. */
+  onPreviewArtifact?: (row: TurnArtifact) => void;
+  /** Publish one file a stopped run left behind. Absent where the transcript is
+   *  read-only: the notice still lists the files, it just has no writer. */
+  onPublishArtifact?: (path: string, runId: string) => Promise<unknown>;
+  /** Open the right panel's artifact group — the strip's route to the rest. */
+  onOpenArtifactPanel?: () => void;
   run: RunStreamState;
   sessionId?: string;
 }) {
@@ -572,6 +841,7 @@ export const AssistantTurns = memo(function AssistantTurns({
     });
   };
   const tools: ToolContext = {
+    blockedReason: run.blockedReason,
     client,
     deciding,
     interactive: live,
@@ -583,6 +853,18 @@ export const AssistantTurns = memo(function AssistantTurns({
     sessionId,
   };
   const pending = pendingPermissions(run.permissions);
+  // A continuation that actually happened is one visible line, deliberately
+  // outside the fold: folding it with the tools would hide both the extra cost
+  // and the fact that the first turn produced no result (#1583).
+  const continued = run.continuedTurns !== undefined && run.continuedTurns > 0
+    ? <div className="status-strip continuation-note" role="status">{TEXT.conversation.autoContinued}</div>
+    : null;
+  // The one continuation also stopped on a preamble. It is a second, distinct
+  // fact after the continuation line: the run was re-invoked but still produced
+  // no result, so the reader must not read the first notice as success.
+  const stalled = run.continuationStalled === true
+    ? <div className="status-strip continuation-note is-stalled" role="status">{TEXT.conversation.autoContinuedStalled}</div>
+    : null;
   // A run still going always shows its line, even before it has thought
   // anything: that line is what says the run exists.
   const fold = live || run.mcpReadiness.length > 0 || hasMiddleContent(run, shown);
@@ -594,12 +876,31 @@ export const AssistantTurns = memo(function AssistantTurns({
   if (!fold && shown === undefined && !showFinal) {
     return (
       <>
-        <RunStatusLine run={run} />
+        {continued}
+        {stalled}
+        <RunStatusLine onPublishArtifact={onPublishArtifact} run={run} />
+        <RunDuration run={run} />
+        {!live && usage ? <div className="answer-tools">{usage}</div> : null}
+        {run.terminal ? (
+          <TurnArtifactStrip
+            artifacts={artifacts}
+            onPreviewArtifact={onPreviewArtifact}
+            onOpenArtifactPanel={onOpenArtifactPanel}
+          />
+        ) : null}
+        {run.autoAuthorizedNetworks.map((entry) => (
+          <div className="status-strip" key={entry.authorizationId}>
+            {TEXT.conversation.sandboxNetworkAuthorized({
+              hosts: entry.hosts.join(", "),
+              purpose: entry.purpose,
+              runner: entry.runnerId,
+            })}
+          </div>
+        ))}
         <PendingCards context={tools} requests={pending} />
       </>
     );
   }
-  const label = foldLabel(run);
   return (
     <>
       <div className="message assistant">
@@ -613,20 +914,7 @@ export const AssistantTurns = memo(function AssistantTurns({
           {fold ? (
             <details className="msg-collapse run-fold">
               <summary>
-                {/* The sentence starts the line, at the column's left edge,
-                    where the name above it and the composer below it start.
-                    The ring that turns while the model works follows the
-                    words rather than leading them: a leading ring would push
-                    the sentence in by its own width, which is what made the
-                    line look indented against everything else. */}
-                <span className="collapse-title">{label.title}</span>
-                <span className="collapse-icon">
-                  {label.working
-                    ? <span aria-hidden="true" className="spinner run-spinner" />
-                    : label.icon}
-                </span>
-                <span className="collapse-meta" {...collapseHint()} />
-                <span aria-hidden="true" className="collapse-chev">›</span>
+                <RunFoldSummary run={run} />
               </summary>
               <div className="collapse-body">
                 {run.mcpReadiness.length > 0 ? (
@@ -647,6 +935,8 @@ export const AssistantTurns = memo(function AssistantTurns({
               </div>
             </details>
           ) : null}
+          {continued}
+          {stalled}
           {shown === undefined ? null : (
             <AnswerBlock
               actions={!live}
@@ -657,6 +947,7 @@ export const AssistantTurns = memo(function AssistantTurns({
               onReferenceClick={onReferenceClick}
               references={citations}
               truncated={shown.truncated}
+              usage={usage}
             />
           )}
           {showFinal ? (
@@ -664,14 +955,35 @@ export const AssistantTurns = memo(function AssistantTurns({
               actions
               answered={answered}
               content={finalBody}
+              usage={usage}
               onBranch={onBranch}
               onReferenceClick={onReferenceClick}
               references={citations}
             />
           ) : null}
+          {/* Full access approved these without a card, so this is the one
+              place the transcript can say which hosts an execution reached. */}
+          {run.autoAuthorizedNetworks.map((entry) => (
+            <div className="status-strip" key={entry.authorizationId}>
+              {TEXT.conversation.sandboxNetworkAuthorized({
+                hosts: entry.hosts.join(", "),
+                purpose: entry.purpose,
+                runner: entry.runnerId,
+              })}
+            </div>
+          ))}
         </div>
       </div>
-      <RunStatusLine run={run} />
+      <RunStatusLine onPublishArtifact={onPublishArtifact} run={run} />
+      {fold ? null : <RunDuration run={run} />}
+      {!live && shown === undefined && !showFinal && usage ? <div className="answer-tools">{usage}</div> : null}
+      {run.terminal ? (
+        <TurnArtifactStrip
+          artifacts={artifacts}
+          onPreviewArtifact={onPreviewArtifact}
+          onOpenArtifactPanel={onOpenArtifactPanel}
+        />
+      ) : null}
       <PendingCards context={tools} requests={pending} />
     </>
   );

@@ -21,6 +21,8 @@ import { recordInvalidArguments } from "./model-argument-diagnostics.js";
 import {
   ModelRequestError,
   EmptyModelTurnError,
+  EmptyTurnRecoveryExhaustedError,
+  EmptyTurnReplay,
   classifyModelWireError,
   isEmptyTerminalTurn,
   modelEndpointIdentity,
@@ -28,6 +30,7 @@ import {
   type ModelClientPolicy,
   type ModelEndpoint,
   type ModelTurn,
+  type ModelUsage,
   type ModelWireDiagnostics,
   type ModelWireErrorClass,
   type WireToolSpec,
@@ -132,6 +135,8 @@ class GatewayRejection extends Error {
 /** The code `is_image_modality_rejection` recognizes for a non-text request. */
 const UNSUPPORTED_IMAGE_INPUT = "unsupported_image_input";
 
+type ModelStreamRetryCallbacks = NonNullable<Parameters<Streamer>[6]>;
+
 /** What identifies an assistant turn: the tool calls it made, or else its text. */
 const turnKey = (message: Record<string, unknown>) => {
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls as Array<{ id?: unknown }> : [];
@@ -158,6 +163,7 @@ function usageOf(turn: ModelTurn) {
   return {
     prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens, total_tokens: usage.totalTokens,
     ...(usage.cacheReadTokens ? { prompt_tokens_details: { cached_tokens: usage.cacheReadTokens } } : {}),
+    ...(usage.reasoningTokens == null ? {} : { completion_tokens_details: { reasoning_tokens: usage.reasoningTokens } }),
   };
 }
 
@@ -185,7 +191,7 @@ const MAX_RECOVERY_ATTEMPTS = 2;
  * budget: a mid-stream replay is safe only before any text or tool call has
  * been exposed to Swarm, and must never turn a tool round into a duplicate.
  */
-const MAX_STREAM_RETRIES = 2;
+const MAX_STREAM_RETRIES = 4;
 const finishReason = (turn: ModelTurn) => turn.truncated ? "length" : turn.toolCalls.length ? "tool_calls" : "stop";
 /** Which recovery attempt a request is, from the feedback Swarm's recovery boundary appended last. */
 const recoveryAttemptOf = (body: ChatRequest) => {
@@ -241,6 +247,8 @@ export const MODEL_RESPONSE_ID_HEADER = "x-sciencediscovery-response-id";
 /** Run control is independent of optional, best-effort trajectory logging. */
 export interface ModelGatewayLifecycle {
   progress(): void;
+  /** Original provider usage, before Swarm can replace unreported fields with zero. Task calls only. */
+  onUsage?(usage: ModelUsage | undefined): void;
   /** Synchronous admission, before sending a task model request upstream. */
   beforeTurn?(): void;
   /**
@@ -498,25 +506,38 @@ export async function startModelGateway(
       trace("upstream_dispatched", true);
     };
     const record = async (turn: ModelTurn) => {
+      if (!auxiliary) lifecycle?.onUsage?.(turn.usage);
       if (observed) await observe("completion", () => observed.completed(turn, history, call));
     };
     const streamTurn = async (
-      makeCallbacks: (attempt: number) => NonNullable<Parameters<Streamer>[6]>,
-      state: { text: boolean; tool: boolean },
+      callbacks: ModelStreamRetryCallbacks,
+      state: { text: boolean },
     ): Promise<ModelTurn> => {
+      // The bounded replay of an empty terminal turn is shared with the native
+      // model client; the gateway only adds its own request log and its own
+      // separate budget for interrupted streams below.
+      const replay = new EmptyTurnReplay(controller.signal, {
+        enabled: !auxiliary,
+        onRetry: ({ attempt, maxRetries, classification, delayMs }) => {
+          streamRetryErrors.push(classification);
+          console.warn(`[model-gateway] retrying an empty terminal model turn request=${id} classification=${classification} attempt=${attempt}/${maxRetries} delayMs=${delayMs}`);
+        },
+      });
       for (let attempt = 0; ; attempt += 1) {
         try {
-          return await streamer(requestEndpoint, systemPrompt, history, tools, requestPolicy, controller.signal, makeCallbacks(attempt));
+          return await streamer(requestEndpoint, systemPrompt, history, tools, requestPolicy, controller.signal, replay.callbacksFor(attempt, callbacks));
         } catch (error) {
+          // A model stream can fail after sending hidden reasoning or partial
+          // tool arguments. Tool calls are withheld until the stream reaches a
+          // completion boundary below, so a turn with no visible text has not
+          // committed a tool yet and can be replayed safely. Never replay a
+          // turn that exposed text, and never retry auxiliary housekeeping.
+          if (await replay.replay(error)) continue;
           const classification = classifyModelWireError(error);
-          // A model stream can fail after sending only hidden reasoning. It is
-          // safe to replay that model turn because no visible answer or tool
-          // call has been committed. Never replay a turn that may have exposed
-          // text or started a tool, and never retry auxiliary housekeeping.
-          if (attempt >= MAX_STREAM_RETRIES || auxiliary || !["network", "timeout"].includes(classification) || state.text || state.tool) throw error;
+          if (attempt >= MAX_STREAM_RETRIES || auxiliary || !["network", "timeout"].includes(classification) || state.text) throw error;
           streamRetryErrors.push(classification);
           const delayMs = 250 * 2 ** attempt;
-          console.warn(`[model-gateway] retrying an interrupted reasoning-only model stream request=${id} attempt=${attempt + 1}/${MAX_STREAM_RETRIES} delayMs=${delayMs}`);
+          console.warn(`[model-gateway] retrying an interrupted model stream request=${id} attempt=${attempt + 1}/${MAX_STREAM_RETRIES} delayMs=${delayMs}`);
           await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(resolve, delayMs);
             controller.signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
@@ -553,16 +574,15 @@ export async function startModelGateway(
         trace("start", true);
         await prepare();
         controller.signal.throwIfAborted();
-        const visible = { text: false, tool: false };
-        const turn = await streamTurn((attempt) => ({
+        const visible = { text: false };
+        const turn = await streamTurn({
           onProgress: () => { upstream(); trace("receive"); },
           onTextDelta: (delta) => { if (delta.length > 0) visible.text = true; writeDelta({ content: delta }); },
-          onThinkingDelta: (delta) => { if (attempt === 0) writeDelta({ reasoning_content: delta }); },
+          onThinkingDelta: (delta) => writeDelta({ reasoning_content: delta }),
           onToolCallDelta: (delta) => {
             // Keep tool arguments behind the finish boundary: even valid JSON
             // can be semantically incomplete when the response hits its cap.
             controller.signal.throwIfAborted();
-            visible.tool = true;
             toolArgumentChars += delta.arguments.length;
             // SSE comments are discarded by OpenAI SDKs and never reach Swarm's
             // decoded-chunk idle watchdog. An empty delta carries real upstream
@@ -573,7 +593,7 @@ export async function startModelGateway(
           // the run, so the transport classifies its one record accordingly.
           rejectEmptyTerminalTurn: !auxiliary,
           onWireDiagnostics: logWire,
-        }), visible);
+        }, visible);
         controller.signal.throwIfAborted();
         await recordInvalidArguments(turn, id);
         const invalid = invalidCalls(turn);
@@ -596,15 +616,15 @@ export async function startModelGateway(
       }
       await prepare();
       controller.signal.throwIfAborted();
-      const visible = { text: false, tool: false };
-      const turn = await streamTurn(() => ({
+      const visible = { text: false };
+      const turn = await streamTurn({
         onProgress: upstream,
         onTextDelta: (delta) => { if (delta.length > 0) visible.text = true; progress(); },
         onThinkingDelta: progress,
-        onToolCallDelta: () => { visible.tool = true; progress(); },
+        onToolCallDelta: () => { progress(); },
         rejectEmptyTerminalTurn: !auxiliary,
         onWireDiagnostics: logWire,
-      }), visible);
+      }, visible);
       controller.signal.throwIfAborted();
       await recordInvalidArguments(turn, id);
       const invalid = invalidCalls(turn);
@@ -626,10 +646,15 @@ export async function startModelGateway(
     } catch (error) {
       // The request ends here, so the one line it writes names this class even
       // when the transport already reported the wire on its success path.
-      reportWire(classifyModelWireError(error));
+      // The transport's own empty-terminal rejection (including one from an
+      // alternate streamer) becomes the readable exhausted failure; the wire
+      // classification stays whatever the original diagnostics recorded.
+      const failure = error instanceof EmptyModelTurnError && !(error instanceof EmptyTurnRecoveryExhaustedError)
+        ? new EmptyTurnRecoveryExhaustedError(error, 0) : error;
+      reportWire(classifyModelWireError(failure));
       trace(controller.signal.aborted ? "cancelled" : "error", true);
-      const status = error instanceof ModelRequestError && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 502;
-      const original = error instanceof Error ? error.message : String(error);
+      const status = failure instanceof ModelRequestError && failure.statusCode >= 400 && failure.statusCode < 600 ? failure.statusCode : 502;
+      const original = failure instanceof Error ? failure.message : String(failure);
       const message = endpoint.apiToken ? original.split(endpoint.apiToken).join("[redacted]") : original;
       if (response.headersSent) {
         // Mid-stream: tell the client the way OpenAI does, then stop.

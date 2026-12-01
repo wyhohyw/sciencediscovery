@@ -144,6 +144,13 @@ Skill 脚本或命令需要 HTTP 访问前，Agent 调用 `request_sandbox_netwo
 其他 Runner 或后续运行。执行使用独立网络 Epoch，保留既有配置并仅新增批准主机，保持部署的私网过滤和出口路由，
 不修改全局配置或共享会话 Epoch。未携带令牌的调用仍遵循原有策略。
 
+令牌还绑定产生它的执行所使用的命令、cwd 和 Runner。新的 `run_shell` 只有在命令、cwd 和 Runner
+完全一致时才复用已给出的 shell 授权，因此网络卡片是唯一新增决定；命令或 cwd 变化、使用显式预检
+请求得到的令牌，或原 shell 授权由“始终允许”自动给出时，会重新询问 shell 审批（仍处于“始终允许”
+时依然自动批准）。换到其他 Runner、令牌已消费或不属于当前作用域时，会在弹出任何卡片之前被拒绝；
+授权被撤销时会重新询问 shell 审批，然后在消费令牌时拒绝。重新审批后的调用仍只消费令牌一次。
+此复用不会继承始终允许或 direct-execution 授权。
+
 白名单模式下，每次 Shell 执行的网关独立归属该执行。未放行域名通过 `networkDeniedHosts`
 返回，即使脚本吞掉 HTTP 错误也标记托管执行失败；所属运行仍活动时会弹出同一对话权限卡。
 `networkPermission` 返回决定及批准后的新调用令牌，绝不自动重放。重试前先核对输出、文件及
@@ -229,7 +236,7 @@ curl -s -X PUT -H "authorization: Bearer $TOKEN" -H "content-type: application/j
 - **基础环境**（固定版本）：冷启动默认只创建只读 Python base（Python 3.12 + numpy/pandas/scipy/matplotlib），不默认下载 R。用户或 Agent 显式创建第一个 R 命名环境时，才按需创建只读 R base（R 4.4 + tidyverse/data.table）。升级前已有的 `starter-r` 会保留。
 - **全局 catalog**：base 与命名环境是实例级共享资源，不按 Project 隔离。兼容性上 catalog 仍使用 `starter` / `task` kind；产品语义分别是 base / named。
 - **受控软件源**（实例级/全局，不按 Project 隔离）：源设置存于系统级 catalog，不进 Project/Session 覆盖；`condaSource` 与 `pipSource` 各自独立。pip 可选 `Official upstream`（`upstream`）、`Tsinghua TUNA`（`tsinghua`）、`USTC`（`ustc`）或 `Huawei Cloud`（`huawei`），其中 Huawei Cloud 的精确 index 为 `https://mirrors.huaweicloud.com/repository/pypi/simple`；conda 可选前三项，不提供 Huawei Cloud 预设。设置页只显示来源名称，不附加地区描述。解析优先级全程为 **单次显式源 > 全局默认 > 官方上游**：pip 取 `environment_install` 的 `indexUrl`，缺省回落到所选 `pipSource` 预设，再缺省为 `https://pypi.org/simple`；conda 取请求 `channels`，缺省回落到所选 `condaSource` 预设，再缺省为 `conda-forge`。Browser 环境安装入口与 Agent 安装入口共用同一 resolver；`GET|PUT /api/environment-source-settings` 负责读取和保存全局预设。旧 catalog 缺字段或含未知预设时按非严格模式回落 `upstream` 并回写迁移后的设置。conda 安装以 `--override-channels --strict-channel-priority` 强制；`SCIENCE_AGENT_SCIENTIFIC_CHANNELS`（兼容默认仍为 `conda-forge`）依旧是 operator 侧的频道白名单，但 TUNA/USTC 内置预设中的精确频道 URL 始终被 Runner 视作受控白名单的一部分，即便 operator 仅列出 `conda-forge` 也会接受——这是落实全局镜像选择的必要扩展，副作用是 operator 无法仅凭该变量完全禁止这些预设镜像；自定义任意频道仍须显式列入 operator 白名单，否则被拒绝。设置 `SCIENCE_AGENT_PACKAGE_CACHE_DIR` 后进入离线缓存模式：pip `indexUrl` 仍执行 HTTPS 安全校验，conda channel 仍执行白名单校验；校验通过后，安装命令不访问网络源，而是分别使用 `--no-index --find-links <dir>` 和 `--offline`。pip 网络 index 因而被静默忽略，revision 记 `offline-cache:pip`；CRAN/Bioconductor 在离线模式下被拒绝；本地 wheel 仍从内容寻址副本安装。
-- **布局**：`.sciencediscovery-data/scientific-envs/{catalog.json, provisioner/, bin/micromamba, revisions/<env>/rev-<uuid>/, snapshots/rev-<uuid>.json, wheels/<sha256>/<filename>.whl}`。目录保留旧命名，但命名环境通过 `runtimeRevisionId` 复用同一运行前缀，不为每次更新克隆一份环境。
+- **布局**：`.sciencediscovery-data/scientific-envs/{catalog.json, provisioner/, bin/micromamba, revisions/<env-dir>/<rev-dir>/, snapshots/rev-<uuid>.json, wheels/<sha256>/<filename>.whl}`。新目录只取公开 ID 的前 12 位十六进制（`task-xxxxxxxxxxxx/rev-xxxxxxxxxxxx`），使默认 Windows 数据目录在 `LongPathsEnabled=0` 时仍处于 `MAX_PATH` 内；catalog 与 API 继续使用完整 `task-<uuid>`/`rev-<uuid>`。旧 full-ID 目录原位解析、不改名，因为 conda prefix 一旦移动，其中记录的绝对路径即失效。命名环境通过 `runtimeRevisionId` 复用同一运行前缀，不为每次更新克隆一份环境。
 - **原地更新与追溯 revision**：base 不可删除或直接安装/卸载包；命名环境在环境锁保护下原地更新，成功后生成新快照并前移 `currentRevisionId`。Revision 是追溯记录，不是可供 Agent 选择的历史运行前缀。
 - **受控变更**：设置页和 Agent 的 `environment_create/environment_delete/environment_install/environment_uninstall` 都经 API、权限门禁与 Runner 校验；`environment_install` 默认使用 conda，Python 命名环境也可选 pip。pip 的显式源是单独校验的 HTTPS `indexUrl`：仅允许 HTTPS、非空 hostname、不得含凭据、query 或 fragment、长度 ≤2048、无空白/控制字符（首尾空白会被裁剪），Runner 用参数数组传入，不拼接 shell；包列表不接受选项式注入或远程 URL。Agent 可提交当前 Session workspace 相对 `.whl`，Runner 会拒绝路径逃逸/URL，复制到内容寻址 wheel store，复核 SHA-256 后只从持久副本安装，并把来源路径、hash、发行名/版本写入 revision snapshot。设置页没有 Session workspace 上下文，只允许 pip 名称规格。不要用 `run_shell` 直接执行 conda/mamba/micromamba/pip 修改托管前缀；沙箱只读挂载也会阻止该旁路成为正式变更方式。
 

@@ -30,6 +30,7 @@ import type { EvolveGoal, ModelProfile, ScorecardCriterion } from "@sciencedisco
 import { describeEvolveBudget, perCallCeiling } from "./call-budget.js";
 import { endpointCanDisableThinking } from "./model-thinking.js";
 import { preflight } from "./preflight.js";
+import { sandboxForPlatform } from "./sandbox.js";
 import type { EvolveSandboxCapability } from "./sandbox.js";
 
 const SANDBOX: EvolveSandboxCapability = {
@@ -88,6 +89,11 @@ async function codes(overrides: Partial<EvolveGoal> = {}, extra: {
     thinkingSupported: extra.thinkingSupported,
   });
   return issues.map((issue) => issue.code);
+}
+
+/** The full refusal, for the cases whose wording is part of the contract. */
+async function findings(overrides: Partial<EvolveGoal> = {}): Promise<Array<{ code: string; fix: string; message: string }>> {
+  return preflight({ casHas: async () => true, goal: goal(overrides), model: MODEL, sandbox: SANDBOX });
 }
 
 type DatasetMeasure = Extract<ScorecardCriterion["measure"], { kind: "dataset_metric" }>;
@@ -209,6 +215,50 @@ test("expansions that do not divide by workers are refused", async () => {
   assert.equal(even.includes("expansions_not_divisible"), false);
 });
 
+test("a budget above the stated maximum is refused with a readable fix", async () => {
+  // The dialog states 1–40 expansions and 1–8 workers; this gate applies the
+  // same caps. A count is not a spend budget, so the refusal names the cap and
+  // the remedy, and the test reads the text rather than only the code.
+  // `describe` in proposal.ts composes the user-facing refusal as
+  // `${message}（${fix}）`; assert that string, so a remedy in both fields fails.
+  const composed = (issue: { message: string; fix: string }) => `${issue.message}（${issue.fix}）`;
+  const expansions = await findings({ budget: { ...goal().budget, expansions: 41, workers: 1 } });
+  assert.deepEqual(expansions, [{
+    code: "expansions_too_high",
+    fix: "use at most 40 expansions",
+    message: "41 expansions is above the 40-expansion maximum",
+  }]);
+  assert.equal(composed(expansions[0]!),
+    "41 expansions is above the 40-expansion maximum（use at most 40 expansions）");
+  // 36 expansions over 9 workers satisfies the wave and divisibility rules, so
+  // the worker maximum is the only reason to refuse it.
+  const workers = await findings({ budget: { ...goal().budget, expansions: 36, workers: 9 } });
+  assert.deepEqual(workers, [{
+    code: "workers_too_high",
+    fix: "use at most 8 workers",
+    message: "9 workers is above the 8-worker maximum",
+  }]);
+  assert.equal(composed(workers[0]!), "9 workers is above the 8-worker maximum（use at most 8 workers）");
+  // The bounds themselves are accepted.
+  assert.deepEqual(await codes({ budget: { ...goal().budget, expansions: 40, workers: 8 } }), []);
+});
+
+test("one over-cap expansion count reports once, not also as uneven", async () => {
+  // The worker chain's divisibility branch reads expansions, so without a cap
+  // guard 41 over 8 workers would report a cap and an uneven split — and the
+  // 48 it suggests is itself refused.
+  const overCap = await findings({ budget: { ...goal().budget, expansions: 41, workers: 8 } });
+  assert.deepEqual(overCap.map((issue) => issue.code), ["expansions_too_high"]);
+  assert.equal(`${overCap[0]!.message}（${overCap[0]!.fix}）`,
+    "41 expansions is above the 40-expansion maximum（use at most 40 expansions）");
+  // A count inside the range that does not divide still reports only that.
+  const uneven = await findings({ budget: { ...goal().budget, expansions: 33, workers: 8 } });
+  assert.deepEqual(uneven.map((issue) => issue.code), ["expansions_not_divisible"]);
+  // Two different values over their caps still report both.
+  assert.deepEqual((await codes({ budget: { ...goal().budget, expansions: 41, workers: 9 } })).sort(),
+    ["expansions_too_high", "workers_too_high"]);
+});
+
 test("a run with no isolation is refused rather than run unconfined", async () => {
   const none: EvolveSandboxCapability = {
     backend: null, bwrapPath: "bwrap", disableUserns: false, procMode: "proc",
@@ -249,6 +299,33 @@ test("a judged run needs no confirmation for direct execution", async () => {
     (await codes(judged(), { sandbox: direct })).includes("unisolated_run_unconfirmed"),
     false,
   );
+});
+
+test("[mac-direct] a darwin install's decision wires straight into the confirmation chain", async () => {
+  // U1's L3 answers and U3's chain consumes: without the installation-level
+  // opt-in the answer is Seatbelt and the confirmation chain must stay
+  // dormant (nothing to confirm on an isolated run); with the opt-in the
+  // answer is direct and the chain engages exactly as it does on Windows —
+  // the user confirms per run or the run is refused. This is the
+  // integration pin between the two halves.
+  for (const [optIn, expectedBackend] of [
+    [false, "seatbelt"], [true, "direct"],
+  ] as const) {
+    const decided = sandboxForPlatform("darwin", { unisolated: optIn });
+    assert.ok(decided, "L3 always answers for darwin");
+    assert.equal(decided.backend, expectedBackend);
+    const capability = decided;
+    const chain = await codes({ allowUnisolated: false }, { sandbox: capability });
+    if (optIn) {
+      assert.deepEqual(chain, ["unisolated_run_unconfirmed"],
+        "opt-in: an unconfirmed direct run is refused, exactly the Windows contract");
+      assert.deepEqual(await codes({ allowUnisolated: true }, { sandbox: capability }), [],
+        "opt-in: the per-run confirmation clears the refusal");
+    } else {
+      assert.equal(chain.includes("unisolated_run_unconfirmed"), false,
+        "default: the chain stays dormant, nothing to confirm on Seatbelt");
+    }
+  }
 });
 
 test("a model that cannot be called is caught before the run exists", async () => {

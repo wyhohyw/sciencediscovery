@@ -131,6 +131,12 @@ ScienceDiscovery help                   显示全部命令和选项
 
 默认只监听本机。若必须对外提供服务，请先配置独立认证令牌，并只在可信网络中开放。
 
+## 华为账号登录
+
+华为账号登录是可选的：使用本地访问令牌或自定义模型同样可以进入工作台。默认配置指向公开的账号服务。由 CI 构建的可分发产物——Docker 镜像、binary release 以及 Windows/macOS 安装包——已经内置该地址，直接安装即可，不需要额外设置。
+
+账号服务的源码不在本仓，默认使用公开部署。服务地址由两个变量决定，均从根目录 `.env` 读取：`SCIENCE_AGENT_ACCOUNTS_URL`（本地 API 运行时校验令牌）与 `VITE_ACCOUNTS_API`（web/desktop 构建时内联）。把两者都指向另一个部署即可切换；留空 `SCIENCE_AGENT_ACCOUNTS_URL` 则关闭登录；修改 `VITE_ACCOUNTS_API` 后需要重新构建，Docker 部署用 `docker compose build --build-arg VITE_ACCOUNTS_API=...` 传入。
+
 ## 常见问题
 
 ### 安装时提示需要管理员权限

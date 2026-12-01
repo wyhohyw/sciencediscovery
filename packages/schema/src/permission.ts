@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { PermissionDescription } from "./permission-description.js";
 import type { ApprovalMode } from "./plan.js";
 import { NO_SANDBOX_NETWORK_ACCESS, type SandboxNetworkAccess, type SandboxNetworkMode } from "./sandbox-network.js";
 
@@ -73,6 +74,11 @@ export interface PermissionRequest {
   decidedAt?: string;
   decision?: "allowed" | "denied";
   decisionEpochId?: string;
+  /**
+   * The request as fields the client can put into its own language. Absent on
+   * requests recorded before this existed; `summary` is then the description.
+   */
+  description?: PermissionDescription;
   executionId?: string;
   grantId?: string;
   id: string;
@@ -102,6 +108,13 @@ export interface PermissionAuthorization {
   action: PermissionAction;
   approvalMode: ApprovalMode;
   createdAt: string;
+  /**
+   * The same structured fields the card would have shown, kept on the
+   * authorization itself so an audit read can name what was granted (for
+   * example the exact sandbox network hosts) without a permission request to
+   * join. Absent on records written before this field existed.
+   */
+  description?: PermissionDescription;
   executionId?: string;
   id: string;
   outcome: "allowed" | "denied";
@@ -117,6 +130,7 @@ export interface PermissionAuthorization {
 
 export interface CreatePermissionRequest {
   action: PermissionAction;
+  description?: PermissionDescription;
   executionId?: string;
   resource: string;
   summary: string;

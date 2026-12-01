@@ -16,10 +16,14 @@ export interface ArtifactVersionInput {
   artifactId?: string;
   baseVersionId?: string;
   publicationId?: string;
+  /** Request a new version even when the bytes match the newest version. */
+  forceNewVersion?: boolean;
 
   content: CasObjectRef;
   description?: string;
   executionRunIds?: string[];
+  /** Publish under a new Artifact even when a same-named one exists in scope. */
+  forceNewArtifact?: boolean;
   inputArtifactVersionIds?: string[];
   kind: ScientificArtifactKind;
   logicalName: string;
@@ -48,9 +52,13 @@ export interface RegisterWorkspaceArtifactInput {
   artifactId?: string;
   baseVersionId?: string;
   publicationId?: string;
+  /** Request a new version even when the bytes match the newest version. */
+  forceNewVersion?: boolean;
 
   description?: string;
   executionRunIds?: string[];
+  /** Publish under a new Artifact even when a same-named one exists in scope. */
+  forceNewArtifact?: boolean;
   inputArtifactVersionIds?: string[];
   kind?: ScientificArtifactKind;
   logicalName?: string;
@@ -102,8 +110,10 @@ export class ArtifactManager {
     return await this.catalog.createVersion({
       content,
       artifactId: input.artifactId, baseVersionId: input.baseVersionId, publicationId: input.publicationId,
+      ...(input.forceNewVersion ? { forceNewVersion: true } : {}),
       ...(input.description ? { description: input.description } : {}),
       executionRunIds: input.executionRunIds,
+      ...(input.forceNewArtifact ? { forceNewArtifact: true } : {}),
       inputArtifactVersionIds: input.inputArtifactVersionIds,
       kind: input.kind ?? classifyScientificArtifact(input.path) ?? "other",
       logicalName: input.logicalName ?? input.path,

@@ -41,6 +41,11 @@ export const TOKEN_STORAGE_KEY = `${CURRENT_PREFIX}-token`;
  *  change cannot collide with a key `apps/web` already owns. */
 
 export const RIGHT_PANEL_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:right-panel`;
+/** Whether the task column is open ("1") or folded away ("0"). Unlike the
+ *  panel, which starts closed, this starts open: folding it is a request for
+ *  more room, so only an explicit "0" hides the column on the next start
+ *  (#1291). */
+export const SIDEBAR_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:sidebar`;
 /** The interface language picked in 设置 › 通用. Namespaced rather than shared
  *  with `apps/web`: the two front ends may be read on the same origin, and a
  *  choice made here should not reword the other one without being asked. */
@@ -55,6 +60,14 @@ export const DATA_DIR_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:data-dir`;
  *  the guide is replayed from 设置, so a replay that is abandoned half-way does
  *  not bring it back on the next start. */
 export const GUIDE_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:guide`;
+/** The permission mode new conversations start in (#1204). Unlike the guide flag,
+ *  this is a live preference: the shell writes it on every selection and reads it
+ *  when a conversation is created, including after a restart. */
+export const APPROVAL_MODE_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:approval-mode`;
+
+/** The model the user last picked, so a conversation created after a restart starts
+ *  from it (#1205). Only an explicit pick writes it. */
+export const REMEMBERED_MODEL_STORAGE_KEY = `${CURRENT_PREFIX}-desktop:last-model`;
 
 function safeRead(storage: ReadableStorage, key: string): string | null {
   try {
@@ -103,6 +116,12 @@ export function writeStoredText(storage: ReadableStorage, key: string, value: st
 
 export function readStoredFlag(storage: ReadableStorage, key: string): boolean {
   return safeRead(storage, key) === "1";
+}
+
+/** A flag whose default is on: only an explicit "0" turns it off, so a first
+ *  run, a cleared store, or a storage that refuses to answer all keep it on. */
+export function readStoredFlagOnByDefault(storage: ReadableStorage, key: string): boolean {
+  return safeRead(storage, key) !== "0";
 }
 
 export function writeStoredFlag(storage: ReadableStorage, key: string, value: boolean): void {

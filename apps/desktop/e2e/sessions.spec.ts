@@ -1,3 +1,19 @@
+/**
+ * E2E-META
+ * Purpose: Exercise the Desktop sessions journey against the deterministic API fixture.
+ * Steps:
+ *   1. Open the Desktop browser entry and drive the user-facing interaction.
+ *   2. Assert the resulting UI state and fixture-side request or persistence effect.
+ * Environment: Isolated Desktop Vite app with deterministic local API mocks.
+ * Type: mocked
+ * LLM: none; model behavior is deterministic fixture data.
+ * WebSearch: none
+ * PaperSources: none
+ * MCP: deterministic fixture responses only where the journey requires them.
+ * OtherExternal: none
+ * Credentials: none
+ * CostSideEffects: none
+ */
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,6 +42,7 @@ import {
   TOKEN_STORAGE_KEY,
   installMockApi,
   makeSession,
+  revealAndClick,
   type ReplayRecord,
 } from "./fixtures.js";
 
@@ -93,7 +110,7 @@ test("deleting the open Session asks first, then returns to a draft", async ({ p
   await page.goto("/");
   await expect(page.locator(".side-session-name", { hasText: "晶体结构分析" })).toBeVisible();
 
-  await page.getByRole("button", { name: "会话菜单" }).click();
+  await revealAndClick(page, page.getByRole("button", { name: "会话菜单" }));
   // Click the menu's left edge: the column forms a stacking context, so the
   // part of the menu that overhangs the task pane is painted under it (a
   // known defect, reported separately). The item itself is reachable.
@@ -110,7 +127,7 @@ test("deleting the open Session asks first, then returns to a draft", async ({ p
   await expect(page.locator(".side-session-name", { hasText: "晶体结构分析" })).toBeVisible();
   expect(mock.state.sessions).toHaveLength(1);
 
-  await page.getByRole("button", { name: "会话菜单" }).click();
+  await revealAndClick(page, page.getByRole("button", { name: "会话菜单" }));
   await page.getByRole("menuitem", { name: "删除" }).click({ position: { x: 10, y: 10 } });
   await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
 
@@ -246,12 +263,10 @@ test("a run's replayed record cannot undo a newer name", async ({ page }) => {
   await expect(page.locator(".task-head-title")).toHaveText("钙钛矿带隙");
   await expect(page.locator(".side-session-name", { hasText: "钙钛矿带隙" })).toBeVisible();
 
-  // The composer's permission row reads the same record: the replay carried the
-  // older 完全访问 with the older name, and neither may land.
-  await page.getByRole("button", { name: "会话设置" }).click();
-  await expect(
-    page.getByRole("button", { name: /权限模式/u }).locator(".session-menu-value"),
-  ).toHaveText("询问");
+  // The composer's permission control reads the same record: the replay carried
+  // the older 完全访问 with the older name, and neither may land. The control is
+  // its own button since #1204 — 会话设置 no longer carries a row for it.
+  await expect(page.locator(".composer-permission")).toHaveText("请求批准");
 });
 
 test("a draft left in one Project is not carried to the next", async ({ page }) => {
@@ -264,7 +279,7 @@ test("a draft left in one Project is not carried to the next", async ({ page }) 
   await page.getByRole("button", { name: "新建会话", exact: true }).click();
   await expect.poll(() => mock.state.sessions.length).toBe(2);
 
-  await page.getByRole("button", { name: "新建项目" }).click();
+  await revealAndClick(page, page.getByRole("button", { name: "新建项目" }));
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("项目名称").fill("钙钛矿");
   await dialog.getByRole("button", { name: "确认" }).click();

@@ -13,8 +13,11 @@
 // limitations under the License.
 
 import type { IncomingMessage } from "node:http";
+import { open, rm } from "node:fs/promises";
 
 import { SKILL_LIMITS } from "@sciencediscovery/specialist";
+
+import { ApiStatusError } from "./api-status-error.js";
 
 const MAX_BODY_BYTES = 1_500_000;
 const MAX_SKILL_IMPORT_BODY_BYTES = SKILL_LIMITS.archiveBytes + 1024 * 1024;
@@ -25,23 +28,79 @@ export async function readBytes(request: IncomingMessage, maxBytes: number, labe
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.length;
-    if (total > maxBytes) {
-      const error = new Error(`${label} exceeds the ${maxBytes} byte limit`) as NodeJS.ErrnoException;
-      error.code = "PAYLOAD_TOO_LARGE";
-      throw error;
-    }
+    if (total > maxBytes) throw payloadTooLarge(label);
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);
 }
 
-export async function readJson<T>(request: IncomingMessage): Promise<T> {
+function payloadTooLarge(label: string): Error {
+  // The client shows localized copy keyed on the code; a raw byte count is an
+  // internal number that leaked into the dialog and reads as gibberish there.
+  const error = new Error(`${label} exceeds its size limit`) as NodeJS.ErrnoException & { limitLabel?: string };
+  error.code = "PAYLOAD_TOO_LARGE";
+  error.limitLabel = label;
+  return error;
+}
+
+/**
+ * Stream a request body to a file instead of a buffer.
+ *
+ * A research package can be far larger than the process should hold, so the upload
+ * lands on disk while it arrives and the caller parses it from there (#1152 stage 2).
+ */
+export async function readBytesToFile(request: IncomingMessage, maxBytes: number, label: string, path: string): Promise<{ bytes: number }> {
+  const handle = await open(path, "wx");
+  let total = 0;
+  try {
+    for await (const chunk of request) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buffer.length;
+      if (total > maxBytes) throw payloadTooLarge(label);
+      await handle.write(buffer);
+    }
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  return { bytes: total };
+}
+
+/**
+ * Parse the JSON body without requiring an object.
+ *
+ * Routes that define their own body-shape contract read the value and answer
+ * with their own message: the environment install/uninstall routes validate
+ * `packages` and answer `packages must be an array of strings` for `{}`, a
+ * `null` body or a non-list, which is the contract `main` pins.
+ */
+export async function readJsonValue<T>(request: IncomingMessage): Promise<T> {
   const bytes = await readBytes(request, MAX_BODY_BYTES, "Request body");
   try {
     return JSON.parse(bytes.toString("utf8")) as T;
   } catch {
     throw new Error("Request body must be valid JSON");
   }
+}
+
+/**
+ * Read a request body that has to be a JSON object.
+ *
+ * `JSON.parse` returns whatever the bytes say, so a bare `null`, an array or a
+ * number used to reach the handler and fail on a property read or a
+ * destructuring. With #1533 that `TypeError` is an internal fault, so the
+ * caller's own malformed body would have been answered as a server fault; the
+ * shape is refused here, at the one place every object body enters, with an
+ * error that knows the input was wrong.
+ */
+export async function readJson<T>(request: IncomingMessage): Promise<T> {
+  const body = await readJsonValue<unknown>(request);
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiStatusError(400, "Request body must be a JSON object");
+  }
+  return body as T;
 }
 
 export async function readOptionalJson<T>(request: IncomingMessage): Promise<T | undefined> {

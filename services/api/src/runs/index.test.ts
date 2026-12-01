@@ -25,6 +25,7 @@ import { installApiTestModelCatalog } from "../model-catalog.fixture.js";
 import { SessionStore } from "../store.js";
 import {
   appendToolProgress,
+  artifactDeclarationBindingOptions,
   publishResolvedPermissions,
   publishRunEvent,
   buildCompletedToolTrace,
@@ -32,6 +33,8 @@ import {
   cloneRunEventDetails,
   computeSettingsSnapshot,
   firstUserAuthoredMessage,
+  resolveSpecialistCapabilities,
+  hasConversation,
   skillAuthoringCommandPrompt,
   splitArtifactVersionSuffix,
 } from "./index.js";
@@ -93,6 +96,39 @@ test("an id that merely contains #v mid-string is not split", () => {
   );
 });
 
+// #1660: `declare_artifact` advertises `force_new_version` for a single path as
+// well as for an explicit revision, but the run binding forwarded it only when
+// an artifact_id was present. A path-only declaration could therefore never
+// override the store's unchanged-bytes no-op, which made the documented opt-out
+// a silent no-op itself.
+test("a path-only declaration forwards force_new_version to the recorder", () => {
+  assert.deepEqual(
+    artifactDeclarationBindingOptions({ forceNewVersion: true }, "run-1"),
+    { forceNewVersion: true },
+    "the path-only opt-out reaches the recorder without an artifact id",
+  );
+  // Without the flag nothing changes: the no-op stays the default.
+  assert.deepEqual(artifactDeclarationBindingOptions({}, "run-1"), {});
+  // An explicit revision keeps its identity, publication id and CAS base.
+  assert.deepEqual(
+    artifactDeclarationBindingOptions(
+      { artifactId: "artifact-1", baseVersionId: "version-1", forceNewVersion: true, toolCallId: "call-1" },
+      "run-1",
+    ),
+    {
+      artifactId: "artifact-1",
+      baseVersionId: "version-1",
+      forceNewVersion: true,
+      publicationId: "run-1:call-1",
+    },
+  );
+  // A path-only declaration never gets a publication id (nothing to dedupe).
+  assert.deepEqual(
+    artifactDeclarationBindingOptions({ toolCallId: "call-1", forceNewArtifact: true }, "run-1"),
+    { forceNewArtifact: true },
+  );
+});
+
 test("Skill authoring slash commands expand into guarded Agent workflows", () => {
   const creator = skillAuthoringCommandPrompt("/skill-creator Build a reusable evidence checker");
   assert.match(creator ?? "", /skill-creator Skill as the authoritative/);
@@ -103,6 +139,58 @@ test("Skill authoring slash commands expand into guarded Agent workflows", () =>
   assert.match(distill ?? "", /complete prior Session conversation and execution history/);
   assert.match(distill ?? "", /keep the validation steps/);
   assert.equal(skillAuthoringCommandPrompt("ordinary message"), undefined);
+
+  // #1262: an empty Session has nothing to distil. The unguarded wording sent the
+  // model looking for a conversation that was never there — 28 `run_shell` calls,
+  // 32 turns, ~89k tokens, no draft — so the prompt has to stop it instead.
+  const empty = skillAuthoringCommandPrompt("/distill-session 把这次会话里可复用的做法总结成一个技能", { hasHistory: false });
+  assert.ok(empty);
+  assert.match(empty, /no prior conversation to distil/u, "it says there is nothing to distil");
+  assert.match(empty, /Do not call create_skill yet/u, "it does not author a generic Skill");
+  assert.match(empty, /do not run shell commands/u, "it forbids looking for the conversation");
+  assert.match(empty, /application data directory/u, "it names the directory the run wandered into");
+  assert.match(empty, /把这次会话里可复用的做法总结成一个技能/u, "the user's own direction is kept");
+  assert.equal(/Infer the reusable workflow from the complete prior Session/u.test(empty), false,
+    "the inference instruction that caused the search must be absent");
+
+  // A caller that does not know keeps the old behaviour rather than refusing
+  // every distill, and a Session with history still gets the authoring prompt.
+  assert.equal(/Infer the reusable workflow/u.test(skillAuthoringCommandPrompt("/distill-session") ?? ""), true);
+  const withHistory = skillAuthoringCommandPrompt("/distill-session", { hasHistory: true });
+  assert.ok(withHistory);
+  assert.match(withHistory, /Infer the reusable workflow from the complete prior Session conversation/u);
+  assert.equal(/no prior conversation/u.test(withHistory), false);
+
+  // A notice-only Session has no conversation either. Runtime wake and review
+  // notices are stored with a user or assistant role and a `kind`, so a plain
+  // role test said "has history" for a Session that had only ever been woken.
+  assert.equal(hasConversation([]), false);
+  assert.equal(hasConversation([
+    { content: "wake", createdAt: "2026-11-20T00:00:00Z", id: "n1", kind: "wake_notice", role: "user" },
+  ]), false, "a wake notice is not a conversation");
+  assert.equal(hasConversation([
+    { content: "notice", createdAt: "2026-11-20T00:00:00Z", id: "n2", kind: "review_notice", role: "assistant" },
+  ]), false, "a review notice is not a conversation");
+  assert.equal(hasConversation([
+    { content: "config", createdAt: "2026-11-20T00:00:00Z", id: "n3", kind: "configuration_notice", role: "user" },
+  ]), false, "a configuration notice is not a conversation");
+  assert.equal(hasConversation([
+    { content: "checkpoint", createdAt: "2026-11-20T00:00:00Z", id: "n4", kind: "reviewer_checkpoint", role: "assistant" },
+  ]), false, "a reviewer checkpoint is not a conversation");
+  assert.equal(hasConversation([
+    { content: "timeout", createdAt: "2026-11-20T00:00:00Z", id: "n5", kind: "timeout_notice", role: "assistant" },
+  ]), false, "a timeout notice is not a conversation");
+  assert.equal(hasConversation([
+    { content: "hi", createdAt: "2026-11-20T00:00:00Z", id: "m1", role: "user" },
+  ]), true);
+  assert.equal(hasConversation([
+    { content: "hi", createdAt: "2026-11-20T00:00:00Z", id: "m2", kind: "message", role: "assistant" },
+  ]), true);
+
+  // The sibling command is untouched by the distill guard.
+  const creatorEmpty = skillAuthoringCommandPrompt("/skill-creator", { hasHistory: false });
+  assert.ok(creatorEmpty);
+  assert.match(creatorEmpty, /Ask one concise question for the workflow goal/u);
 });
 
 test("run event details clone falls back to JSON-safe values", () => {
@@ -234,6 +322,182 @@ test("run snapshots preserve explicit effort for an unknown DeepSeek gateway", a
   }
 });
 
+
+test("a Session's Idea Tree override is what a research created there reads", async (context) => {
+  installApiTestModelCatalog();
+  const tempRoot = resolve(process.cwd(), ".tmp", `idea-tree-override-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  const store = new SessionStore(tempRoot);
+  context.after(async () => {
+    store.close();
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+  await store.load();
+  const provider = await store.createProvider({ apiToken: "test-token", presetId: "openai" });
+  const model = await store.materializeProviderModel(provider.id, "gpt-5.5");
+  const project = await store.createProject("Idea tree override");
+  const session = await store.createSession(project.id, "Idea tree override", model.id);
+
+  // No override: the same settings every Session had before this.
+  const global = store.getIdeaTreeSettings();
+  assert.deepEqual(store.resolveIdeaTreeSettings(session.id), global);
+
+  await store.updateSession(session.id, { ideaTreeOverride: { maxDepth: 3, scoreDirection: "minimize" } });
+  const overridden = store.resolveIdeaTreeSettings(session.id);
+  assert.equal(overridden.maxDepth, 3);
+  assert.equal(overridden.scoreDirection, "minimize");
+  // The fields the Session did not override keep coming from the deployment.
+  assert.equal(overridden.templateId, global.templateId);
+  assert.equal(overridden.maxNodes, global.maxNodes);
+
+  // A later global change reaches the inherited field, never the overridden one.
+  await store.updateIdeaTreeSettings({ maxNodes: 42 });
+  const afterGlobal = store.resolveIdeaTreeSettings(session.id);
+  assert.equal(afterGlobal.maxNodes, 42);
+  assert.equal(afterGlobal.maxDepth, 3);
+
+  // Another Session in the same project sees the deployment value.
+  const sibling = await store.createSession(project.id, "Sibling", model.id);
+  assert.equal(store.resolveIdeaTreeSettings(sibling.id).maxDepth, global.maxDepth);
+  assert.equal(store.resolveIdeaTreeSettings(sibling.id).maxNodes, 42);
+
+  // And the way back: null drops the override and the Session inherits again.
+  await store.updateSession(session.id, { ideaTreeOverride: null });
+  const cleared = store.resolveIdeaTreeSettings(session.id);
+  assert.equal(cleared.maxDepth, global.maxDepth);
+  assert.equal(cleared.maxNodes, 42);
+});
+
+test("a bound specific Specialist replaces the Session's capability sets", async (context) => {
+  installApiTestModelCatalog();
+  const tempRoot = resolve(process.cwd(), ".tmp", `specialist-capabilities-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  const store = new SessionStore(tempRoot);
+  context.after(async () => {
+    store.close();
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+  await store.load();
+  store.setAvailableSkillIds(["code-engineer", "report-writer", "literature-searcher"]);
+  const provider = await store.createProvider({ apiToken: "test-token", presetId: "openai" });
+  const model = await store.materializeProviderModel(provider.id, "gpt-5.5");
+  const project = await store.createProject("Specialist capabilities");
+  const session = await store.createSession(project.id, "Specialist capabilities", model.id);
+  await store.updateSession(session.id, {
+    enabledConnectorIds: ["pubmed", "arxiv", "europe-pmc"],
+    enabledSkillIds: ["code-engineer", "report-writer"],
+    enabledSkillLibraries: [{ libraryId: "pinned-library", versionId: "head" }],
+    skillSelectionMode: "selected",
+  });
+  const specialist = await store.createSpecialist({
+    capabilityAccess: "specific",
+    connectorIds: ["pubmed"],
+    description: "Only one connector and one skill",
+    enabledSkillIds: ["code-engineer"],
+    instructions: "Use only the selected sources.",
+    name: "Specific capabilities subject",
+  });
+  await store.updateSession(session.id, { specialistId: specialist.id });
+
+  const specific = computeSettingsSnapshot(store, session.id);
+  assert.deepEqual(specific.enabledConnectorIds, ["pubmed"], "only the Specialist's connector is available");
+  assert.deepEqual(specific.enabledSkillIds, ["code-engineer"], "only the Specialist's skill is available");
+  assert.deepEqual(specific.enabledSkillLibraries, [], "pinned libraries cannot add skills behind a specific selection");
+
+  // Specific with nothing selected means nothing, not the Session's sets.
+  await store.updateSpecialist(specialist.id, { connectorIds: [], enabledSkillIds: [] });
+  const empty = computeSettingsSnapshot(store, session.id);
+  assert.deepEqual(empty.enabledConnectorIds, []);
+  assert.deepEqual(empty.enabledSkillIds, []);
+
+  // Full access still inherits later Session additions.
+  await store.updateSpecialist(specialist.id, { capabilityAccess: "all", connectorIds: [], enabledSkillIds: [] });
+  await store.updateSession(session.id, {
+    enabledConnectorIds: ["pubmed", "arxiv", "europe-pmc", "biorxiv"],
+    enabledSkillIds: ["code-engineer", "report-writer", "literature-searcher"],
+  });
+  const all = computeSettingsSnapshot(store, session.id);
+  assert.deepEqual(all.enabledConnectorIds, ["pubmed", "arxiv", "europe-pmc", "biorxiv"]);
+  assert.deepEqual(all.enabledSkillIds, ["code-engineer", "report-writer", "literature-searcher"]);
+  assert.deepEqual(all.enabledSkillLibraries, [{ libraryId: "pinned-library", versionId: "head" }],
+    "full access still applies the Session's pinned libraries");
+
+  // A source the user disabled globally stays unavailable to the specific role.
+  await store.updateSpecialist(specialist.id, {
+    capabilityAccess: "specific",
+    connectorIds: ["pubmed"],
+    enabledSkillIds: ["code-engineer"],
+  });
+  await store.replaceSessionSettings(session.id, {
+    ...store.getSessionSettings(session.id).overrides,
+    plugins: { "connector.pubmed": { enabled: false } },
+  });
+  const disabled = computeSettingsSnapshot(store, session.id);
+  assert.deepEqual(disabled.enabledConnectorIds, [], "a disabled connector is not granted by being listed");
+  assert.deepEqual(disabled.enabledSkillIds, ["code-engineer"]);
+});
+
+test("a bound built-in Specialist is additive, not exclusive", async (context) => {
+  installApiTestModelCatalog();
+  const tempRoot = resolve(process.cwd(), ".tmp", `builtin-specialist-capabilities-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  const store = new SessionStore(tempRoot);
+  context.after(async () => {
+    store.close();
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+  await store.load();
+  store.setAvailableSkillIds(["code-engineer", "report-writer", "literature-searcher"]);
+  const provider = await store.createProvider({ apiToken: "test-token", presetId: "openai" });
+  const model = await store.materializeProviderModel(provider.id, "gpt-5.5");
+  const project = await store.createProject("Built-in capabilities");
+  const session = await store.createSession(project.id, "Built-in capabilities", model.id);
+  await store.updateSession(session.id, {
+    enabledConnectorIds: ["pubmed", "arxiv"],
+    enabledSkillIds: ["code-engineer"],
+    enabledSkillLibraries: [{ libraryId: "pinned-library", versionId: "head" }],
+    skillSelectionMode: "selected",
+  });
+  // report-writer declares no connectors: with `all` it must not empty the
+  // Session, which is what a `specific` built-in would do.
+  await store.updateSession(session.id, { specialistId: "builtin-report-writer" });
+
+  const snapshot = computeSettingsSnapshot(store, session.id);
+  assert.deepEqual(snapshot.enabledConnectorIds, ["pubmed", "arxiv"], "a bound built-in keeps the Session's connectors");
+  assert.deepEqual(snapshot.enabledSkillIds, ["code-engineer", "report-writer"],
+    "a bound built-in adds its own skill to the Session's set");
+  assert.deepEqual(snapshot.enabledSkillLibraries, [{ libraryId: "pinned-library", versionId: "head" }],
+    "a bound built-in keeps the Session's pinned libraries");
+});
+
+test("delegated child capabilities follow the target Specialist mode", () => {
+  const installedConnectorIds = new Set(["pubmed", "arxiv", "biorxiv"]);
+  const installedSkillIds = new Set(["code-engineer", "report-writer", "literature-searcher"]);
+  const inherited = { connectorIds: ["pubmed", "arxiv"], skillIds: ["code-engineer", "report-writer"] };
+  const specific = resolveSpecialistCapabilities({
+    capabilityAccess: "specific",
+    connectorIds: ["pubmed"],
+    enabledSkillIds: ["code-engineer"],
+  }, inherited, { extraSkillIds: ["literature-searcher"], installedConnectorIds, installedSkillIds });
+  assert.deepEqual(specific.connectorIds, ["pubmed"]);
+  assert.deepEqual(specific.skillIds, ["code-engineer", "literature-searcher"], "the child role skill is kept");
+
+  const all = resolveSpecialistCapabilities({
+    capabilityAccess: "all",
+    connectorIds: ["biorxiv"],
+    enabledSkillIds: ["report-writer"],
+  }, inherited, { installedConnectorIds, installedSkillIds });
+  assert.deepEqual(all.connectorIds, ["pubmed", "arxiv", "biorxiv"]);
+  assert.deepEqual(all.skillIds, ["code-engineer", "report-writer"]);
+
+  const stale = resolveSpecialistCapabilities({
+    capabilityAccess: "specific",
+    connectorIds: ["pubmed", "removed-connector"],
+    enabledSkillIds: ["removed-skill"],
+  }, inherited, { installedConnectorIds, installedSkillIds });
+  assert.deepEqual(stale.connectorIds, ["pubmed"], "an uninstalled connector is not granted by a stored list");
+  assert.deepEqual(stale.skillIds, [], "an uninstalled skill is not granted by a stored list");
+});
 
 test("computeSettingsSnapshot rejects a session whose effective model was deleted", async (context) => {
   installApiTestModelCatalog();

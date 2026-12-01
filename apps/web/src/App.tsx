@@ -116,6 +116,7 @@ import type {
 } from "@sciencediscovery/schema";
 import type { ModelCatalogDetails } from "@sciencediscovery/schema";
 import { constrainCatalogThinking, setModelCatalogSnapshot, effectiveRunnerIds } from "@sciencediscovery/schema";
+import { specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { DEFAULT_MODEL_API_VARIANT, MODEL_API_VARIANTS } from "@sciencediscovery/schema";
 import {
   classifyScientificArtifact,
@@ -125,6 +126,7 @@ import {
 } from "@sciencediscovery/schema";
 
 import { ApiClient, ApiRequestError, isAbortError, isLegacyUnavailableError } from "./api.js";
+import { ensureCreditsModel } from "./auth/credits-model.js";
 import { sessionDisplayTitle } from "./session-title.js";
 import { replaceDefaultModelOverride } from "./default-model-override.js";
 import { settleLoads, startupLoads, systemSettingsLoads, workspaceCapabilitiesFromQuota } from "./settings-loads.js";
@@ -218,6 +220,10 @@ import {
 import { ProjectRemoteSettings, RemoteHostManager, RemoteJobsPanel, SessionRemoteSettings } from "./RemoteCompute.js";
 import { AgentActivityPanel, type ActivityFocus } from "./AgentActivityPanel.js";
 import { RunUsageInline, UsagePage, type UsageAnalyticsUiFilters } from "./UsagePage.js";
+import { LoginPage } from "./LoginPage.js";
+import { AccountApiError, fetchAccountMe, revokeAccountSession } from "./auth/account.js";
+import { clearSession, readSession, saveSession, sessionRefreshDelayMs, type UserSession } from "./auth/session.js";
+import { ensureFreshAccountSession } from "./auth/session-refresh.js";
 import { formatCompactTokenValue, usageInOutLabel } from "./usageFormat.js";
 import { ArtifactModal } from "./ScientificArtifacts.js";
 import { SourcePreview } from "./SourcePreview.js";
@@ -243,7 +249,7 @@ import {
   type WorkspaceFileTreeEntry,
 } from "./artifactTree.js";
 import { createWebSettingsDraft, WebSettingsEditor, webSettingsRequest, type WebSettingsDraft } from "./WebSettingsEditor.js";
-import { ProxyPolicySelect, ProxySettingsEditor, type ProxyFormDraft } from "./ProxySettingsEditor.js";
+import { ProxyPolicySelect, ProxySettingsEditor, type ProxyFormDraft, type ProxySectionState } from "./ProxySettingsEditor.js";
 import { McpServerSettings } from "./McpServerSettings.js";
 import { ProviderModelSettings, type ProviderModelSettingsHandle } from "./ProviderModelSettings.js";
 
@@ -274,6 +280,7 @@ const CsvArtifactWindow = lazy(() => import("./csv-artifact/CsvArtifactWindow.js
 import type { CsvViewerSource } from "./csv-artifact/types.js";
 import { opensInCsvViewer } from "./csvArtifact.js";
 import { IdeaTreeView } from "./IdeaTreeView.js";
+import { announceAttachedRun, armIdeaResearchCard, asksForIdeaResearch } from "./ideaResearchNotice.js";
 import { ReviewerControlCard } from "./ReviewerControlCard.js";
 import { automaticReviewComposerState } from "./automatic-review-composer.js";
 import { ConnectorPicker } from "./composer/ConnectorPicker.js";
@@ -1144,6 +1151,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   const { locale, setLocale, t } = useLocale();
   const [token, setToken] = useState(() => initialToken ?? readRenamedStorageItem(localStorage, TOKEN_STORAGE_KEY) ?? "");
   const [models, setModels] = useState<ModelProfile[]>([]);
+  const [startupLoaded, setStartupLoaded] = useState(false);
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([]);
   const [modelProviderPresets, setModelProviderPresets] = useState<ModelProviderPreset[]>([]);
   // The catalog lives in a process-wide registry so the synchronous lookups in
@@ -1224,6 +1232,47 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   const [usageAnalytics, setUsageAnalytics] = useState<ModelUsageAnalyticsSummary>();
   const [usageFilters, setUsageFilters] = useState<UsageAnalyticsUiFilters>({});
   const [workspaceView, setWorkspaceView] = useState<"session" | "usage">(() => initialView.view === "usage" ? "usage" : "session");
+  // Sign-in is a full-screen takeover, not a main-area view: it owns the whole
+  // window and must not be rewritten by the URL sync below.
+  const [loginRoute, setLoginRoute] = useState(() => initialView.view === "login");
+  // The signed-in account, mirrored from storage so the sidebar can show who is
+  // signed in and offer a way out; undefined when browsing without an account.
+  const [accountSession, setAccountSession] = useState<UserSession | undefined>(() => readSession());
+  // The access token is short-lived while refresh tokens last for weeks. Refresh
+  // a little before expiry so in-flight model calls never observe an expired
+  // bearer token, and refuse only when the server says the session itself ended.
+  useEffect(() => {
+    if (!accountSession) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const schedule = (delay: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void ensureFreshAccountSession(accountSession).then((next) => {
+          if (!cancelled && next && next.accessToken !== accountSession.accessToken) {
+            setAccountSession(next);
+          }
+        }).catch((error: unknown) => {
+          if (!cancelled && error instanceof AccountApiError && error.denied) {
+            clearSession();
+            setAccountSession(undefined);
+            window.location.assign("/login");
+          }
+        }).finally(() => {
+          // On a network failure, back off briefly instead of retrying with a
+          // zero delay against an unavailable service.
+          schedule(Math.max(sessionRefreshDelayMs(accountSession), 30_000));
+        });
+      }, delay);
+    };
+
+    schedule(sessionRefreshDelayMs(accountSession));
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [accountSession]);
   // `/evolve-design` runs for the active session, plus which one the panel shows. The
   // card is the only persistent handle a search has (the command never creates
   // a chat run), so the list is kept even when the panel is closed.
@@ -1320,6 +1369,12 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   const [mcpProxyPoliciesEdit, setMcpProxyPoliciesEdit] = useState<McpProxyPolicies>();
   const [proxyFormEdit, setProxyFormEdit] = useState<ProxyFormDraft>();
   const [proxyEditorRevision, setProxyEditorRevision] = useState(0);
+  // The editor's disclosure sections ("Advanced: saved proxies", "Module proxy
+  // policies") are owned here so they survive the editor remount that closes
+  // its local form state after a save: `proxyEditorRevision` is bumped by both
+  // clearSystemSettingsDrafts() and saveProxyDraft(), and an uncontrolled
+  // `<details>` would come back collapsed, hiding the entry just saved.
+  const [proxySectionState, setProxySectionState] = useState<ProxySectionState>({ advanced: false, modules: false });
   // Model/provider policies that pointed at a proxy entry staged for deletion
   // (already reset to inherit in the models/providers state). Kept as the
   // pre-rewrite snapshot so saveProxyDraft can drive the server-side
@@ -1889,6 +1944,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   // popstate handler so this effect re-runs — and normalizes the URL — even
   // when the navigation changed no state at all.
   useEffect(() => {
+    if (loginRoute) return;
     if (!projectsLoaded || !sessionsLoaded) return;
     const view: ViewState = {
       artifact: artifactModalName,
@@ -1921,7 +1977,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     const url = `${next}${window.location.hash}`;
     if (replace) window.history.replaceState(null, "", url);
     else window.history.pushState(null, "", url);
-  }, [activeProjectId, activeSessionId, artifactModalName, trajectorySession, projectsLoaded, sessionListState, sessionsLoaded, settingsTarget, showConfig, systemSettingsGroup, urlEpoch, workspaceCollapsed, workspaceView]);
+  }, [activeProjectId, activeSessionId, artifactModalName, trajectorySession, projectsLoaded, sessionListState, sessionsLoaded, settingsTarget, showConfig, systemSettingsGroup, urlEpoch, workspaceCollapsed, workspaceView, loginRoute]);
 
   // Leaving a Session closes its inline trajectory view: switching back must
   // not silently reopen it and rewrite the path. The activeSessionId guard
@@ -1947,6 +2003,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
       if (view.settingsKind === "system") openSystemSettings();
       else cancelSystemSettings();
       setWorkspaceView(view.view === "usage" ? "usage" : "session");
+      setLoginRoute(view.view === "login");
       const projectId = view.projectId && projects.some((project) => project.id === view.projectId)
         ? view.projectId
         : projects[0]?.id;
@@ -2082,8 +2139,24 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
       // the project request alone, so a hung settings read cannot keep the
       // sidebar on its skeleton after the project list has already arrived.
       onProjectsSettled: () => setProjectsLoaded(true),
-    }), reportStartupError);
+    }), reportStartupError).then(() => setStartupLoaded(true));
   }, [client, initialView.settingsKind, reportSystemSettingsError]);
+
+  // A signed-in account always has a model: the account's credit gateway is
+  // registered on its behalf, so chat works without visiting the registry.
+  // One attempt per token — a failure stays visible as "configure a model"
+  // rather than retrying behind the user's back.
+  const creditsModelToken = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!startupLoaded || !accountSession) return;
+    if (creditsModelToken.current === accountSession.accessToken) return;
+    creditsModelToken.current = accountSession.accessToken;
+    void ensureCreditsModel(client, accountSession)
+      .then((next) => {
+        if (next) setModels(next);
+      })
+      .catch(() => undefined);
+  }, [accountSession, client, startupLoaded]);
 
   useEffect(() => {
     void client.searchWorkbench().then((response) => setWorkbenchIndex(response.results)).catch((reason: Error) => setError(reason));
@@ -2284,6 +2357,13 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     ]);
     const activeRun = selectSessionMainReplayRun(sessionRunItems.filter((run) => isActiveRunStatus(run.status)));
     const replayEvents = activeRun ? await client.listRunEvents(sessionId, activeRun.id) : [];
+    // The Idea Tree card refreshes on `idea_research.created`, but a client that
+    // attaches after the research exists receives that event only in this replay,
+    // and the live subscription starts *after* the last replayed sequence, so the
+    // card would never hear it. Arm the card from the replay (and from an active
+    // run), so a research started here or by another client is drawn instead of
+    // waiting for a re-read window that was anchored at the card's mount.
+    announceAttachedRun(sessionId, replayEvents, activeRun);
     const terminalRuns = sessionRunItems.filter((run) => isTerminalRunStatus(run.status));
     const terminalEvents = await Promise.all(terminalRuns.map(async (run) => {
       try {
@@ -3039,6 +3119,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   const selectedSettingsRunner = settingsRunners.find((item) => item.id === selectedSettingsRunnerId);
   function updateSettingsRunners(items: RemoteHostTarget[]): void {
     setSettingsRunners(items);
+    setRemoteHosts(items.filter(item => item.id !== "local"));
     setSystemSettingsGroup((current) => current.startsWith("runner:") && !items.some((item) => item.id === current.slice(7)) ? "runner:local" : current);
   }
 
@@ -3784,6 +3865,18 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     }
   }
 
+  function refreshAccountBalance(): void {
+    const session = readSession();
+    if (!session) return;
+    void fetchAccountMe(session.accessToken)
+      .then((me) => {
+        const next = { ...session, balanceCredits: me.credit.balanceCredits };
+        saveSession(next);
+        setAccountSession(next);
+      })
+      .catch(() => undefined);
+  }
+
   function applySessionRunEvent(
     sessionId: string,
     sessionTitle: string | undefined,
@@ -3799,6 +3892,11 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     ));
     if (streamEvent.type === "run.completed") {
       setTimelineMessageIds((current) => ({ ...current, [sessionId]: streamEvent.message.id }));
+    }
+    if (streamEvent.type === "run.completed" || streamEvent.type === "run.failed" || streamEvent.type === "run.cancelled") {
+      // Credits are held before the run and settled after it, so the balance
+      // shown in the account card is stale until the run finishes.
+      refreshAccountBalance();
     }
     if (streamEvent.type === "run.status" && streamEvent.status === "running") {
       setTimelineMessageIds((current) => forgetSession(current, sessionId));
@@ -4019,6 +4117,12 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     if (evolveCommandBlocked) return;
     if (!activeSessionId || !session || !message.trim() || session.archivedAt || isEvidenceSessionReadOnly(session)) return;
     if (configurationPreflightPendingRef.current) return;
+    if (asksForIdeaResearch(message)) {
+      // The research does not exist yet; this is the first moment the card can be
+      // told to expect one. A Session that has been open for hours gets a fresh
+      // window from here, which is what a mount-anchored window could not give it.
+      armIdeaResearchCard(activeSessionId);
+    }
     if (message.trim() === "/web-usage") {
       try {
         const usage = await client.getWebUsage();
@@ -4612,7 +4716,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   }
 
   const activeProject = projects.find((project) => project.id === activeProjectId);
-  const selectedRunnerIds = activeProject && session ? effectiveRunnerIds(activeProject, session) : [];
+  const selectedRunnerIds = activeProject && session ? effectiveRunnerIds(activeProject, session, ["local", ...remoteHosts.map(host => host.id)]) : [];
   const selectedRunnerNames = selectedRunnerIds.map((id) => id === "local" ? t("remote.localRunner")
     : remoteHosts.find((host) => host.id === id)?.runnerName ?? remoteHosts.find((host) => host.id === id)?.alias ?? id);
   // The Project/Session behind the scoped settings dialog, for the remote-compute sections.
@@ -5035,6 +5139,23 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     );
   }
 
+  if (loginRoute) {
+    return (
+      <LoginPage
+        onAuthenticated={() => {
+          window.history.replaceState(null, "", "/");
+          setAccountSession(readSession());
+          setLoginRoute(false);
+        }}
+      />
+    );
+  }
+
+  // The composer reports the sources the next run will use, so it needs the
+  // bound Specialist's access mode, not only its connector list: `specific`
+  // replaces the Session's selection instead of extending it.
+  const boundSpecialist = session ? specialists.find((item) => item.id === session.specialistId) : undefined;
+
   return (
     <ErrorDiagnosticClient.Provider value={client}><RuntimeConfigClient.Provider value={client}><ResearchContinuationContext.Provider value={continuationTasks}><PluginWebHost client={client} projectId={activeProjectId} sessionId={activeSessionId}>
     <div className="app-shell">
@@ -5247,6 +5368,26 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
         <button className="settings-button feedback-entry" onClick={() => openFeedback()}>
           <span><FeedbackIcon size={17} /></span><span>{t("feedback.entry")}</span>
         </button>
+        {accountSession ? (
+          <div className="account-card">
+            <span aria-hidden="true" className="account-avatar">{accountSession.displayName.slice(0, 1)}</span>
+            <span className="account-identity">
+              <strong>{accountSession.displayName}</strong>
+              <small>{t("account.credits", { count: accountSession.balanceCredits })}</small>
+            </span>
+            <button
+              className="account-sign-out"
+              onClick={() => {
+                void revokeAccountSession(accountSession.accessToken).catch(() => undefined);
+                clearSession();
+                setAccountSession(undefined);
+                window.location.assign("/login");
+              }}
+              title={t("account.signOut")}
+              type="button"
+            >{t("account.signOut")}</button>
+          </div>
+        ) : null}
       </aside>
 
       <main className="main-area">
@@ -5630,7 +5771,8 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                         disabled={isRunning || sessionReadOnly}
                         enabledIds={session.enabledConnectorIds}
                         onToggle={toggleConnector}
-                        specialistIds={specialists.find(item => item.id === session.specialistId)?.connectorIds ?? []}
+                        specialistAccess={specialistCapabilityAccess(boundSpecialist)}
+                        specialistIds={boundSpecialist?.connectorIds ?? []}
                         sourceStatuses={mcpReadiness.sourceStatuses}
                         onOpen={mcpReadiness.check}
                         onReload={mcpReadiness.reload}
@@ -6098,6 +6240,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                     }
                   }}
                   onDraftStateChange={setProviderDraftDirty}
+                  onEditDefaultModel={() => selectSystemSettingsGroup("global")}
                   onError={reportSystemSettingsError}
                   onModelsChange={(items) => { setModels(items); void refreshModelState().catch(reportSystemSettingsError); }}
                   onNotice={(message, detail) => pushToast("success", message, detail)}
@@ -6116,6 +6259,8 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                 proxySettings
                   ? <ProxySettingsEditor
                       key={proxyEditorRevision}
+                      sectionState={proxySectionState}
+                      onSectionStateChange={setProxySectionState}
                       formDraft={proxyFormEdit}
                       onFormDraftChange={setProxyFormEdit}
                       mcpPolicies={mcpProxyPoliciesEdit ?? mcpProxyPolicies}

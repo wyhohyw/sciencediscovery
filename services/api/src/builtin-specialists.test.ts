@@ -15,7 +15,7 @@
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 
@@ -50,8 +50,52 @@ test("SessionStore seeds all built-in specialists on first load", async () => {
     for (const b of builtins) {
       assert.ok(b.description, `${b.id} must have a description`);
       assert.ok(b.instructions, `${b.id} must have instructions`);
+      // Built-ins stay additive: binding one inherits the Session's connectors
+      // and Skill Libraries instead of replacing them.
+      assert.equal(b.capabilityAccess, "all", `${b.id} must inherit the Session's capabilities`);
     }
   }, "seed");
+});
+
+test("a legacy custom Specialist without capabilityAccess is normalized on load", async () => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `legacy-specialist-access-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  const now = new Date().toISOString();
+  await writeFile(resolve(tempRoot, "catalog.json"), `${JSON.stringify({
+    specialists: [
+      {
+        connectorIds: ["pubmed"],
+        createdAt: now,
+        description: "legacy with a list",
+        enabledSkillIds: [],
+        id: "legacy-specific",
+        instructions: "i",
+        name: "Legacy specific",
+        updatedAt: now,
+      },
+      {
+        connectorIds: [],
+        createdAt: now,
+        description: "legacy with no list",
+        enabledSkillIds: [],
+        id: "legacy-all",
+        instructions: "i",
+        name: "Legacy all",
+        updatedAt: now,
+      },
+    ],
+  }, null, 2)}\n`, "utf8");
+  const store = new SessionStore(tempRoot);
+  try {
+    await store.load();
+    assert.equal(store.getSpecialist("legacy-specific")?.capabilityAccess, "specific",
+      "a non-empty legacy list keeps its restrictive meaning");
+    assert.equal(store.getSpecialist("legacy-all")?.capabilityAccess, "all",
+      "two empty legacy lists keep the inherited meaning");
+  } finally {
+    store.close();
+    await rm(tempRoot, { force: true, recursive: true });
+  }
 });
 
 test("built-in specialists cannot be deleted", async () => {
@@ -136,6 +180,43 @@ test("built-in specialist core fields are read-only; only enabled can change", a
   }, "readonly");
 });
 
+test("custom specialist enabled state survives store reload and later edits", async () => {
+  const root = resolve(process.cwd(), ".tmp", `custom-spec-persist-${Date.now()}-${process.pid}`);
+  await mkdir(root, { recursive: true });
+  try {
+    const store = new SessionStore(root);
+    await store.load();
+    const custom = await store.createSpecialist({ name: "Custom toggle", description: "d", instructions: "i" });
+    assert.equal(custom.enabled, undefined, "old and new custom roles default to enabled");
+    await store.updateSpecialist(custom.id, { enabled: false });
+    const reopened = new SessionStore(root);
+    await reopened.load();
+    assert.equal(reopened.getSpecialist(custom.id)?.enabled, false);
+    const edited = await reopened.updateSpecialist(custom.id, { instructions: "updated instructions" });
+    assert.equal(edited.enabled, false);
+    assert.equal((await reopened.updateSpecialist(custom.id, { enabled: true })).enabled, true);
+    assert.equal(reopened.getSpecialist(custom.id)?.instructions, "updated instructions");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a flag-only patch can toggle a specialist whose selected skill was removed", async () => {
+  await withStore(async store => {
+    store.setAvailableSkillIds(["removed-skill"]);
+    const custom = await store.createSpecialist({ name: "Stale skills", description: "d", instructions: "i", enabledSkillIds: ["removed-skill"] });
+    store.setAvailableSkillIds([]);
+    assert.equal((await store.updateSpecialist(custom.id, { enabled: false })).enabled, false);
+    assert.deepEqual(store.getSpecialist(custom.id)?.enabledSkillIds, ["removed-skill"], "toggling never silently changes capabilities");
+    assert.equal((await store.updateSpecialist(custom.id, { enabled: true })).enabled, true);
+    await assert.rejects(store.updateSpecialist(custom.id, { enabled: "yes" as unknown as boolean }), /enabled must be a boolean/);
+    await assert.rejects(store.updateSpecialist(custom.id, { name: "Still stale" }), /Specialist skills are unavailable/);
+    const repaired = await store.updateSpecialist(custom.id, { enabledSkillIds: [] });
+    assert.deepEqual(repaired.enabledSkillIds, []);
+    assert.equal(repaired.enabled, true);
+  }, "removed-skill-toggle");
+});
+
 test("enabled defaults to enabled when the key is absent (backward compat)", async () => {
   await withStore(async (store) => {
     // A fresh store: built-ins have no `enabled` key but should dispatch.
@@ -145,4 +226,22 @@ test("enabled defaults to enabled when the key is absent (backward compat)", asy
     const dispatch = store.listSpecialists().filter((s) => s.enabled !== false);
     assert.ok(dispatch.some((s) => s.id === id), "absent enabled key should mean enabled");
   }, "compat");
+});
+
+test("prompt examples persist separately from instructions and built-ins stay read-only", async () => {
+  await withStore(async store => {
+    const role = await store.createSpecialist({ name: "Example author", description: "d", instructions: "system role", promptExamples: ["  Check this dataset  "] });
+    assert.deepEqual(role.promptExamples, ["Check this dataset"]);
+    assert.equal(role.instructions, "system role");
+    await store.updateSpecialist(role.id, { description: "edited" });
+    assert.deepEqual(store.getSpecialist(role.id)?.promptExamples, ["Check this dataset"]);
+    await store.updateSpecialist(role.id, { enabled: false });
+    await store.load();
+    assert.deepEqual(store.getSpecialist(role.id)?.promptExamples, ["Check this dataset"]);
+    await assert.rejects(store.updateSpecialist(BUILTIN_SPECIALIST_IDS[0]!, { promptExamples: ["change"] }), /read-only/);
+    await assert.rejects(store.updateSpecialist(role.id, { promptExamples: [""] }), /Specialist prompt examples/);
+    await assert.rejects(store.updateSpecialist(role.id, { promptExamples: Array.from({ length: 11 }, () => "example") }), /Specialist prompt examples/);
+    await store.updateSpecialist(role.id, { promptExamples: [] });
+    assert.deepEqual(store.getSpecialist(role.id)?.promptExamples, []);
+  }, "prompt-examples");
 });

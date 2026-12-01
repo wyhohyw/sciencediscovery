@@ -36,6 +36,7 @@ import { MessageTime } from "../MessageTime.js";
 import { SubagentCards } from "../Orchestration.js";
 import { PermissionDecisionActions, permissionMatchingKey } from "../PermissionDecisionActions.js";
 import { mergePermissionRequestSnapshot } from "../permission-state.js";
+import { formatPermissionRequest, permissionActionLabel } from "../permission-summary.js";
 import { ReviewerPanel } from "../ReviewerPanel.js";
 import { SkillReviewRecords } from "../SkillReviewRecords.js";
 import { ToolIoSections } from "./ToolIoSections.js";
@@ -132,6 +133,16 @@ export type RunTimelineEntry =
       id: string;
       previousApprovalMode: ApprovalMode;
       type: "approval-mode";
+    }
+  | {
+      agentId: string;
+      authorizationId: string;
+      executionId: string;
+      hosts: string[];
+      id: string;
+      purpose: string;
+      runnerId: string;
+      type: "network-authorization";
     }
   | {
       id: string;
@@ -656,6 +667,25 @@ export function reduceRunTimeline(
     }];
   }
 
+  // Full access approves these without a card, so this line is the transcript's
+  // only account of what it opened. Keyed by the authorization so a live event
+  // and its replay land on one entry instead of stacking duplicates.
+  if (event.type === "permission.auto_authorized") {
+    const finished = finishThinking(entries);
+    const id = `network-authorization-${event.authorizationId}`;
+    if (finished.some((entry) => entry.id === id)) return finished;
+    return [...finished, {
+      agentId: event.agentId,
+      authorizationId: event.authorizationId,
+      executionId: event.executionId,
+      hosts: event.hosts,
+      id,
+      purpose: event.purpose,
+      runnerId: event.runnerId,
+      type: "network-authorization",
+    }];
+  }
+
   if (event.type === "run.history.truncated") {
     const existing = entries.findIndex((entry) => entry.type === "history-truncated");
     if (existing >= 0) {
@@ -951,15 +981,34 @@ export function RunTimeline({
           );
         }
 
+        if (entry.type === "network-authorization") {
+          return (
+            <aside className="boundary-note process-notice network-authorization" key={entry.id}>
+              <span><WarningIcon size={15} /></span>
+              <p>{t("timeline.sandboxNetworkAuthorized", {
+                hosts: entry.hosts.join(", "),
+                purpose: entry.purpose,
+                runner: entry.runnerId,
+              })}</p>
+            </aside>
+          );
+        }
+
         if (entry.type === "permission") {
           if (entry.request.state !== "pending") return null;
           const pending = entry.request.state === "pending";
+          const actionLabel = permissionActionLabel(entry.request.action, t);
           const status = entry.request.action === "sandbox_network" ? t("permissions.sandboxNetwork") : t("permissions.required");
           return (
             <article className={`permission-card timeline-permission ${entry.request.state}`} key={entry.id}>
               <div>
                 <span className="eyebrow">{status}</span>
-                <h4>{entry.request.summary}</h4>
+                {/* Composed from the request's structured description in the
+                    reader's language, exactly like the permission panel: this
+                    card is the approval surface a running Session shows, so it
+                    must not print the API's English sentence. A direct-host
+                    command keeps its newlines. */}
+                <h4 style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{formatPermissionRequest(entry.request, locale, actionLabel)}</h4>
                 {entry.request.action !== "sandbox_network" ? <code>{entry.request.resource}</code> : null}
                 {!pending && entry.request.decidedAt ? <small>{t("timeline.decided")} {new Date(entry.request.decidedAt).toLocaleString(locale)}</small> : null}
                 <details className="permission-details">

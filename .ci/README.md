@@ -29,7 +29,7 @@ No workflow maintains its own list of case titles.
 | Tier | Event / authorization | Workflow jobs | Gate / job ceiling |
 | --- | --- | --- | --- |
 | L1 | PR opened, synchronized or reopened (including drafts), or marked ready for review | Architecture, docs, test catalog and E2E metadata checks; no service or browser startup | Required before L2; 10 minutes |
-| L2 (`pr`) | Non-draft PR opened, synchronized, reopened or marked ready for review, after L1; also default-branch push | L1 + reviewed hermetic UT/ST + Linux binary and Docker distribution gates; mocked and real E2E are skipped; no external model credentials | Required before enqueue; UT 60, ST 30 minutes |
+| L2 (`pr`) | Non-draft PR opened, synchronized, reopened or marked ready for review, after L1; default manual dispatch | L1 + reviewed hermetic UT/ST + Linux binary and Docker distribution gates; selected mocked browser checks run based on the diff, with no external model credentials | Required before enqueue; UT 60, ST 30 minutes |
 | L3 (`merge`) | Maintainer reviews the current head and selects **Merge when ready**; `merge_group: checks_requested` | L1/UT/ST rerun on the group SHA + mocked E2E + nine short real API journeys (including Runner wait/finish decisions); Linux binary, Windows desktop and Docker jobs are skipped | Required before automatic merge; mock E2E 90 minutes; basic worker 60 minutes including setup, target 10–15 minutes of test time |
 | L4 (`daily`) | Nightly workflow at 16:00 UTC, or explicit dispatch | L3 + Linux binary, Windows desktop installer and Docker distribution gates + twelve nightly cases: DRB-58/59/62/64/75, research team, PUCT compression, J5 statistics, two provenance/card journeys, Biomni DA-13-3/DA-14-1 | Daily failure signal; each research worker 240 minutes including setup |
 | L5 (`release`) | Version release tag push or explicit dispatch | Current L4 set + 45 active BiomniBench-DA tasks with score, tool rounds, RSS, time and token metrics; five retired cases are excluded; the result is an unapproved baseline candidate | Blocks creating the draft Release and its assets, not the already-created tag; a person publishes the draft from the Releases page; Biomni workers 360 minutes, other research workers 240 minutes |
@@ -39,11 +39,16 @@ and `release` alias L2, L3, L4 and L5. The release policy now includes paid
 research; it is no longer equal to the hermetic PR policy. Release failures
 must not be worked around by moving the tag.
 
-The local test profiles remain cumulative. Workflow job selection is separate:
-PR runs build distributions without E2E; the merge queue runs E2E without
-distribution builds; only the nightly workflow (`daily`) and version release
-(`release`) profiles build the Windows desktop installer. `pnpm ci:e2e` still
-runs the mocked slice locally with the default `pr` profile.
+The local test profiles remain cumulative. In the `pr` profile, Desktop unit
+tests run in UT. The dedicated Desktop
+browser job runs changed mocked specs when the diff selects them. Changes to the
+mocked fixture or Playwright config, or to the real suite's support module or
+Playwright config, select the full Desktop mocked suite. Merge candidates,
+nightly, and release run both the full Desktop UI-ST and mocked suites. The real
+Desktop suite still runs in the credentialed merge profile. The merge queue
+runs E2E without distribution builds. The nightly (`daily`), version release (`release`), and
+on-demand `package` profiles can build the Windows desktop installer.
+`pnpm ci:e2e` still runs the mocked slice locally with the default `pr` profile.
 
 Run only the desired slice, or the complete cumulative profile:
 
@@ -135,8 +140,19 @@ The recorded host memory is capacity, not measured peak usage.
 
 ### Parallel mocked browser workers
 
-The mocked matrix is frozen from the same `e2e` slice, with four independent
-jobs (`max-parallel: 4`, `fail-fast: false`). No case list lives in the workflow:
+The mocked matrix is frozen from the same `e2e` slice, with up to five
+independent jobs (`max-parallel: 5`, `fail-fast: false`). In CI, the two long
+standard shards (`standard-config` and `standard-journeys`) set
+`CI_E2E_LOCAL_CONCURRENCY=2`; when the merge queue routes `standard-journeys`
+to a self-hosted runner (which is not limited to 4 vCPU) it uses `4`.
+`standard-config` keeps `2` there too: its JiuwenSwarm supplemental checks run
+on lane 0 after that lane's journeys and still depend on state those journeys
+leave on the stack, and with four lanes the `skills` check failed. So each job
+runs two or four fully isolated local stacks
+(disjoint loopback ports, runtime directories, `JIUWENSWARM_HOME` roots, and
+Vite cache directories, each keeping Playwright `workers: 1` and serializing
+JiuwenSwarm port allocation via `CI_E2E_SWARM_START_LOCK`) in parallel without
+splitting any spec file. No case list lives in the workflow:
 
 | Worker | Fixture | Existing browser cases | Supplemental checks |
 | --- | --- | ---: | --- |
@@ -181,14 +197,29 @@ plan, requires exactly one PASS for every identity and verifies all nine
 supplemental checks, including their order (`skills` before `skill-switch`).
 Missing artifacts, changed identities/backends, skips or failed drivers fail
 the gate. The reusable `real-e2e.yml` owns real planning, workers and accounting.
-Its L3 (`merge`) caller waits for L1/L2 to succeed, then `real-plan` makes the
-same mocked-artifact check before paid calls. Its L4/L5 (`daily`/`release`)
+Its L3 (`merge`) caller waits only for `policy` and L1, then runs beside UT, ST,
+mocked E2E and Desktop instead of after them, because waiting for the slowest
+mocked shard put the real suite on the merge queue's critical path. `merge-gate`
+still requires every one of those jobs and reconciles the mocked artifacts
+itself, so nothing merges without them; the cost is that a candidate whose
+UT/ST/L2 fails still spends its L3 model calls. Its L4/L5 (`daily`/`release`)
 caller depends only on `policy`: real planning starts alongside L1, and real
-workers start as soon as their own plan is ready, without waiting for UT, ST
-or mocked E2E. They do not download or reconcile mocked results as a prerequisite.
+workers start as soon as their own plan is ready. Neither caller downloads or
+reconciles mocked results as a prerequisite for real planning.
 The two callers are mutually exclusive, so each run executes the real suite once.
 A separate credential-free `policy` job selects the profile/backend before L1,
-so a failed L1 check cannot hide the requested real suite. Real workers still
+so a failed L1 check cannot hide the requested real suite. It also enforces one
+content rule, because it is the only job that checks out the pull request's
+history: a change to `application/package.json`'s `version` must be a release
+change — the title starts with `chore(release):` and the new value is a SemVer
+shape. The version field is the single source of truth: the installer name
+expands `${version}` from it, the README badge is a dynamic latest-release
+badge, and the NSIS syntax-check stub mirrors no number. A violation fails
+`policy`, which every other
+job depends on, so the run stops before L1 with the reason in the log. Pull
+requests only: a push and the merge queue re-verify a commit whose pull request
+already answered. The rule is `.ci/release-version.mjs`; its cases carry
+`category:ut` and run in the UT slice like every other `.ci` case. Real workers still
 require a successfully frozen real plan and respect workflow cancellation.
 This changes execution eligibility, not the final verdict: `merge-gate` still
 requires every selected job and complete mocked/real accounting; any failure
@@ -218,6 +249,27 @@ Manual dispatch and reusable workflow calls always run their requested profile,
 even when the caller's event is a documentation-only push. All other diffs
 retain the profile's existing job and artifact requirements.
 
+### On-demand package artifacts
+
+In **Actions → Package → Run workflow**, select the branch and choose
+`package-platform`. The Package workflow calls CI with `profile: package`.
+
+| Platform | Artifacts |
+| --- | --- |
+| `linux-windows` (default) | Native Linux single-file packages for x86_64 and ARM64, then a Windows x64 NSIS installer |
+| `macos` | Apple Silicon DMG with ad-hoc signing |
+| `all` | Both sets of packages. macOS builds in parallel with Linux. Windows starts after the Linux binaries and Runner SEA artifacts pass their checks. |
+
+The profile runs L1 and the selected builds. The **package-gate** check requires
+successful packaging for every selected target. Artifacts carry the revision
+in their names and are retained for seven days. The macOS files are for build
+verification and use ad-hoc signing without notarization. This profile is also
+available to `workflow_call` with `profile: package` and the same platform input.
+
+```bash
+gh workflow run package.yml --ref <branch> -f package-platform=all
+```
+
 ### Merge queue and credentials: repository setup
 
 The workflow defines a stable **merge-gate** check. In the default branch
@@ -228,16 +280,24 @@ Require approval of the current PR head and dismiss stale approvals. Start
 with queue build concurrency 1 and **Only merge non-failing pull requests**.
 Allow enough queue status-check time for L1/UT/ST + mocked and real setup/testing.
 Linux binary and Docker distribution jobs run in PR and daily/release profiles.
-The Windows desktop installer runs only in the nightly workflow (`daily` profile)
-and version release (`release` profile); PR and merge queue runs skip it. It uses
+The `daily` and `release` gates also build and verify the ad-hoc signed macOS
+ARM64 DMG and updater ZIP. The Actions installer artifact contains only the DMG.
+The Windows desktop installer runs in `daily`, `release`, and the
+`linux-windows` and `all` package selections. It uses
 the checked-in `application` NSIS build on `windows-latest`, provisioning the
 shared Python environment, the pinned JiuwenSwarm runtime and the verified
 Windows micromamba before uploading the installer. Its Linux Runner SEA inputs
 come from the two architecture-specific artifacts produced by the `binary`
 jobs; the installer assembly uses `--expect-runner-sea` and fails if either
-remote Runner binary is absent. The Windows job pins uv to `0.13.7` and
-normalizes every available shipped venv launcher to the bundled CPython
-interpreter (`python.exe` is required; `pythonw.exe` remains optional).
+remote Runner binary is absent. The Windows job uses uv `0.13.7` and installs
+CPython from [`windows-packaging-python.json`](windows-packaging-python.json),
+which pins the Windows x64 distribution and its archive SHA-256. Packaging
+normalizes each shipped venv launcher to the bundled CPython interpreter
+(`python.exe` is required and `pythonw.exe` is optional). The job checks the
+staged `python/BUILD` against the pin before uploading the installer. If the job
+fails or is cancelled and the runner can execute the upload step, it uploads any
+available packaging log, Electron Builder debug file, and staged version or
+build metadata to `windows-desktop-diagnostics-<sha>`.
 Do not require a queue-only check on the PR before
 it can enqueue: the same aggregate requires L1/L2 on PR and full L3 on the group.
 Even a one-PR merge group receives its own run and candidate-SHA results.
@@ -268,10 +328,96 @@ review and enqueue action are the trust decision: queued code can read the
 credentials injected into its job. Repository rules and Environment settings
 are administrative configuration, not created by committing workflow YAML.
 After L3 and the existing review requirements pass, the queue merges without
-another button. Default-branch push does not repeat the paid suite.
+another button. Post-merge pushes to `main` do not re-trigger `ci.yml`;
+Nightly and Release cover `main` and version tags via `workflow_call`.
+
+An optional repository variable `CI_SELF_HOSTED_MERGE_QUEUE` (default unset /
+off) routes only `merge_group` runs of `UT`, `ST`, all five L2 mocked E2E
+shards (`standard-config`, `standard-journeys`, `research`, `governed`,
+`literature`) and `Desktop UI-ST and mocked E2E` to self-hosted Docker runners
+labelled `[self-hosted, Linux, X64, sciencediscovery]`. When enabled, those
+jobs skip cross-region GitHub Actions caches and rely on the container's local
+`/ci-cache` volume (pnpm store, uv cache, pre-warmed Chromium, the verified
+CPython archive for ST in `/ci-cache/binary-cache`, and
+`.ci/use-local-swarm-cache.sh` for a read-only shared JiuwenSwarm tree with
+per-job `JIUWENSWARM_HOME` isolation). They also skip `sudo`: bubblewrap
+provisioning is skipped when `bwrap` already works, and the Desktop job installs
+only the pinned Chromium because the runner image already carries its system
+libraries. A second, separate opt-in variable, `CI_SELF_HOSTED_REAL_E2E`
+(default unset / off), additionally routes the credentialed merge-queue L3
+workers, `Real E2E (basic)` and `L3 Desktop real smoke`, to that heavy pool
+when both variables are `true`, with the same cache and no-sudo adaptations and
+the local JiuwenSwarm cache; it can be cleared on its own to move only them back
+to GitHub-hosted runners. They still take their
+credentials from the `nightly-research` Environment; because these runners keep
+their workspace between jobs, each of them removes what it wrote there
+(`.ci-runtime`, `.ci-results`, `.ci-desktop-real`, `.tmp`) after uploading its
+evidence, and the runner's job-completed hook clears `RUNNER_TEMP` and `/tmp`.
+Real planning and accounting, which hold no credentials, stay on the light
+slots; no credentialed job targets them. `pull_request` (including forks),
+`workflow_dispatch`, `schedule`, `push`, the long real research shards and
+distribution jobs (binaries, Docker, Windows and macOS installers) always stay
+on GitHub-hosted runners. Clearing or
+changing `CI_SELF_HOSTED_MERGE_QUEUE` returns newly created merge-queue runs to
+`ubuntu-latest`.
 
 GitHub's behavior is documented in
 [Managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
+
+#### Dedicated light runner slots for merge-queue control jobs
+
+When the repository variable `CI_SELF_HOSTED_MERGE_QUEUE` is set to `'true'`
+(default unset / off), the seven lightweight credential-free control, planning,
+accounting, and gate jobs (`policy`, `l1`, `e2e-plan`, `coverage`, and
+`merge-gate` in `ci.yml`, plus `real-plan` and `real-report` in `real-e2e.yml`)
+route `merge_group` runs to dedicated self-hosted light runner slots labelled
+`[self-hosted, Linux, X64, sciencediscovery-light]`. Keeping these slots
+separate from heavier test runners prevents short decision and gate jobs from
+waiting behind hosted runner capacity or long-running test shards.
+`pull_request` (including forks), `workflow_dispatch`, `schedule`, `push`, and
+all credentialed or heavy test/build jobs never match `sciencediscovery-light`.
+
+Because `policy` is a prerequisite of every other job in `ci.yml` and both the
+light pool (`sciencediscovery-light`) and heavy merge-queue pool share the same
+`CI_SELF_HOSTED_MERGE_QUEUE` repository variable, deploy and verify the light
+runners **before** setting `CI_SELF_HOSTED_MERGE_QUEUE=true`:
+
+1. **Container image and local cache environment**: Build a Linux x64 GitHub
+   Actions runner container image with `git` and `pnpm` `11.1.2`. To let
+   `actions/setup-node@v4` reuse a pre-installed Node.js `22.19.0` without
+   downloading it on every job, export `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`
+   and populate `/opt/hostedtoolcache/node/22.19.0/x64` with its
+   `/opt/hostedtoolcache/node/22.19.0/x64.complete` marker (as GitHub-hosted
+   images do); otherwise ensure outbound egress so `setup-node` can download
+   the pinned version. Mount a persistent host cache directory at `/ci-cache`
+   and export `pnpm_config_store_dir=/ci-cache/pnpm-store` and
+   `npm_config_cache=/ci-cache/npm-cache` inside the container.
+2. **Register dedicated light slots**: Obtain a repository runner registration
+   token under **Settings → Actions → Runners → New self-hosted runner** and
+   register at least two containers (for example with a `4 GiB` memory limit
+   each and separate persistent runner state directories) using
+   `--labels sciencediscovery-light`. Confirm the runners appear as **Idle**
+   with labels `self-hosted, Linux, X64, sciencediscovery-light` (kept disjoint
+   from any heavy `sciencediscovery` runner labels).
+3. **Warm `/ci-cache` before enabling**: When routed to a light slot, `l1`,
+   `e2e-plan`, and `real-plan` disable the remote `actions/setup-node` `pnpm`
+   cache to avoid cross-region cache transfers and reuse `/ci-cache` directly.
+   Run a one-time warm-up inside the runner image against `/ci-cache`
+   (`pnpm install --frozen-lockfile`, `node test/sync-e2e.mjs --write`,
+   `npm ci --prefix .e2e`) before flipping the variable; a cold cache volume
+   falls back to fetching packages from the public registry inside `l1`'s
+   unchanged 10-minute timeout.
+4. **Enable in order**: Confirm both the `sciencediscovery-light` runners and
+   any other runner pool gated by `CI_SELF_HOSTED_MERGE_QUEUE` are online and
+   warm, then set repository variable `CI_SELF_HOSTED_MERGE_QUEUE=true`.
+
+**Rollback and outage recovery**: GitHub Actions evaluates `runs-on` when a job
+is queued, not retroactively. Unsetting or changing
+`CI_SELF_HOSTED_MERGE_QUEUE` returns all **newly created** `merge_group` runs
+to `ubuntu-latest`, while jobs already queued waiting for
+`sciencediscovery-light` continue waiting for that label. During a light-runner
+outage, clear `CI_SELF_HOSTED_MERGE_QUEUE` first, then cancel and re-run the
+affected `merge_group` runs (or re-enqueue any PR ejected by the merge queue).
 
 ### Isolated JiuwenSwarm state
 
@@ -340,8 +486,8 @@ minutes generation; DRB-59/64 allow 120 minutes. Nightly judge timeout is 10
 minutes. Team generation allows 55 minutes; PUCT generation 120 minutes.
 Its optional AI audit allows up to 65 more minutes when explicitly enabled
 locally; both daily and release leave that audit disabled. Job setup counts toward the four-hour worker
-ceiling. `fail-fast: false` retains evidence from independent workers; the only
-automatic repeat is the one an early model-gateway fault earns, described
+ceiling. `fail-fast: false` retains evidence from independent workers; automatic
+retry behavior is gated by the `daily` and `release` profiles and is described
 below. Rebuilding a merge group repeats its model calls.
 Monthly usage is the sum of actual provider usage across queue attempts,
 approximately 30 daily runs and version candidates; provider rates and actual
@@ -358,7 +504,10 @@ Research preparation and `run-research-python.sh unit` share the exact pins in
 Both default to Python 3.14 independently of the product service environments;
 `SCIENCE_RESEARCH_PYTHON` overrides only the benchmark interpreter. The existing
 offline research UT check therefore exercises the same dependencies as real
-workers without model calls or gated dataset downloads.
+workers without model calls or gated dataset downloads. The shared runner runs
+`run-research-python.sh prepare` before the UT slice, so the evaluator checkout,
+the interpreter and the wheels are downloaded there, not inside a UT case's time
+budget.
 
 ### Transient model-gateway faults in the real-model suite
 
@@ -381,9 +530,10 @@ provider-transport`:
 - the fault stays visible in the verdict, the step summary and the artifacts.
 
 **A soft classification is not a soft pass.** A planned case that only faulted
-is an unverified case: the product was never checked in it. The required
-real-E2E check — Daily, merge L3 and release L5 alike — therefore does **not**
-pass while a provider fault remains:
+is an unverified case: the product was never checked in it. It remains
+unverified until the profile's allowed attempts produce a `PASS`. The required
+real-E2E check therefore does **not** pass while a provider fault remains after
+those attempts:
 
 | Outcome | Status | Exit code |
 | --- | --- | --- |
@@ -393,9 +543,12 @@ pass while a provider fault remains:
 
 The two failure kinds stay apart in the accounting — a provider fault is never
 reported as a product `FAIL`, and a product failure is never softened into an
-outage — but neither one is a pass. The floor is the same in the worker, in
-the shard summary, in the suite reconcile and in the shared-plan summary, so
-no profile can turn an outage into a green required check.
+outage. Neither one is a first-attempt pass. The paid `daily` and `release`
+profiles may retry either kind once, and a retry `PASS` makes that case green in
+the final result while retaining the first-attempt record. The `pr` and `merge`
+profiles keep the first failure as the final result. The same accounting floor
+is applied in the worker, the shard summary, the suite reconcile and the
+shared-plan summary.
 
 An authentication (401/403) or rate-limit (429) answer is a decision, not an
 outage, and a delivery miss or the product's stalled-run wording is the run's
@@ -438,32 +591,45 @@ wrapper, a thrown API error, a semantic verdict — records what one step printe
 rather than a verdict on the run, so a sibling text that names the gateway
 outvotes it.
 
-The "a soft classification is not a soft pass" floor above is unchanged either
-way.
+The "a soft classification is not a soft pass" floor above applies to each
+attempt. A `daily` or `release` retry can produce a final pass only when the
+rerun itself passes; the first-attempt fault remains in the artifacts and
+summary.
 
-A case whose first attempt died early on such a fault is run once more, on
-its own. Only an attempt that failed within five minutes is repeated, so a
-long research case that got that far is never repeated, and a product failure
-is never repeated at all. When a whole batch faults early, the batch reads as
-an outage and only a couple of cases are repeated as a probe. The repeat keeps
-its own evidence directory, and the first attempt's record stays in the
-artifacts. A repeat that did not work is recorded in the accounting
-(`PROVIDER_FAULT_REPEAT_FAILED`, `PROVIDER_FAULT_REPEAT_REPORT_MISSING`)
-instead of only in the log: the case stays unverified and the run says why.
+Failed-case retrying is enabled only for the paid `daily` and `release`
+profiles. In those profiles, every executed `FAIL` or `PROVIDER_FAULT` case is
+run once more in its own evidence directory. The first attempt remains in the
+artifacts and in `firstAttempt` / `retryHistory`, while the second attempt
+supplies the final case result. A retry that passes is counted as
+`passed_after_retry` and shown in the shared-plan summary. A failed or missing
+retry report keeps the case and the layer failed. The PR `pr` and merge-queue
+`merge` profiles do not retry a failed case, so their first failure remains the
+final result.
+
+The retry worktree is created from the committed `HEAD`. CI checkouts are clean by contract, while a local daily or release run refuses to retry when the parent checkout has uncommitted changes, so the retry cannot silently test a different tree.
+
+The retry policy intentionally includes product `FAIL` results in `daily` and
+`release` because those profiles validate paid live-model journeys against
+intermittent external conditions. The retry evidence makes recovered failures
+visible without changing the final gate semantics for cases that remain failed.
 
 ### L5 active-public benchmark and baseline candidate
 
-For a full L5 CI run, manually dispatch **CI** (`ci.yml`) on the desired
-branch with `profile=release`. This runs the cumulative CI gates and the
-complete real E2E suite, including the L3/L4 cases and all 45 active public
-BiomniBench-DA tasks.
-The shared real E2E workflow defaults to two concurrent workers across the
-whole matrix. To use four workers, select `max-parallel=4` in the manual
-**CI** dispatch alongside `profile=release`. The input accepts only 1, 2 or 4;
-invalid reusable-workflow inputs fail planning before any worker starts.
-Merge queue, nightly and release-tag runs keep the default of two workers.
+For a full L5 CI run, open **Actions → Release → Run workflow** and select
+the branch to validate. The workflow uses `application/package.json` from
+that branch to stamp the binary artifacts. **Actions → CI → Run workflow**
+with `profile=release` runs the same L5 test plan. Version tag pushes also create a
+draft Release after the gate passes. Release validation uses its own
+concurrency group, independent of the branch's ordinary CI.
 
-The real case counts are L3 **9**, L4 **19**, L5 **64**. L5 includes 45 active
+The release profile runs the cumulative CI gates and complete real E2E suite,
+including the L3/L4 cases and all 45 active public BiomniBench-DA tasks.
+The shared real E2E workflow defaults to two concurrent workers across the
+whole matrix. Both manual entries accept `max-parallel` values of 1, 2 or 4.
+Invalid reusable-workflow inputs fail planning before any worker starts.
+Merge queue, nightly and release-tag runs use two workers.
+
+The real case counts are L3 **9**, L4 **20**, L5 **66**. L5 includes 45 active
 public BiomniBench-DA tasks, with one task per isolated worker, sharing the
 selected concurrency limit and a six-hour worker ceiling including preparation. The
 other 50 upstream tasks remain private. The seeded literature-review journey
@@ -620,9 +786,9 @@ Built output, installed dependencies, the test harness and the tests
 themselves are not attributed. The run page shows the merged figure for Node.js
 and Python, then what each layer contributed on its own, its job result and
 counts, and any Python process that could not be measured. There is no
-diff-based selection: pull requests, pushes and the nightly run all report on
-the whole plan the gate ran. The mocked browser E2E is not measured. Release
-calls skip both the recording and the job.
+diff-based selection: pull requests, nightly runs and both manual L5 entries
+report on the whole plan the gate ran. The mocked browser E2E is not measured.
+Tag-triggered release validation skips both coverage recording and reporting.
 
 A case the plan leaves out is missing from coverage for one reason, the
 selector: a `status:external` case — `services/memory-graph` has 77, all
@@ -915,12 +1081,15 @@ visible in the container. A regular clone can still resolve its own SHA, but
 passing the value explicitly keeps the command identical across both layouts.
 
 The first E2E run downloads the Chromium revision pinned by
-`test/e2e.package-lock.json`. The entry never invokes managed-environment
-setup and defaults `SCIENTIFIC_ENVS=0`, so the mocked job does not access conda
-channels. J3 therefore reports its managed-Python precondition as BLOCKED,
-never as a pass. A separate, explicitly network-enabled job may set
-`E2E_SCIENTIFIC_ENVS=1` and reuse a pre-seeded `CI_RUNTIME_DIR`; that setup is
-outside the generic default command.
+`test/e2e.package-lock.json`. The raw launcher defaults `SCIENTIFIC_ENVS=0` and
+does not invoke managed-environment setup by itself. The tagged mocked runner
+sets `E2E_SCIENTIFIC_ENVS=1` only for a batch whose entries include
+`test/journey-prepare-environment.spec.ts` (J3), so that lane provisions the
+managed Python base (~330 MB on a cold cache) and J3 asserts it is ready. Every
+other mocked lane runs with `0` and never accesses conda channels. A J3 setup
+failure still reports BLOCKED, never a pass. A separate, explicitly
+network-enabled job may also set `E2E_SCIENTIFIC_ENVS=1` and reuse a pre-seeded
+`CI_RUNTIME_DIR`.
 
 ## Results
 

@@ -32,7 +32,13 @@ import { copyFile, cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile }
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { copyVenvRuntimeDlls, replaceVenvSymlinks, pythonNamesFor, relocatablePythonTree } from "./lib/venv-launchers.mjs";
+import {
+  copyVenvRuntimeDlls, greenletRuntimeProblem, greenletVersionAtLeast,
+  replaceVenvSymlinks, pythonNamesFor, relocatablePythonTree,
+} from "./lib/venv-launchers.mjs";
+import {
+  DISTRIBUTION_SNAPSHOT_PROGRAM, parseDistributionSnapshot, venvPreflightProblem,
+} from "./lib/venv-lock-consistency.mjs";
 import { makeJwSrcFilter } from "./lib/jw-src-filter.mjs";
 import { matchJwVenvSweep, isDeadVenvScript, JW_VENV_SWEEP_NESTED, codexVendorDirs, leftoverCodexVendorDirs } from "./lib/payload-slim.mjs";
 import { payloadCompileEnv, pycBudgetVerdict, regionsBelowRatio, PYC_MIN_RATIO } from "./lib/pyc-budget.mjs";
@@ -219,6 +225,39 @@ async function newestMtime(dir, exclude) {
   }
   say("stale-dist gate passed (services/packages/apps)");
 }
+
+// ---------------------------------------------------------------------------
+// 1c. Venv / patch-set dependency preflight (issue #1218). `jiuwenswarm.mjs
+// setup` provisions the jw venv with `uv sync` against the *patched* uv.lock,
+// but a dependency-carrying swarm patch (0018, 0019, 0021, …) rewrites that
+// lock without touching an existing venv. The end-of-run greenlet gate below
+// does notice, yet only after the whole payload has been written (observed:
+// 759 s). Comparing the two here — before `out` is recreated, so before a byte
+// is written — turns that into a seconds-long refusal; the end gate stays as
+// the second line of defence for a venv that changes mid-run.
+{
+  const jwSrcDir = join(data, "jiuwenswarm", "src");
+  const patchedLock = join(jwSrcDir, "uv.lock");
+  const devVenvPython = join(jwSrcDir, ".venv", dialect.venvBin, dialect.venvPythonName);
+  if (existsSync(patchedLock) && existsSync(devVenvPython)) {
+    let installed;
+    try {
+      installed = parseDistributionSnapshot(execFileSync(devVenvPython,
+        ["-c", DISTRIBUTION_SNAPSHOT_PROGRAM], {
+          encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024,
+        }));
+    } catch (error) {
+      fail(`jw venv preflight FAILED: cannot list the installed distributions in ${devVenvPython}: ${error.message}. `
+        + "Re-run node scripts/jiuwenswarm.mjs setup (or bash scripts/jiuwenswarm.sh setup), then rebuild.");
+    }
+    const problem = venvPreflightProblem(readFileSync(patchedLock, "utf8"), installed);
+    if (problem) fail(problem);
+    say("jw venv matches the swarm patch set's uv.lock");
+  } else {
+    say("jw venv preflight skipped (no patched uv.lock or venv yet; setup provisions both)");
+  }
+}
+
 
 // Fresh staging: a stale partial tree (e.g. an interrupted earlier run) must
 // never leak into the payload.
@@ -751,7 +790,7 @@ for (const name of VENV_NAMES) {
 // 7. Base interpreter (venv `home`), realpath'd (uv dirs can be symlinks)
 
 // POSIX pyvenv.cfg points `home` at the interpreter's bin/ DIRECTORY (Windows
-// points at the install root). The payload bundles the whole install root —
+// points at the install root). Preserve the install-root layout in the payload —
 // stdlib lives at <out>/python/lib/python3.<minor> (dialect.stdlibLib), and
 // every payload venv's bin/python symlink hops to <out>/python/bin/python3 —
 // so on darwin copy the PARENT of the realpath'd home (the install root),
@@ -763,7 +802,19 @@ if (!existsSync(join(pythonHome, dialect.bundledBasePythonPath))) {
   fail(`no ${dialect.bundledBasePythonPath} under ${pythonHome} — not a base interpreter install root`);
 }
 say(`copying base interpreter from ${pythonHome}`);
-await cp(pythonHome, join(out, "python"), { recursive: true, force: true, filter: pyFilter() });
+const windowsPythonInstaller = /^python-\d+\.\d+\.\d+-(?:amd64|arm64)\.exe$/i;
+await cp(pythonHome, join(out, "python"), {
+  recursive: true,
+  force: true,
+  filter(src) {
+    if (dialect.family !== "win32") return true;
+    // Match only top-level files from the Windows Python distribution.
+    const entry = relative(pythonHome, src);
+    const skip = entry.toLowerCase() === "doc" || windowsPythonInstaller.test(entry);
+    if (skip) say(`excluding non-runtime Python entry: ${entry}`);
+    return !skip;
+  },
+});
 // The hosted Windows Python distribution includes python3.exe as a reparse
 // alias for python.exe. It is not used by the payload, and 7-Zip treats the
 // copied alias as an invalid directory while creating the NSIS archive.
@@ -1017,7 +1068,12 @@ const smokeRuns = [
   {
     label: "jiuwenswarm venv",
     python: jwVenvPython,
-    code: "import jiuwenswarm.common.config, jiuwenswarm.gateway.app_gateway, jiuwenswarm.server.app_agentserver",
+    // greenlet's native extension is loaded here, not merely its Python
+    // package: this is the import that fails on a clean Windows machine when
+    // the wheel still links MSVCP140.dll. The version/PE gates below catch
+    // what this import cannot on a build machine that has the redistributable.
+    code: "import jiuwenswarm.common.config, jiuwenswarm.gateway.app_gateway, jiuwenswarm.server.app_agentserver; "
+      + "import greenlet; from greenlet import greenlet as _greenlet; _greenlet(lambda: None).switch()",
   },
   {
     // The sd-services venv ships with PLACEHOLDERED editable .pth files
@@ -1038,6 +1094,35 @@ for (const { label, python, code, extraEnv } of smokeRuns) {
   } catch (error) {
     fail(`payload self-check FAILED (${label}): ${error.message}`);
   }
+}
+
+// A1c greenlet C++ runtime gate (Windows). The import above is masked by the
+// build machine's VC++ x64 redistributable, which is exactly how 3.5.0 shipped:
+// its wheel loads only where MSVCP140.dll happens to exist. The changelog fixed
+// this in 3.5.5 by restoring the static C++ runtime, so require that floor and
+// inspect the shipped extension for the DLL name instead of trusting the
+// local machine. Use the fixed wheel rather than copying a system DLL from
+// the build machine into the payload.
+if (dialect.hasTrampolines) {
+  let greenletVersion;
+  try {
+    greenletVersion = execFileSync(jwVenvPython, ["-c", "import greenlet; print(greenlet.__version__)"], {
+      env: compileEnv, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1024 * 1024,
+    }).trim();
+  } catch (error) {
+    fail(`payload greenlet check FAILED: cannot import greenlet in the jw venv: ${error.message}`);
+  }
+  if (!greenletVersionAtLeast(greenletVersion)) {
+    fail(`payload greenlet check FAILED: ${greenletVersion} is below 3.5.5. `
+      + "Windows wheels 3.3.1..3.5.4 dynamically link MSVCP140.dll (VC++ x64 redistributable) and fail on clean machines. "
+      + "Re-run scripts/jiuwenswarm.mjs setup (or bash scripts/jiuwenswarm.sh setup) with the greenlet>=3.5.5 patch, then rebuild.");
+  }
+  const greenletProblem = await greenletRuntimeProblem(
+    join(jwPayload, ".venv", ...dialect.sitePackages(PYTHON_MINOR).split(/[\\/]/)));
+  if (greenletProblem) fail(`payload greenlet check FAILED: ${greenletProblem}`);
+  say(`greenlet ${greenletVersion} is self-contained (native _greenlet import, no MSVCP140.dll dependency)`);
+} else {
+  say("skipped greenlet MSVCP140 gate (win32-only; the native import smoke still ran)");
 }
 
 // A1b runtime-path probe. The two import checks above prove module-scope imports
@@ -1322,6 +1407,13 @@ try {
   repoCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
 } catch { /* not a git checkout — keep "unknown" */ }
 
+// #1254: the payload must be able to answer "which build is this?" without the
+// installer's version resource. `repoCommit` is one half — and the half a build
+// assembled from a tree without git metadata loses. The other half is the
+// number the tree claims, read from the shell's own package.json so the payload
+// cannot disagree with the electron-builder version that names it.
+const shellVersion = JSON.parse(await readFile(join(shellRoot, "package.json"), "utf8")).version;
+
 const pieces = {};
 for (const name of ["backend", "envs-template", "python", "micromamba"]) {
   pieces[name] = Math.round((await dirSizeMb(join(out, name))) * 10) / 10;
@@ -1329,6 +1421,7 @@ for (const name of ["backend", "envs-template", "python", "micromamba"]) {
 const mmBuf = readFileSync(join(out, "micromamba", dialect.micromambaName));
 const manifest = {
   repoCommit,
+  appVersion: shellVersion,
   builtAt: new Date().toISOString(),
   // Target platform of this payload (macOS adaptation, D3 §2) — audit
   // dimension for version.json consumers (a darwin shell must never boot a

@@ -17,6 +17,7 @@ import { TEXT } from "../text.js";
 import {
   type AssistantResponse,
   type AssistantTurn,
+  type AutoAuthorizedNetwork,
   type RunStreamState,
   isTerminalRunStatus,
   mergeText,
@@ -43,7 +44,6 @@ const DEFERRED_EVENT_TYPES: ReadonlySet<string> = new Set([
   "agent.record",
   "artifact.upserted",
   "artifact_review.completed",
-  "idea_research.created",
   "idea_tree.phase",
   // One record per model turn, persisted by the API so a run's spend can be
   // recomputed from its stream (#1109). The transcript shows tokens through the
@@ -102,7 +102,7 @@ export function reduceRunStream(
     case "run.queued":
       // The earliest place a run id is visible at all: the POST that starts
       // the run does not return one.
-      return { ...advanced, runId: event.run.id, ...runTimes(advanced, event.run), status: event.run.status };
+      return { ...advanced, blockedReason: undefined, runId: event.run.id, ...runTimes(advanced, event.run), status: event.run.status };
 
     case "run.started":
       return { ...advanced, modelName: event.model.name, runId: event.runId, status: "running" };
@@ -208,10 +208,35 @@ export function reduceRunStream(
       // is the same request with a decision on it.
       return { ...advanced, permissions: mergePermission(advanced.permissions, event.request) };
 
+    case "permission.auto_authorized": {
+      // Full access answered this without a card. Keyed by the authorization so
+      // a redelivered event (or its replay) updates the line rather than adding
+      // a second account of the same grant.
+      const entry: AutoAuthorizedNetwork = {
+        agentId: event.agentId,
+        authorizationId: event.authorizationId,
+        executionId: event.executionId,
+        hosts: event.hosts,
+        purpose: event.purpose,
+        runnerId: event.runnerId,
+      };
+      const index = advanced.autoAuthorizedNetworks.findIndex((candidate) =>
+        candidate.authorizationId === entry.authorizationId);
+      return {
+        ...advanced,
+        autoAuthorizedNetworks: index < 0
+          ? [...advanced.autoAuthorizedNetworks, entry]
+          : advanced.autoAuthorizedNetworks.map((candidate, position) => position === index ? entry : candidate),
+      };
+    }
+
     case "run.status":
       return {
         ...advanced,
         ...runTimes(advanced, event.run),
+        // A terminal or running status has no wait to name. Only a blocked run
+        // carries one, and the value is cleared as soon as it moves on.
+        blockedReason: event.status === "blocked" ? event.run?.blockedReason : undefined,
         status: event.status,
         terminal: advanced.terminal || isTerminalRunStatus(event.status),
       };
@@ -235,12 +260,28 @@ export function reduceRunStream(
     }
 
     case "run.failed":
-      return { ...advanced, error: { code: event.errorCode, message: event.error } };
+      // The failure keeps the files the run had already written: the report's
+      // "driver cap" ends here, not as a cancellation, and the reader still
+      // needs to know what is waiting in the workspace.
+      return {
+        ...advanced,
+        error: { code: event.errorCode, message: event.error },
+        ...(event.files === undefined ? {} : { terminalFiles: event.files }),
+      };
 
-    case "run.cancelled":
+    case "run.cancelled": {
       // This type appears twice in the union with different payloads; both
-      // carry `reason`, and only one carries a run id.
-      return { ...advanced, cancelledReason: event.reason ?? TEXT.conversation.cancelledReason };
+      // carry `reason` and (since #1605) the workspace listing, and only the
+      // live one carries a run id. Keeping the id here is what lets the status
+      // line publish a file under the run that produced it.
+      const cancelledRunId = "runId" in event ? event.runId : undefined;
+      return {
+        ...advanced,
+        cancelledReason: event.reason ?? TEXT.conversation.cancelledReason,
+        ...(cancelledRunId === undefined ? {} : { runId: cancelledRunId }),
+        ...(event.files === undefined ? {} : { terminalFiles: event.files }),
+      };
+    }
 
     case "run.history.truncated":
       return { ...advanced, droppedEvents: advanced.droppedEvents + event.droppedEvents };
@@ -248,12 +289,27 @@ export function reduceRunStream(
     case "mcp.readiness":
       if (advanced.mcpReadiness.includes(event.summary)) return advanced;
       return { ...advanced, mcpReadiness: [...advanced.mcpReadiness, event.summary] };
+    case "turn.continued": {
+      // The first event is the continuation itself; a later one carrying
+      // `stalled` only records that its one extra invocation also stopped on a
+      // preamble. It must not draw a second line.
+      if (event.stalled) return { ...advanced, continuationStalled: true };
+      return { ...advanced, continuedTurns: (advanced.continuedTurns ?? 0) + 1 };
+    }
 
     case "evolve_run.created":
       // The transcript draws nothing here, but the run cards at its foot do,
       // and the list is not polled until something is running. Counting the
       // event is what lets the app re-read the list when a search appears.
       return { ...advanced, evolveRunsCreated: advanced.evolveRunsCreated + 1 };
+
+    case "idea_research.created":
+      // The Idea Tree card at the transcript's foot reads the same kind of
+      // list, and the research is created by the agent partway through the
+      // turn. Counting it here is what re-reads that list when the research
+      // starts, instead of relying on the command's waiting window — which a
+      // real model's preparation outlasts, leaving the card missing.
+      return { ...advanced, ideaResearchesCreated: advanced.ideaResearchesCreated + 1 };
 
     default:
       if (DEFERRED_EVENT_TYPES.has(event.type) || STREAMED_ELSEWHERE.has(event.type)) return advanced;

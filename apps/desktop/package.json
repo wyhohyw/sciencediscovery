@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@sciencediscovery/account-session": "workspace:*",
     "@sciencediscovery/operational-logging": "workspace:*",
     "@sciencediscovery/schema": "workspace:*",
     "fflate": "^0.8.3",
@@ -21,6 +22,7 @@
     "@sciencediscovery/configuration-ui": "workspace:*"
   },
   "devDependencies": {
+    "@sciencediscovery/tools": "workspace:*",
     "@types/react": "19.2.17",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.3",

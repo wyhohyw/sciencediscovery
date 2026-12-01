@@ -1,3 +1,19 @@
+/**
+ * E2E-META
+ * Purpose: Exercise the Desktop evolve journey against the deterministic API fixture.
+ * Steps:
+ *   1. Open the Desktop browser entry and drive the user-facing interaction.
+ *   2. Assert the resulting UI state and fixture-side request or persistence effect.
+ * Environment: Isolated Desktop Vite app with deterministic local API mocks.
+ * Type: mocked
+ * LLM: none; model behavior is deterministic fixture data.
+ * WebSearch: none
+ * PaperSources: none
+ * MCP: deterministic fixture responses only where the journey requires them.
+ * OtherExternal: none
+ * Credentials: none
+ * CostSideEffects: none
+ */
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -48,7 +64,9 @@ function liveRun(): EvolveFixture {
     events: [
       { algorithm: "puct", scorecardHash: "sha256:card", type: "search_started" },
       { baselineScore: 0.41, codeHash: "sha256:root", nodeIndex: 0, type: "seeded" },
-      { ancestorVisits: [{ nodeIndex: 0, visits: 1 }], nodeIndex: 1, type: "selected" },
+      // PUCT names the parent it expands in `selected`; the child appears only
+      // in `expanded`, already scored.
+      { ancestorVisits: [{ nodeIndex: 0, visits: 1 }], nodeIndex: 0, type: "selected" },
       {
         changeSummary: "缓存 fit 的结果",
         codeHash: "sha256:a",
@@ -111,7 +129,7 @@ async function openEvolve(page: Page): Promise<void> {
   await page.getByRole("button", { name: "程序演进实验" }).click();
 }
 
-test("a search stays reachable after its turn and opens in the task tab", async ({ page }) => {
+test("a search stays reachable after its turn and opens in the task tab", { tag: "@ui-st" }, async ({ page }) => {
   const mock = await installMockApi(page, {
     evolveRunsBySession: { "session-1": [liveRun()] },
     evolveSources: {
@@ -140,7 +158,15 @@ test("a search stays reachable after its turn and opens in the task tab", async 
   await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
   await expect(page.locator(".evolve-run-card")).toBeVisible();
   await expect(page.locator(".evolve-run-title")).toHaveText("让压缩比更高");
-  await page.locator(".evolve-run-card").first().click();
+  // The opening target says what pressing it does: the task panel, not an
+  // inline expand. The hint is a span inside that button.
+  await expect(page.locator(".evolve-run-panel-hint")).toBeVisible();
+  await expect(page.locator(".evolve-run-panel-hint")).toHaveText("打开任务面板");
+  await expect(page.locator(".evolve-run-open").first()).toHaveAttribute(
+    "title",
+    /打开任务面板/,
+  );
+  await page.locator(".evolve-run-open").first().click();
 
   // The detail is a mode of the right column, not a dialog over the page: the
   // conversation stays readable while the search is watched.
@@ -152,9 +178,10 @@ test("a search stays reachable after its turn and opens in the task tab", async 
   await expect(page.locator(".evolve-overview-value").first()).toContainText("0.6100");
   await expect(page.locator(".evolve-chart-line")).toBeVisible();
   await expect(page.locator(".evolve-node-row")).toHaveCount(2);
-  // The title row carries the stop control and no close button: leaving the
-  // task is a tab change or the column's own collapse.
-  await expect(page.locator(".evolve-task-head").getByRole("button")).toHaveCount(1);
+  // The title row carries the stop control and the full-screen toggle, and no
+  // close button: leaving the task is a tab change or the column's own
+  // collapse.
+  await expect(page.locator(".evolve-task-head").getByRole("button")).toHaveCount(2);
 
   await page.locator(".evolve-node-row").filter({ hasText: "Node #1" }).click();
   await expect(page.locator(".evolve-drawer")).toContainText("缓存 fit 的结果");
@@ -175,6 +202,14 @@ test("a search stays reachable after its turn and opens in the task tab", async 
   await page.locator(".evolve-drawer-close").first().click();
 
   await page.locator(".evolve-task-stop").click();
+  // The stop is a request, not a status: the control turns busy at once and
+  // stays that way until the record settles, saying what is still winding
+  // down instead of returning to 停止 while the run is still live.
+  await expect(page.locator(".evolve-task-stop")).toHaveText("正在停止…");
+  await expect(page.locator(".evolve-task-stop")).toBeDisabled();
+  await expect(page.locator(".evolve-stop-bar")).toContainText(
+    "正在结束进行中的候选",
+  );
   expect(
     mock.calls.some(
       (call) => call.method === "POST" && call.path === "/api/evolve/runs/evolve-1/stop",
@@ -190,6 +225,81 @@ test("a search stays reachable after its turn and opens in the task tab", async 
   // The card remains in the transcript: leaving the task is not stopping the
   // search.
   await expect(page.locator(".evolve-run-card")).toBeVisible();
+});
+
+test("a long goal reads back in full, and full screen leaves it where it was", async ({ page }) => {
+  const goal = "写一对标准库 Python 函数 pack(text: str) -> bytes 与 unpack(blob: bytes) -> str，两者都必须无损往返，并拒绝损坏的输入";
+  const fixture = liveRun();
+  fixture.run.goal.statement = goal;
+  await installMockApi(page, {
+    evolveRunsBySession: { "session-1": [fixture] },
+    sessions: [makeSession({
+      messages: [
+        { content: "让压缩比更高", createdAt: CREATED_AT, id: "message-user", role: "user" },
+        {
+          content: "评分装置能明确区分好坏候选，搜索已在后台启动。",
+          createdAt: CREATED_AT,
+          id: "message-assistant",
+          role: "assistant",
+        },
+      ],
+    })],
+  });
+  await page.goto("/");
+  await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+  await page.locator(".evolve-run-card").first().click();
+
+  // The eyebrow names the surface; the title is the one-line reading and says
+  // that it is one by ending in an ellipsis.
+  await expect(page.locator(".evolve-task-eyebrow")).toHaveText("程序演进");
+  await expect(page.locator("#evolve-panel-title")).toHaveText(/…$/);
+  const fullGoal = page.locator(".evolve-task-goal p");
+  await expect(fullGoal).toBeHidden();
+  await page.locator(".evolve-task-goal summary").click();
+  await expect(fullGoal).toHaveText(goal);
+
+  // The toggle is a real button, so it works from the keyboard: focus it and
+  // press Enter, then leave the same way a keyboard user would.
+  const toggle = page.getByRole("button", { name: "全屏", exact: true });
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "退出全屏", exact: true })).toBeFocused();
+
+  const detail = page.locator(".evolve-detail");
+  await expect(detail).toHaveClass(/is-fullscreen/);
+  const box = await detail.boundingBox();
+  const viewport = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(viewport).not.toBeNull();
+  if (box === null || viewport === null) throw new Error("the full-screen sheet and the viewport were not measured");
+  expect([Math.round(box.x), Math.round(box.y)]).toEqual([0, 0]);
+  expect([Math.round(box.width), Math.round(box.height)]).toEqual([viewport.width, viewport.height]);
+  // The whole reading came with it, not a blank sheet with a header.
+  await expect(page.locator(".evolve-overview")).toBeVisible();
+  await expect(page.locator(".evolve-chart-line")).toBeVisible();
+
+  // Narrowing the window after entering the mode must not hide the sheet with
+  // the column the shell would otherwise hide: the task still fills the window
+  // and both header controls stay reachable.
+  await page.setViewportSize({ width: 720, height: 700 });
+  await expect(detail).toHaveClass(/is-fullscreen/);
+  await expect(page.getByRole("button", { name: "退出全屏", exact: true })).toBeVisible();
+  await expect(page.locator(".evolve-task-stop")).toBeVisible();
+  const narrowed = await detail.boundingBox();
+  expect(narrowed).not.toBeNull();
+  if (narrowed === null) throw new Error("the narrowed full-screen sheet was not measured");
+  expect([Math.round(narrowed.x), Math.round(narrowed.y)]).toEqual([0, 0]);
+  expect([Math.round(narrowed.width), Math.round(narrowed.height)]).toEqual([720, 700]);
+  await page.setViewportSize({ width: viewport.width, height: viewport.height });
+
+  await page.keyboard.press("Escape");
+  await expect(detail).not.toHaveClass(/is-fullscreen/);
+  await expect(page.getByRole("button", { name: "全屏", exact: true })).toBeFocused();
+  // Leaving the mode does not reset the panel: the goal is still open, the run
+  // still live and the stop control still there.
+  await expect(fullGoal).toHaveText(goal);
+  await expect(page.locator(".evolve-overview")).toBeVisible();
+  await expect(page.locator(".evolve-task-stop")).toBeVisible();
 });
 
 test("a search started in this window opens its task tab by itself", async ({ page }) => {
@@ -227,6 +337,54 @@ test("a search started in this window opens its task tab by itself", async ({ pa
     page.locator(".workspace-panel").getByRole("tab", { name: "任务" }),
   ).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("#evolve-panel-title")).toHaveText("让压缩比更高");
+});
+
+/** The same search after it stopped spending: still in the Session's list, no
+ *  longer holding it. */
+function finishedRun(): EvolveFixture {
+  const fixture = liveRun();
+  return { ...fixture, run: { ...fixture.run, status: "succeeded" } };
+}
+
+test("the settings row starts a new design when the session's search has finished", async ({ page }) => {
+  await installMockApi(page, {
+    evolveRunsBySession: { "session-1": [finishedRun()] },
+    sessions: [makeSession()],
+  });
+  await page.goto("/");
+
+  // The settings row is the create dialog's entry, not a shortcut into the
+  // newest run: a finished search must not hide the way to design another.
+  await openEvolve(page);
+
+  const dialog = page.getByRole("dialog", { name: "新建程序演进实验" });
+  await expect(dialog).toBeVisible();
+  await expect(page.locator(".evolve-create-blocked")).toHaveCount(0);
+  // Usable, not merely visible: the task is accepted and the form can send.
+  await dialog.getByLabel("任务描述").fill("让压缩比更高");
+  await expect(dialog.getByRole("button", { name: "开始设计" })).toBeEnabled();
+  await expect(page.locator(".evolve-detail")).toHaveCount(0);
+});
+
+test("the settings row still opens the create dialog while a search runs, and says why it cannot start", async ({ page }) => {
+  await installMockApi(page, {
+    evolveRunsBySession: { "session-1": [liveRun()] },
+    sessions: [makeSession()],
+  });
+  await page.goto("/");
+
+  // The server starts one search per session, so a live one blocks the form
+  // rather than hiding it: the user still reaches the same dialog, and the
+  // reason names the card that leads back to the search that holds the turn.
+  await openEvolve(page);
+
+  const dialog = page.getByRole("dialog", { name: "新建程序演进实验" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator(".evolve-create-blocked")).toHaveText(
+    "本会话已有正在运行的实验。请在对话中的卡片里打开它，或等它结束后再开始新的实验。",
+  );
+  await dialog.getByLabel("任务描述").fill("让压缩比更高");
+  await expect(dialog.getByRole("button", { name: "开始设计" })).toBeDisabled();
 });
 
 test("the create dialog collects the task and hands the whole command to the composer", async ({ page }) => {
@@ -315,6 +473,12 @@ test("a short window scrolls the fields and keeps the start reachable", async ({
   const start = await dialog.getByRole("button", { name: "开始设计" }).boundingBox();
   expect(start).not.toBeNull();
   expect(start!.y + start!.height).toBeLessThanOrEqual(560);
+
+  // Switching the parameter panel on is a request to edit parameters, so the
+  // panel comes into view instead of opening under the fold.
+  await dialog.getByRole("switch", { name: "自定义演进参数" }).check();
+  await expect(dialog.locator(".evolve-json-budget")).toBeInViewport();
+  await expect(dialog.getByRole("button", { name: /添加参数/ })).toBeInViewport();
 });
 
 test("the create dialog can send a design that does not pause at checkpoints", async ({ page }) => {
@@ -560,6 +724,45 @@ test("a missing runtime greys out the start and is installed from the details", 
   await expect(dialog.getByRole("button", { name: "开始设计" })).toBeEnabled();
 });
 
+test("opening the create dialog re-reads the runtime, so a sidecar that died after the app started blocks the design", async ({ page }) => {
+  const mock = await installMockApi(page, { sessions: [makeSession()] });
+  await page.goto("/");
+
+  // The app's own read at start has to land before the runtime "dies": this
+  // journey is about the read that opening the form makes, not that one.
+  const statusReadsAtStart = () => mock.calls.filter(
+    (call) => call.method === "GET" && call.path === "/api/evolve/status",
+  ).length;
+  await expect.poll(statusReadsAtStart).toBeGreaterThan(0);
+  await page.waitForLoadState("networkidle");
+  expect(statusReadsAtStart()).toBeGreaterThan(0);
+
+  // The app read a ready runtime when it started; the sidecar dies before the
+  // user opens the form. The dialog's own read is the only thing that can see
+  // it: the status used to be read once and trusted, which left 就绪, the
+  // "runtime unavailable" banner hidden and 开始设计 clickable over a runtime
+  // that could not run the design.
+  let statusReads = 0;
+  await page.route("**/api/evolve/status", (route) => {
+    statusReads += 1;
+    return route.fulfill({
+      body: JSON.stringify({ canInitialize: false, error: "sidecar exited", state: "error" }),
+      contentType: "application/json",
+      status: 200,
+    });
+  });
+
+  await openEvolve(page);
+  const dialog = page.getByRole("dialog", { name: "新建程序演进实验" });
+  await expect(dialog).toBeVisible();
+  // Polled, not sampled once: the re-read is a request, and a synchronous count
+  // would race it. The banner below is the user-visible proof the read landed.
+  await expect.poll(() => statusReads).toBeGreaterThan(0);
+  await expect(dialog.getByRole("note").filter({ hasText: "优化进程不可用" })).toBeVisible();
+  await dialog.getByLabel("任务描述").fill("让压缩比更高");
+  await expect(dialog.getByRole("button", { name: "开始设计" })).toBeDisabled();
+});
+
 /** The answer the design skill writes at a checkpoint: one line of prose, then
  *  the fenced block the desktop turns into a card. */
 function checkpointAnswer(over: Record<string, string | number> = {}): string {
@@ -661,11 +864,13 @@ test("an automatic checkpoint is shown but asks for nothing, and the flow carrie
 
 test("a second no-confirm design is pushed although the first one started a search", async ({ page }) => {
   // The run list is per Session, so the first design's search is still in it,
-  // created after that design's own command. The second design's command is
-  // still only pending when its first turn ends — the transcript is written
-  // when the turn settles — so "does this design have a search" has to answer
-  // for the design being sent, not the one already in the transcript.
-  const first = liveRun();
+  // created after that design's own command. It is finished — a live one would
+  // hold the create dialog — and that is the point: the second design's
+  // command is still only pending when its first turn ends, because the
+  // transcript is written when the turn settles, so "does this design have a
+  // search" has to answer for the design being sent, not the one already in
+  // the transcript.
+  const first = finishedRun();
   const mock = await installMockApi(page, {
     assistantAnswer: "我又核对了一遍评测器。",
     evolveRunsBySession: {
@@ -754,3 +959,80 @@ function posts(mock: Mock): RecordedCall[] {
     (call) => call.method === "POST" && call.path === "/api/sessions/session-1/messages",
   );
 }
+
+test("the custom-parameter panel states the run limits and never rewrites a program field", async ({ page }) => {
+  await installMockApi(page, { sessions: [makeSession()] });
+  // The contract's desktop viewport: the editor, not the reference rules, must
+  // be the thing on the first screen.
+  await page.setViewportSize({ width: 1500, height: 950 });
+  await page.goto("/");
+
+  await openEvolve(page);
+  const dialog = page.getByRole("dialog", { name: "新建程序演进实验" });
+  await dialog.getByLabel("任务描述").fill("让压缩比更高");
+
+  // The reference is folded at rest so it cannot push the editor off the first
+  // screen; the summary still carries the bounds.
+  const budget = dialog.locator(".evolve-json-budget");
+  await expect(budget).toContainText("运行限制参考（不是本面板的设置）");
+  expect(await budget.evaluate((node) => (node as HTMLDetailsElement).open)).toBe(false);
+  await expect(budget.locator("summary")).toContainText("expansions 1–40 次");
+  await expect(budget.locator("summary")).toContainText("maxTokens 上限 600000 tokens");
+  await expect(budget.locator("summary")).toContainText("maxSeconds 固定 7200 秒");
+  // A visible control says the reference opens; a static-looking block hid the
+  // rules it holds.
+  const indicator = () => budget.locator("summary").evaluate((node) => {
+    const style = getComputedStyle(node, "::after");
+    return { content: style.content, width: style.width, transform: style.transform };
+  });
+  const closed = await indicator();
+  expect(closed.content).not.toBe("none");
+  expect(Number.parseFloat(closed.width)).toBeGreaterThan(0);
+
+  await dialog.getByRole("switch", { name: "自定义演进参数" }).check();
+  // The one thing the panel is for is on screen without scrolling.
+  await expect(dialog.getByRole("button", { name: /添加参数/ })).toBeInViewport({ ratio: 1 });
+
+  // Opening it shows each limit, the fixed value, and all three derivations.
+  await budget.locator("summary").click();
+  expect(await budget.evaluate((node) => (node as HTMLDetailsElement).open)).toBe(true);
+  // The chevron turns when the block opens.
+  await expect.poll(async () => (await indicator()).transform).not.toBe(closed.transform);
+  await expect(budget.locator('[data-budget-field="expansions"]')).toContainText("整数 1–40 次");
+  await expect(budget.locator('[data-budget-field="workers"]')).toContainText("expansions ≥ 4 × workers");
+  await expect(budget.locator('[data-budget-field="maxTokens"]')).toContainText("上限 600000 tokens");
+  await expect(budget.locator('[data-budget-field="maxSeconds"]')).toContainText("服务端固定 7200 秒，不可设置");
+  const derivation = budget.locator("[data-budget-derivation]");
+  await expect(derivation).toContainText("最多 37 次");
+  await expect(derivation).toContainText("最多 6 次");
+  await expect(derivation).toContainText("最多 4 次");
+  // zh-CN terminology matches the rest of the surface; internal tool names and
+  // literal translations stay out.
+  await expect(budget).toContainText("检查点 3");
+  await expect(budget).not.toContainText("checkpoint");
+  await expect(budget).not.toContainText("get_evolve_budget");
+  await expect(budget).not.toContainText("create_evolve_run");
+  await expect(budget).not.toContainText("工具边界");
+
+  await dialog.getByLabel("上传 JSON").setInputFiles({
+    name: "params.json",
+    mimeType: "application/json",
+    buffer: Buffer.from('{"expansions":41,"maxSeconds":30}'),
+  });
+  await dialog.getByRole("checkbox", { name: "参与搜索 expansions" }).check();
+
+  // 41 is a legal field of the evolved program even though the run budget would
+  // refuse it: the value is carried as typed, the form still starts, and the
+  // hint describes the field rather than claiming a rewrite.
+  await expect(dialog.getByLabel("expansions", { exact: true })).toHaveValue("41");
+  await expect(dialog.getByLabel("maxSeconds", { exact: true })).toHaveValue("30");
+  // The row's hint is the accessible description of its value control.
+  await expect(dialog.getByLabel("expansions", { exact: true }))
+    .toHaveAttribute("aria-describedby", /-budget$/);
+  await expect(dialog.locator('[data-param-field="expansions"]')).toHaveAttribute("id", /-budget$/);
+  await expect(dialog.locator('[data-param-field="expansions"]')).toContainText("程序字段「expansions」");
+  await expect(dialog.locator('[data-param-field="expansions"]')).toContainText("不会改变本次运行的预算");
+  await expect(dialog.getByRole("button", { name: "开始设计" })).toBeEnabled();
+  await expect(dialog).not.toContainText("实际生效");
+  await expect(dialog).not.toContainText("请先改正");
+});

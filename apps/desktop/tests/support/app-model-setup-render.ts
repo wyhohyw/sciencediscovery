@@ -6,13 +6,15 @@ import { register } from "node:module";
 import React from "react";
 import { DEFAULT_REVIEWER_SPECIALIST_LEVEL } from "@sciencediscovery/schema";
 import { act, create, type ReactTestInstance } from "./dom-renderer.js";
-import type { ModelProfile, Project, Session } from "../../src/api/types.js";
-import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY } from "../../src/state/storage.js";
+import type { ModelProfile, ModelUsageBucket, Project, Session, SessionUsageSummary } from "../../src/api/types.js";
+import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY, SIDEBAR_STORAGE_KEY } from "../../src/state/storage.js";
 
 const [language, scenario] = process.argv.slice(2);
 assert.ok(language === "zh-CN" || language === "en");
 assert.ok(scenario);
+const initialToken = randomUUID();
 const storage = new Map<string, string>([[GUIDE_STORAGE_KEY, "1"], [LOCALE_STORAGE_KEY, language]]);
+if (scenario === "sidebar-collapsed") storage.set(SIDEBAR_STORAGE_KEY, "0");
 const localStorage = {
   getItem: (key: string) => storage.get(key) ?? null,
   setItem: (key: string, value: string) => { storage.set(key, value); },
@@ -22,6 +24,8 @@ const fakeWindow = Object.assign(new EventTarget(), {
   innerWidth: 1440,
   localStorage,
   sdShell: { wizardIntroDone: true },
+  location: { hash: "", pathname: "/", origin: "http://render.example.test" },
+  history: { replaceState: () => {} },
   setInterval: () => 1,
   clearInterval: () => {},
   setTimeout,
@@ -34,7 +38,7 @@ Object.assign(globalThis, { React, window: fakeWindow, document: fakeDocument, l
 register("./render-css-loader.mjs", import.meta.url);
 const { App } = await import("../../src/App.js");
 const { Composer } = await import("../../src/views/Composer.js");
-const { SetupWizard } = await import("../../src/views/SetupWizard.js");
+const { LoginPage } = await import("../../src/views/LoginPage.js");
 const { TEXT } = await import("../../src/text.js");
 
 const now = new Date().toISOString();
@@ -55,6 +59,13 @@ let globalModel: string | undefined;
 function settings(session?: Session) {
   return { overrides: session?.settingsOverrides ?? {}, effective: { modelId: session?.modelId ?? globalModel }, sources: {} };
 }
+function sessionUsage(sessionId: string): SessionUsageSummary {
+  const totals: ModelUsageBucket = {
+    key: "total", label: "Total", invocationCount: 0, reportedInvocationCount: 0, unreportedInvocationCount: 0,
+    inputTokens: null, outputTokens: null, totalTokens: null, cacheReadTokens: null, cacheWriteTokens: null, costUsd: null,
+  };
+  return { sessionId, totals, byRun: [], byModel: [], byInvocationKind: [], invocations: [] };
+}
 function newSession(projectId: string): Session {
   const session: Session = {
     id: randomUUID(), projectId, title: "Rendered session", modelId: data.models[0]?.id,
@@ -71,6 +82,7 @@ if (scenario === "empty-catalog") {
   data.projects.push({ ...inbox, id: "history-project", name: "Existing history", kind: undefined });
   newSession("history-project");
 }
+if (scenario === "sign-in-unconfigured") data.models = [];
 
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input), "http://render.example.test");
@@ -82,6 +94,10 @@ globalThis.fetch = async (input, init = {}) => {
   else if (path === "/api/health") result = { status: "ok" };
   else if (path === "/api/models") result = data.models;
   else if (path === "/api/specialists" || path === "/api/skills") result = [];
+  // No credits-gateway branch here: this render has no account-service base
+  // (`node:test` has no `import.meta.env`), and a build without one must never
+  // reach `/v1/models` or register the credits provider. Leaving those routes
+  // unhandled turns a regression into an "Unexpected request" failure.
   else if (path === "/api/providers") result = { providers: [], presets: [] };
   else if (path === "/api/settings") result = { ...settings(), overrides: globalModel ? { modelId: globalModel } : {} };
   else if (path === "/api/evolve/status") result = { state: "ready", canInitialize: false };
@@ -98,7 +114,27 @@ globalThis.fetch = async (input, init = {}) => {
     assert.ok(projectId);
     result = method === "POST" ? newSession(projectId) : data.sessions.filter(session => session.projectId === projectId);
   } else if (/^\/api\/sessions\/[^/]+\/(artifact-outputs|files|runs)$/u.test(path)) result = [];
+  // Opening a session reads its Idea Tree researches, and asks the legacy graph
+  // route when there are none; both are product calls rather than unexpected
+  // ones. Starting a research is not expected in these scenarios, so a POST
+  // still falls through to the unexpected list.
+  else if (method === "GET" && /^\/api\/sessions\/[^/]+\/idea-tree\/research$/u.test(path)) result = { items: [] };
+  else if (method === "GET" && /^\/api\/sessions\/[^/]+\/idea-tree\/graph$/u.test(path)) result = { graph: null, hasIdeaTreeRun: false, treeIds: [] };
+  else if (/^\/api\/sessions\/[^/]+\/usage$/u.test(path)) {
+    const sessionId = path.split("/")[3];
+    assert.ok(sessionId);
+    result = sessionUsage(sessionId);
+  }
   else if (method === "GET" && /^\/api\/sessions\/[^/]+\/configuration-requests$/u.test(path)) result = { items: [] };
+  else if (/^\/api\/sessions\/[^/]+\/(artifact-reviews|reviewer-audit-tasks)$/u.test(path)) result = [];
+  else if (path === "/api/reviewer-specialist/settings") result = { enabled: true, feedbackPolicy: "auto" };
+  else if (/^\/api\/sessions\/[^/]+\/reviewer-specialist\/settings$/u.test(path)) {
+    const session = data.sessions.find(candidate => path.includes(candidate.id));
+    result = {
+      automaticReviewEnabled: session?.reviewerAutomaticReviewEnabled ?? true,
+      level: session?.reviewerSpecialistLevel ?? DEFAULT_REVIEWER_SPECIALIST_LEVEL,
+    };
+  } else if (method === "GET" && /^\/api\/sessions\/[^/]+\/configuration-requests$/u.test(path)) result = { items: [] };
   else if (/^\/api\/sessions\/[^/]+\/settings$/u.test(path)) result = settings(data.sessions.find(session => path.includes(session.id)));
   else if (/^\/api\/sessions\/[^/]+$/u.test(path)) result = { ...data.sessions.find(session => path.endsWith(session.id)), messages: [] };
   else {
@@ -113,9 +149,30 @@ function text(node: ReactTestInstance | string): string {
 }
 let renderer: ReturnType<typeof create> | undefined;
 function root() { assert.ok(renderer); return renderer.root; }
+function shellClasses(): string[] {
+  const shells = root().findAllByType("div")
+    .filter(node => String(node.props.className).split(" ").includes("app-shell"));
+  assert.equal(shells.length, 1);
+  const shell = shells[0];
+  assert.ok(shell);
+  return String(shell.props.className).split(" ").filter(Boolean);
+}
+function sidebarToggle(open: boolean) {
+  const found = root().findAllByProps({ className: "icon-btn side-toggle" })
+    .filter(node => node.props["aria-expanded"] === open);
+  assert.equal(found.length, 1);
+  const toggle = found[0];
+  assert.ok(toggle);
+  return toggle;
+}
 function assertSetup() {
-  assert.equal(root().findAllByProps({ className: "wizard-progress", "data-step": "model" }).length, 1);
-  assert.ok(root().findAllByType("h1").some(node => text(node) === TEXT.wizard.title));
+  // With no account and no model the entry page is the sign-in step; the
+  // bring-your-own-model route sits beside it as a button rather than as a
+  // tab, and the workspace stays closed until one of them succeeds.
+  assert.equal(root().findAllByProps({ className: "login-tabs" }).length, 0);
+  assert.equal(root().findAllByProps({ className: "login-entry" }).length, 1);
+  assert.equal(root().findAllByProps({ className: "login-skip-button" }).length, 1);
+  assert.ok(root().findAllByType("h1").some(node => text(node) === TEXT.login.title));
   assert.equal(root().findAllByProps({ className: "composer-model-pill" }).length, 0);
   assert.equal(root().findAllByType("div").filter(node => String(node.props.className).split(" ").includes("app-shell")).length, 0);
 }
@@ -132,16 +189,36 @@ async function click(node: ReactTestInstance) {
   await act(async () => { await handler(); });
 }
 try {
-  await act(async () => { renderer = create(React.createElement(App, { initialToken: randomUUID() })); });
-  if (scenario === "empty-catalog") {
+  await act(async () => { renderer = create(React.createElement(App, { initialToken })); });
+  if (scenario === "sign-in-unconfigured") {
+    // The machine token is already in place (localToken === token). This build
+    // has no account-service base, so signing in must not reach the credits
+    // gateway: the custom-model wizard is the only way into the workspace.
+    assertSetup();
+    const authenticated = root().findByType(LoginPage).props.onAuthenticated;
+    assert.ok(typeof authenticated === "function");
+    const session = {
+      userId: 1, openId: "open-id", displayName: "Signed-in user",
+      accessToken: "gateway-token", refreshToken: "refresh-token",
+      accessExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      balanceCredits: 100, createdAt: now,
+    };
+    await act(async () => { await authenticated(session, initialToken); });
+    assert.ok(!calls.some(call => call.endsWith("/v1/models")), "an unconfigured build must not call the account gateway");
+    assert.ok(!calls.includes("POST /api/providers"), "no credits provider without an account service");
+    // The credits model never arrives, so the model wizard — not a silent
+    // workspace — is what the signed-in user sees next.
+    assert.equal(root().findAllByProps({ className: "wizard-progress" }).length, 1);
+    assert.equal(root().findAllByProps({ className: "composer-model-pill" }).length, 0);
+  } else if (scenario === "empty-catalog") {
     assertSetup();
     assert.ok(!calls.includes("GET /api/projects"), "existing history must not bypass the rendered setup gate");
     assert.ok(!JSON.stringify(renderer?.toJSON()).includes("Existing history"));
     data.models = [first];
     globalModel = first.id;
-    // ModelForm's successful completion is delivered through the actual
-    // SetupWizard -> App callback; no boot or selected-model state is injected.
-    const configured = root().findByType(SetupWizard).props.onConfigured;
+    // The entry page's model path delivers success through the actual
+    // LoginPage -> App callback; no boot or selected-model state is injected.
+    const configured = root().findByType(LoginPage).props.onModelConfigured;
     assert.ok(typeof configured === "function");
     data.projects = [];
     data.sessions = [];
@@ -167,6 +244,21 @@ try {
     assert.ok(calls.includes("POST /api/projects"));
     assert.equal(data.sessions[0]?.projectId, "new-project");
     assertModel();
+  } else if (scenario === "sidebar-collapsed") {
+    assertModel();
+    // The stored fold survives the first render: the column is not there.
+    assert.ok(shellClasses().includes("sidebar-hidden"), "a stored collapse must survive the first render");
+    assert.equal(root().findAllByProps({ className: "side-new" }).length, 0);
+    // The page head asks for the column back, which records the choice.
+    await click(sidebarToggle(false));
+    assert.ok(!shellClasses().includes("sidebar-hidden"));
+    assert.equal(storage.get(SIDEBAR_STORAGE_KEY), "1");
+    // Fold it again and render a fresh App: the refresh the issue reports.
+    await click(sidebarToggle(true));
+    assert.equal(storage.get(SIDEBAR_STORAGE_KEY), "0");
+    await act(async () => { renderer?.unmount(); });
+    await act(async () => { renderer = create(React.createElement(App, { initialToken: randomUUID() })); });
+    assert.ok(shellClasses().includes("sidebar-hidden"), "a reload must not bring the folded column back");
   } else assert.fail(`Unknown scenario: ${scenario}`);
   assert.equal(fakeDocument.documentElement.lang, language);
   assert.deepEqual(unexpected, []);

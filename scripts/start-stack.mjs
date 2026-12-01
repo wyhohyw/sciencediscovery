@@ -218,7 +218,10 @@ else if (isWindows) {
 
 // Sandbox provider resolution: Windows runs without one — the runner probes
 // its own capability in-process and degrades gracefully (direct execution,
-// approval fallback applies), so the startup chain never exits here.
+// approval fallback applies), so the startup chain never exits here. `none` is
+// the macOS direct-execution opt-in ([mac-direct]): the shell passes it only
+// for an installation that turned the switch on, and the evolve side still
+// enforces the per-run confirmation on top.
 let sandboxProvider = process.env.SCIENCE_AGENT_SANDBOX_PROVIDER ?? "auto";
 if (sandboxProvider === "auto") {
   if (isMac) sandboxProvider = "seatbelt";
@@ -227,8 +230,8 @@ if (sandboxProvider === "auto") {
     say("[platform] Windows host: no native sandbox provider; the runner will report its capability and degrade gracefully (direct execution, approval fallback applies).");
   } else sandboxProvider = "bubblewrap";
 }
-if (!["", "bubblewrap", "seatbelt"].includes(sandboxProvider)) {
-  fail("SCIENCE_AGENT_SANDBOX_PROVIDER must be auto, bubblewrap, or seatbelt.");
+if (!["", "bubblewrap", "seatbelt", "none"].includes(sandboxProvider)) {
+  fail("SCIENCE_AGENT_SANDBOX_PROVIDER must be auto, bubblewrap, seatbelt, or none.");
 }
 
 // Data-directory resolution + one-time migration of a legacy data/ tree
@@ -668,6 +671,10 @@ try {
 
   // Sidecars: memory-graph and evolve run in the background. The control API
   // does not need them to answer /api/health, so don't block the API on them.
+  // A sidecar this stack is NOT starting emits an explicit *-skipped perf
+  // marker instead of nothing: the timing gate judges an absent pair as a
+  // hang, so a legitimately-disabled component must say so (F7 — the
+  // evidence-based exemption the gate reads, same shape as unpack's).
   const sidecarPromises = [];
   if (startsMemoryGraph) {
     sidecarPromises.push((async () => {
@@ -690,19 +697,24 @@ try {
         },
       });
       children.push(memoryGraphChild);
-      if (!await waitHealthy("memory-graph", `${memoryGraphUrl}/health`, { timeoutSeconds: memoryGraphTimeoutSeconds })) {
+      if (await waitHealthy("memory-graph", `${memoryGraphUrl}/health`, { timeoutSeconds: memoryGraphTimeoutSeconds })) {
+        perf("memory-graph-healthy");
+      } else {
         // Scientific memory is optional and user-toggled: a sidecar that will
         // not come up must not take the whole app down. The API process was
         // already spawned above with its own env snapshot, so there is nothing
         // to hand off — it simply finds the sidecar unreachable and reports
         // memoryGraph="degraded" on /api/health, which the UI shows.
+        // The healthy marker is NOT emitted here (F7 review): the gate must
+        // see the pair as missing and flag it, not read a lie.
         const childIndex = children.indexOf(memoryGraphChild);
         if (childIndex >= 0) children.splice(childIndex, 1);
         killTree(memoryGraphChild);
         say("WARNING: the memory-graph service is unavailable; continuing without scientific memory.");
       }
-      perf("memory-graph-healthy");
     })());
+  } else {
+    perf("memory-graph-skipped", "feature-off");
   }
   if (evolvePython) {
     sidecarPromises.push((async () => {
@@ -719,6 +731,8 @@ try {
       }
       perf("evolve-healthy");
     })());
+  } else {
+    perf("evolve-skipped", "feature-off");
   }
 
   // JiuwenSwarm: lazy mode starts in the background and does not block the

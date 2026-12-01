@@ -321,15 +321,29 @@ mirror: nothing runs there.
 | --- | --- |
 | L1 | Every PR, including drafts, on open, update, reopen and ready for review: light static/catalog/document checks |
 | L2 / `pr` | Non-draft PR opened, updated, reopened or marked ready for review, after L1: hermetic UT/ST and Linux binary/Docker distribution gates; no E2E |
-| L3 / `merge` | Reviewed PR enters merge queue: rerun L1/UT/ST on group SHA, mocked E2E and basic real APIs; Linux binary, Windows desktop and Docker jobs are skipped |
-| L4 / `daily` | Nightly at 16:00 UTC: L3 plus Linux binary, Windows desktop installer and Docker distribution gates and all ten previously eligible nightly cases (17 real cases total) |
-| L5 / `release` | Version release tag: same current cases and evaluation modes as L4, including the Windows desktop installer; independent profile for future additions; no historical baseline gate |
+| L3 / `merge` | Reviewed PR enters merge queue: rerun L1/UT/ST on group SHA, mocked E2E and basic real APIs; Linux binary, Windows desktop, macOS desktop and Docker jobs are skipped |
+| L4 / `daily` | Nightly at 16:00 UTC: L3 plus Linux binary, Windows desktop installer, macOS ARM64 DMG/ZIP and Docker distribution gates and all ten previously eligible nightly cases (17 real cases total) |
+| L5 / `release` | Version tag push, manual **Release** dispatch, or manual **CI** dispatch with `profile=release`. Runs L4 gates plus the active public BiomniBench-DA cases, with no historical baseline gate |
+| `package` | Manual Package workflow: L1 and builds for `linux-windows`, `macos`, or `all`; the `package-gate` check covers the selected builds |
 
-`nightly.yml` and `release.yml` reuse `ci.yml`. The stable required check is
-`merge-gate`; queue success merges automatically, without Environment approval
-or a final approval job. Configure branch rules and scoped Environments as
+`nightly.yml`, `release.yml`, and `package.yml` reuse `ci.yml`. The stable required
+check for PRs and merge groups is `merge-gate`. Queue success merges automatically,
+without Environment approval or a final approval job.
+
+The `policy` job also enforces one content rule, and it is the only thing that
+can fail a pull request before L1: a change to `application/package.json`'s
+`version` must be a release change — the title starts with `chore(release):` and
+the new value is a SemVer shape. The version field is the single source of
+truth: the installer name expands `${version}` from it and the README badge is
+dynamic, so nothing else is edited by hand. A functional change must not touch
+the version at all.
+
+Configure branch rules and scoped Environments as
 specified in [.ci/README.md](.ci/README.md#merge-queue-and-credentials-repository-setup).
-L5 failure blocks creating the draft Release and its assets while leaving the already-created tag intact. A person with write access reviews and publishes the draft from the Releases page before it becomes public.
+Both manual L5 entries record and report UT/ST coverage. A version tag
+push skips coverage, and a passing gate creates the draft Release and its
+assets. A person with write access reviews and publishes the draft from the
+Releases page.
 
 Backend selection (`--backend jiuwenswarm|legacy`, or `CI_E2E_BACKEND`) is
 independent of tiers and case selection. Native real ST and adapter live UT
@@ -401,8 +415,8 @@ question by hand:
 
 `--profile l1|l2|l3|l4|l5` names a cumulative tier. The aliases are `pr` (L2,
 the default), `merge` (L3), `daily` (L4) and `release` (L5). Higher tiers contain
-all lower cases and can add their own; L5 currently has the same eligible cases
-as L4. Real calls require explicit opt-in and
+all lower cases and can add their own. L5 adds the active public
+BiomniBench-DA cases. Real calls require explicit opt-in and
 credentials after the source plan is frozen. See
 [the tier contract](.ci/README.md#five-cumulative-tiers-one-source-catalog),
 including backend identity, usage accounting and the initial release scope.
@@ -471,6 +485,48 @@ why — do not weaken an assertion to get a green run.
 
 Check `git status` before committing: no `.tmp/`, no local editor or tooling
 config, no private notes.
+
+### UI changes need screenshots
+
+A change a reader can see in the product is not reviewable from a diff. Put
+frames in the pull request body — not only in a review comment, where the next
+push detaches them from the lines they explain — and keep them out of the
+repository:
+
+- **Before and after, same view.** Same window, viewport and crop in both
+  frames, so everything that differs between them is the change. A surface that
+  did not exist before has no "before": show it next to the closest state that
+  did, and say that is what it is.
+- **Both languages.** `zh-CN` and `en` are separate dictionaries, so a rename
+  reaches one and misses the other unless both are captured; the pair is what
+  proves it did not.
+- **Outside the repository.** Frames are review evidence, not artifacts, so they
+  are not committed: host them on a branch in your own fork, or at another URL
+  that does not change, and embed them in the body from there. When that URL
+  comes from a git branch, pin it to a commit SHA rather than the branch name —
+  a branch moves and the body silently starts showing something else. Earlier
+  changes committed frames under `docs/screenshots/`; those files have been
+  removed, so what is left of them is a commit in the repository's history —
+  history, not the rule — and a frame committed by mistake stays in that history
+  even after the pull request that added it is reverted.
+- **Self-describing.** Under each frame, say what it shows, the viewport and
+  device scale, the harness, what is mocked, and which part of the copy on
+  screen comes from this diff rather than from a fixture. While frames were
+  committed under `docs/screenshots/`, some of those directories described them
+  in a `README.md` and the rest left that description in the pull request that
+  added them; with the frames outside the tree, it is a caption under each frame
+  in the pull request body.
+- **Redacted.** A frame of a real stack shows what the stack shows: keys on the
+  settings page, bearer tokens in a log panel, `/home/<user>` and
+  `C:\Users\<name>` paths, hostnames, other people's session titles. Journey
+  reports already have to be redacted; the frames are the same evidence and get
+  the same treatment.
+
+Screenshots are evidence for review, not a CI gate: no check reads them. A
+change with no rendered surface states that in one line and skips the section.
+A state you cannot reproduce — someone else's data, a stack you do not have —
+is stated as such next to the frame you do have; a fixture-backed frame labelled
+as one is honest, an unlabelled one is not.
 
 ### From pull request to merge
 

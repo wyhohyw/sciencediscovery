@@ -4,10 +4,11 @@
 
 import { resolve } from "node:path";
 import type { RemoteComputeClient, RunnerClient } from "@sciencediscovery/executor";
-import { effectiveRunnerIds, type RunnerTarget, type RemoteRunnerStatus, type CreateEnvironmentRequest, type InstallEnvironmentRequest, type UninstallEnvironmentRequest } from "@sciencediscovery/schema";
+import { effectiveRunnerIds, type RunnerTarget, type RemoteRunnerStatus, type CreateEnvironmentRequest, type InstallEnvironmentRequest } from "@sciencediscovery/schema";
 import type { SessionStore } from "./store.js";
 import { resolveEnvironmentInstallRequest } from "./environment-sources.js";
 import { remoteWorkspaceKey } from "./remote-runner.js";
+import { decodePathParam } from "./http/path-params.js";
 
 /**
  * The built-in endpoint and registered endpoints share one observable catalog.
@@ -46,6 +47,15 @@ export async function runnerTarget(
     workspaceRoot: resolve(store.dataDir, "projects") };
 }
 
+function readEnvironmentPackages(body: unknown): string[] {
+  if (typeof body !== "object" || body === null || Array.isArray(body)
+    || !Array.isArray((body as { packages?: unknown }).packages)
+    || (body as { packages: unknown[] }).packages.some((value) => typeof value !== "string")) {
+    throw new Error("packages must be an array of strings");
+  }
+  return (body as { packages: string[] }).packages;
+}
+
 /** Remote catalogs stay on their Runner: IDs may overlap the local catalog. */
 export async function manageRunnerEnvironment(runner: RunnerClient, store: SessionStore, path: string, method: string, body: unknown): Promise<unknown> {
   if (path === "environment-setup" && method === "GET") return runner.getEnvironmentSetup();
@@ -55,17 +65,18 @@ export async function manageRunnerEnvironment(runner: RunnerClient, store: Sessi
   if (path === "environments" && method === "POST") return runner.createEnvironment(body as CreateEnvironmentRequest);
   const match = path.match(/^environments\/([^/]+)(?:\/(install|uninstall))?$/);
   if (match) {
-    const id = decodeURIComponent(match[1]!);
+    const id = decodePathParam(match[1]!, "environmentId");
     if (!match[2] && method === "DELETE") { await runner.deleteEnvironment(id); return { deleted: id }; }
     if (match[2] && method === "POST") {
       let revision;
       if (match[2] === "install") {
         const input = body as InstallEnvironmentRequest;
-        if (input.packages.some((value) => value.trim().toLowerCase().endsWith(".whl"))) throw new Error("Local wheel paths require an Agent Session workspace");
-        revision = await runner.installEnvironment(id, resolveEnvironmentInstallRequest(input, store.getEnvironmentSourceSettings()));
+        const packages = readEnvironmentPackages(input);
+        if (packages.some((value) => value.trim().toLowerCase().endsWith(".whl"))) throw new Error("Local wheel paths require an Agent Session workspace");
+        revision = await runner.installEnvironment(id, resolveEnvironmentInstallRequest({ ...input, packages }, store.getEnvironmentSourceSettings()));
       } else {
-        const input = body as UninstallEnvironmentRequest;
-        revision = await runner.uninstallEnvironment(id, { packages: input.packages });
+        const packages = readEnvironmentPackages(body);
+        revision = await runner.uninstallEnvironment(id, { packages });
       }
       const environment = (await runner.listEnvironments()).find((item) => item.id === id);
       if (!environment) throw new Error("Updated environment disappeared from the Runner catalog");
@@ -84,7 +95,9 @@ export async function runnerWorkspaceBindings(store: SessionStore, hostId: strin
   for (const project of store.listProjects()) {
     for (const session of store.listSessions(project.id, "all")) {
       const records = store.listRemoteWorkspaceSyncs(session.id).filter((record) => record.hostId === hostId);
-      const selected = local || effectiveRunnerIds(project, session).includes(hostId);
+      // Availability through the default catalog is not evidence of a workspace.
+      // Only explicit selections or the sync/execution records below bind one.
+      const selected = local || effectiveRunnerIds(project, session, []).includes(hostId);
       const executions = selected || records.length ? [] : await store.listExecutionRuns(session.id);
       if (!selected && !records.length && !executions.some((run) => run.runnerId === hostId)) continue;
       result.push({ sessionId: session.id, sessionTitle: session.title, projectName: project.name,
