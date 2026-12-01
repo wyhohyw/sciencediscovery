@@ -44,6 +44,22 @@ def reading(payload, **extra):
             "mutations": payload.get("mutations", []), "error": "", **extra}
 
 
+def test_CDR10_design_route_lookup_is_scoped_to_one_submission():
+    def chat(messages, tools, **kwargs):
+        if not tools:
+            return {"content": "{}"}
+        assert [tool["function"]["name"] for tool in tools] == ["get_design_routes"]
+        if messages[-1]["role"] == "tool":
+            assert json.loads(messages[-1]["content"]) == {"allowed_skill_ids": ["route-a"]}
+            return {"content": '{"skill_id":"route-a"}'}
+        return {"tool_calls": [{"id": "lookup", "type": "function", "function": {
+            "name": "get_design_routes", "arguments": "{}"}}]}
+    tools = CdrTools({}, lambda _: pytest.fail("route lookup dispatched a job"))
+    runner = CdrPhaseRunner(chat, tools, {}, should_stop=lambda: False, emit=lambda _: None)
+    assert json.loads(runner.submit_route("submit", ["route-a"])) == {"skill_id": "route-a"}
+    assert json.loads(runner.design("separate session")) == {}
+
+
 def test_CDR4_004_batch_reconsiders_old_survivors_after_a_better_candidate(monkeypatch):
     sequence = "A" * 40 + "G"
     snapshots = []

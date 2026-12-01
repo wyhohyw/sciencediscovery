@@ -1,6 +1,6 @@
 # CDR 与 OpenDDE Harness：当前流程对比
 
-2026-11-30。对应当前 `codex/cdr-sequence-search` 分支及 [v9 设计](evolve-cdr.v9.md)。Harness 基准锁定 `fdab4f0ade76db41a300f1bab4c931540dc7a557`；以下是源码与本地模型替身测试结论，不代表远程 NPU 已部署或科学结果已验证。
+2026-12-01。对应 `codex/cdr-sequence-search` 的 [v10 Design 交接](evolve-cdr.v10.md)。Harness 基准锁定 `fdab4f0ade76db41a300f1bab4c931540dc7a557`。下文的 72 次双流程对比记录来自 v9。
 
 ## 当前共同流程
 
@@ -44,7 +44,7 @@ flowchart TD
 | 方面 | ScienceDiscovery | Harness |
 | --- | --- | --- |
 | 输入契约 | 单 binder、单 target、固定长度 CDR | 更宽的链型、初始组和 minibinder 支持 |
-| Design 执行 | 路由后由引擎调用生成后端 | Design agent 与工具式提案执行 |
+| Design 执行 | 配置对话模型时由 Design 提交计算路线，可查合法路线。执行器校验后获取正式候选 | Design 可先试调生成工具，再由执行器校验路线并取得正式候选 |
 | 初始结构证据 | Analyze 时当前候选目录尚未建立 | 按原生输入与工具契约取证，仍依赖服务可用性 |
 | 同轮调度 | 固定槽位、空闲后领取下一候选 | 按卡轮转分片、服务内设备租约 |
 | 模型生命周期 | 每候选启动模型，暂不常驻 | 可配置 resident worker 复用模型 |
@@ -75,5 +75,6 @@ SD 使用真实引擎、阶段执行器和种群逻辑；Harness 使用真实编
 - [v7：NPU 探针解释器贯通](evolve-cdr.v7.md)
 - [v8：空种群路由与 Quality 缺项准入](evolve-cdr.v8.md)
 - [v9：失败轮跳过、后续恢复和终态边界](evolve-cdr.v9.md)
+- [v10：Design 路线提交与正式生成清单](evolve-cdr.v10.md)
 
-以前版本的差异描述保留为历史；当前行为以本页和 v9 为准。本地 HTML 总流程与 mock 报告也同步更新，原始时间线和改动前记录保留在开发工作区，没有作为科学结果或远程硬件验收发布。
+以前版本的差异描述与 mock 报告保留为历史。第 05 步的交接行为以 v10 为准。

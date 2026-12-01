@@ -131,6 +131,48 @@ def test_CDR6_005_backend_generates_then_folds_the_whole_batch_in_parallel():
     assert out[-1]["status"] == "succeeded" and out[-1]["candidates"] == 2
 
 
+@pytest.mark.parametrize("strategy", ["weighted", "agent"])
+def test_CDR10_confirmed_backend_owns_official_batch(strategy):
+    submitted, generated, folded = [], [], []
+    def complete(prompt):
+        if prompt.startswith("Return plain text"):
+            return "fixture"
+        submitted.append(prompt)
+        return json.dumps({"skill_id": cdr.ESM_SKILL, "candidates": [{"sequence": "AWDE"}]})
+    def measure(payload):
+        if payload.get("propose"):
+            assert len(submitted) == 1 and payload["generation_only"]
+            generated.append(payload["skill"])
+            return {"generated": True, "portfolio": [
+                {"sequence": "AWDE", "mutations": [["D", 2, "W"]]},
+                {"sequence": "ACFE", "mutations": [["D", 3, "F"]]}]}
+        folded.append(payload["sequence"])
+        return {"ok": True, "score": -1.0, "sequence": payload["sequence"], "mutations": payload["mutations"]}
+    out = []
+    cdr.CdrEngine(measure=measure, complete=complete).run(spec(baseline_code=baseline(
+        skill_weights={cdr.ESM_SKILL: 1}, router_selection_strategy=strategy)), out.append, lambda: False)
+    assert generated == [cdr.ESM_SKILL] and sorted(folded) == ["ACDE", "ACFE", "AWDE"]
+    assert out[-1]["candidates"] == 2 and out[-1]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_CDR10_declined_or_stopped_submission_never_dispatches(stop):
+    submitted, out = [], []
+    def complete(prompt):
+        if prompt.startswith("Return plain text"):
+            return "fixture"
+        submitted.append(prompt)
+        return json.dumps({"skill_id": cdr.ESM_SKILL if stop else cdr.POINT_SKILL})
+    def measure(payload):
+        assert not payload.get("propose") and payload["sequence"] == "ACDE"
+        return {"ok": True, "score": -1.0, "sequence": payload["sequence"], "mutations": []}
+    cdr.CdrEngine(measure=measure, complete=complete).run(spec(baseline_code=baseline(
+        skill_weights={cdr.ESM_SKILL: 1}, cycle_retry_limit=1, skip_failed_cycles=False)),
+        out.append, lambda: stop and bool(submitted))
+    assert len(submitted) == (1 if stop else 2)
+    assert out[-1]["status"] == ("stopped" if stop else "failed")
+
+
 def test_CDR6_002_measure_strips_internal_controls_and_forwards_only_the_slot(monkeypatch):
     seen = []
     class Client:

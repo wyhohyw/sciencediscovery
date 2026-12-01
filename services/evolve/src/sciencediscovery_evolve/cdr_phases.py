@@ -103,7 +103,8 @@ class CdrPhaseRunner:
         self.analysis = "none"
         self.context: dict[str, Any] = {}
 
-    def run(self, role: str, prompt: str, schema: type[BaseModel] | None = None) -> dict:
+    def run(self, role: str, prompt: str, schema: type[BaseModel] | None = None, *,
+            route_ids: tuple[str, ...] = ()) -> dict:
         if self.should_stop():
             raise PhaseError("the search was stopped")
         profile = PROFILES[role]
@@ -122,7 +123,14 @@ class CdrPhaseRunner:
                 "Generation backends are dispatched by the search engine after routing.")
         messages: list[dict] = [{"role": "system", "content": "\n\n".join(instructions)},
                                 {"role": "user", "content": prompt}]
+        allowed = profile.allowed + (("get_design_routes",) if route_ids else ())
         definitions = self.tools.definitions(profile.allowed)
+        if route_ids:
+            definitions.append({"type": "function", "function": {
+                "name": "get_design_routes",
+                "description": "Read the route IDs that the executor accepts for this submission.",
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            }})
         remaining = int(self.config.get("phase_token_budget", 65536))
         deadline = time.monotonic() + float(self.config.get("phase_timeout_seconds", 900))
         tree_calls = 0
@@ -184,7 +192,7 @@ class CdrPhaseRunner:
                 name = function.get("name")
                 # A tool outside the phase's registry is this engine's own wiring
                 # fault, not something the model can answer differently.
-                if name not in profile.allowed:
+                if name not in allowed:
                     raise PhaseError(f"tool is not allowed in {role}: {name}")
                 try:
                     if name == "analyze_evolution_tree":
@@ -194,7 +202,12 @@ class CdrPhaseRunner:
                     args = json.loads(function.get("arguments") or "{}")
                     if not isinstance(args, dict):
                         raise PhaseError("tool arguments must be an object")
-                    result = self.tools.execute(name, args, timeout=max(0.01, deadline - time.monotonic()))
+                    if name == "get_design_routes":
+                        if args:
+                            raise ValueError("get_design_routes takes no arguments")
+                        result = {"allowed_skill_ids": list(route_ids)}
+                    else:
+                        result = self.tools.execute(name, args, timeout=max(0.01, deadline - time.monotonic()))
                 except Exception as error:
                     # Every harness tool answers a bad call with its error text and
                     # lets the agent try again; none of them ends the task. A phase
@@ -254,6 +267,9 @@ class CdrPhaseRunner:
 
     def design(self, prompt: str) -> str:
         return json.dumps(self.run("design", prompt))
+
+    def submit_route(self, prompt: str, legal: list[str]) -> str:
+        return json.dumps(self.run("design", prompt, route_ids=tuple(legal)))
 
     def parent_selection(self, population: list[dict]) -> str:
         return str(self.run("parent_selection", "Select a current population parent. Higher score is better (score = -loss):\n" +

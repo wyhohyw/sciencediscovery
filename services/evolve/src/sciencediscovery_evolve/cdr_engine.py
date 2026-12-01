@@ -337,16 +337,20 @@ class CdrEngine:
                     if population:
                         parent = _choose_parent(population, config, cycle, cycles, rng, complete)
                     parent.visits += 1
-                    skill = _choose_skill(complete, config["seed"], cycle, bool(parent.backbone),
-                        config.get("skill_weights"), chat_ok=complete is not None,
-                        strategy=config["router_selection_strategy"],
-                        bootstrap=not population and complete is not None,
-                        state={"parent": {"score": parent.score, "sequence": parent.sequence},
-                               "best": top, "streak": streak, "outcomes": outcomes})
                     if complete is not None and (cycle < config["bootstrap_full_redesign_cycles"] or
                             (config["stagnation_full_redesign_threshold"] > 0 and
                              streak >= config["stagnation_full_redesign_threshold"])):
                         skill = FULL_SKILL
+                    else:
+                        skill = _choose_skill(complete, config["seed"], cycle, bool(parent.backbone),
+                            config.get("skill_weights"), chat_ok=complete is not None,
+                            strategy=config["router_selection_strategy"],
+                            bootstrap=not population and complete is not None,
+                            state={"parent": {"score": parent.score, "sequence": parent.sequence},
+                                   "best": top, "streak": streak, "outcomes": outcomes})
+                    if should_stop():
+                        status, reason = "stopped", "stopped"
+                        break
                     emit(events.log("info", f"cycle {cycle} drew {skill} on node {parent.index}"))
                     state = {"analysis": analysis, "best": top, "streak": streak, "reflection": reflection,
                         "tries": tries, "working": None if working is None else {
@@ -854,7 +858,13 @@ def _agent_pick_skill(
                 f"admitted {item['admitted']}, best score {max(item['scores']) if item['scores'] else 'none'}"
             )
     lines.extend(["", '{"skill_id": "<id>", "selection_reason": "<short comparison>"}'])
-    text = complete("\n".join(lines))
+    return _submit_route(complete, "\n".join(lines), legal)
+
+
+def _submit_route(complete: CompleteFn, prompt: str, legal: list[str]) -> str:
+    """Only the submitted route crosses the boundary to the executor."""
+    submit = getattr(complete, "submit_route", None)
+    text = submit(prompt, legal) if callable(submit) else complete(prompt)
     try:
         start, end = text.find("{"), text.rfind("}")
         parsed = json.loads(text[start:end + 1] if start >= 0 and end > start else text)
@@ -883,8 +893,15 @@ def _choose_skill(
         try:
             return _agent_pick_skill(complete, legal, chosen, state)
         except _Refusal:
+            # Preserve deterministic recovery. A backend fallback still needs
+            # a valid submission before the executor can dispatch it.
             pass
-    return random.Random(f"protein-design-router:{seed}:{cycle}").choices(legal, weights=chosen, k=1)[0]
+    picked = random.Random(f"protein-design-router:{seed}:{cycle}").choices(legal, weights=chosen, k=1)[0]
+    if complete is not None and chat_ok and picked not in CHAT_SKILLS:
+        return _submit_route(complete,
+            f'The router selected {picked}. Submit {{"skill_id": "{picked}"}}. '
+            'The executor will request the official batch after validating the route.', [picked])
+    return picked
 
 
 def _pending_folds(reading: dict[str, Any]) -> list[dict[str, Any]]:
