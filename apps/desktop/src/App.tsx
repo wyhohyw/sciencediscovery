@@ -23,8 +23,18 @@ import {
 } from "react";
 import { appendEvolveDirection, isEvidenceSessionReadOnly, isEvolveRunActive, type EvolveAlgorithm, type EvolveDirectionInput } from "@sciencediscovery/schema";
 
-import { ApiClient } from "./api/client.js";
-import { cancelRun, getSubagent } from "./api/sessions.js";
+import { ApiClient, ApiRequestError } from "./api/client.js";
+import { TOKEN_STORAGE_KEY } from "./state/storage.js";
+import { AccountApiError, accountsConfigured, revokeAccountSession } from "./auth/account.js";
+import { CREDITS_PROVIDER_NAME, ensureCreditsModel } from "./auth/credits-model.js";
+import { requiresLocalToken } from "./auth/gate.js";
+import { clearSession, readSession, saveSession, sessionRefreshDelayMs, type UserSession } from "./auth/session.js";
+import { ensureFreshAccountSession } from "./auth/session-refresh.js";
+import { LoginPage, hasAuthCallback, settleAuthCallback, settleAuthTicket } from "./views/LoginPage.js";
+import { AccountPage, SignedOutAccount } from "./views/AccountPage.js";
+import { cancelRun, createSession, ensureInbox, getSubagent } from "./api/sessions.js";
+import { listSpecialists } from "./api/settings.js";
+import { newSessionRequest } from "./app/approval-mode-preference.js";
 import type {
   ComposerReference,
   PermissionDecision,
@@ -32,10 +42,15 @@ import type {
   SessionArtifactOutput,
   Subagent,
   SubagentStep,
+  Specialist,
 } from "./api/types.js";
 import { CATALOG_FAILURES_BEFORE_STALE, createCatalogPoll } from "./app/catalog-poll.js";
+import { resumeGitSkillImport } from "./app/git-skill-import-job.js";
 import type { GuideStep } from "./app/guide.js";
 import { isEmptyTranscript, landingKey } from "./app/landing.js";
+import { canExportSession } from "./app/session-export.js";
+import { sessionReadOnly, writableAction } from "./app/session-read-only.js";
+import { useIdeaResearches } from "./app/use-idea-researches.js";
 import { useJiuwenReadiness, jwReadyFromBridge, wizardIntroHandled } from "./app/shell-bridge.js";
 import type { ToolDetail } from "./app/tool-io.js";
 import { followSubagent } from "./app/follow-subagent.js";
@@ -57,27 +72,34 @@ import {
   splitEvolveCommand,
 } from "./evolve/command.js";
 import { designAnchor, useAutoContinue } from "./evolve/use-auto-continue.js";
+import { composeIdeaMessage, IDEA_TREE_TEAM_COMMAND, ideaCommandOf, ideaTaskOf, isIdeaTreeCommand } from "./idea/command.js";
+import { stepAwaitingIdea } from "./idea/awaiting.js";
+import { taskTabKept } from "./idea/task-tab.js";
 import { useEvolve } from "./evolve/use-evolve.js";
 import { allSubagents } from "./run-stream/model.js";
 import { mergedSubagentSteps } from "./run-stream/subagent.js";
 import {
   GUIDE_STORAGE_KEY,
   RIGHT_PANEL_STORAGE_KEY,
-  TOKEN_STORAGE_KEY,
+  SIDEBAR_STORAGE_KEY,
   readStoredFlag,
+  readStoredFlagOnByDefault,
   writeStoredFlag,
 } from "./state/storage.js";
 import { applyDocumentLanguage, TEXT } from "./text.js";
+import { inheritedApprovalMode, rememberApprovalMode } from "./app/approval-mode-preference.js";
 import { FeedbackDialog } from "./feedback/FeedbackDialog.js";
 import { ArtifactDialog } from "./views/ArtifactDialog.js";
-import { AuthScreen } from "./views/AuthScreen.js";
 import { CheckpointRefusedProvider, CheckpointReplyProvider, type CheckpointReply } from "./views/CheckpointCard.js";
 import { Composer, type SeededCommand } from "./views/Composer.js";
 import { ConfirmDialog } from "./views/ConfirmDialog.js";
 import { Conversation } from "./views/Conversation.js";
-import { draftEvolveDirection } from "./api/evolve.js";
+import { draftEvolveDirection, retryEvolveRun } from "./api/evolve.js";
 import { EvolveCreateDialog } from "./views/evolve/EvolveCreateDialog.js";
+import { IdeaTreeOverrideDialog } from "./views/idea/IdeaTreeOverrideDialog.js";
+import { defersIdeaSend } from "./idea/send-gate.js";
 import { EvolveDetail } from "./views/evolve/EvolveDetail.js";
+import { EvolveStallNotice } from "./views/EvolveStallNotice.js";
 import { EvolveRuns } from "./views/evolve/EvolveRuns.js";
 import { Guide } from "./views/Guide.js";
 import { Landing } from "./views/Landing.js";
@@ -85,6 +107,9 @@ import { MemoryCardDialog } from "./views/MemoryCardDialog.js";
 import { OfflineScreen } from "./views/OfflineScreen.js";
 import { Rail } from "./views/Rail.js";
 import { SessionBar } from "./views/SessionBar.js";
+import { IdeaResearchCards } from "./views/idea/IdeaResearchCard.js";
+import { IdeaResearchPanel } from "./views/idea/IdeaResearchPanel.js";
+import { LegacyIdeaCard, LegacyIdeaTreePanel, useLegacyIdeaTree } from "./views/idea/LegacyIdeaTree.js";
 import { ResearchPackage, type PackageRequest } from "./views/ResearchPackage.js";
 import { SetupWizard } from "./views/SetupWizard.js";
 import {
@@ -94,6 +119,7 @@ import {
 import { Sidebar } from "./views/Sidebar.js";
 import { Toasts } from "./views/Toasts.js";
 import { WorkspacePanel, type PanelGroup } from "./views/WorkspacePanel.js";
+import type { TurnArtifact } from "./app/turn-artifacts.js";
 
 interface Props {
   /** Read once in `main.tsx`, before the tree mounts. */
@@ -103,13 +129,32 @@ interface Props {
 export function App({ initialToken }: Props) {
   const [packageRequest, setPackageRequest] = useState<PackageRequest>();
   const [token, setToken] = useState(initialToken);
+  const [accountSession, setAccountSession] = useState<UserSession | undefined>(() => readSession());
+  /** The HUAWEI callback is consumed on mount, before `replaceState` strips the
+   *  fragment: a workspace that already holds a local token would otherwise
+   *  skip the sign-in page and never exchange the ticket. It is released once
+   *  an account exists, so a later sign-out stays in the workspace. */
+  const [settlingAuth, setSettlingAuth] = useState(() => hasAuthCallback(window.location.hash));
   /** Set when the server answered 401, so the gate can say "this one was
    *  refused" instead of the generic "we have no credential". */
   const [rejected, setRejected] = useState(false);
   /** 设置 opens over the task surface and holds which pane it last showed, so
    *  reopening lands where the user left off. */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** A sign-in started from the account panel comes back to it rather than to
+   *  the way-in page. The panel's return address carries `?account=1`, which is
+   *  read once here: the ticket exchange strips the address back to the page. */
+  const returnToAccount = useRef(new URLSearchParams(window.location.search).has("account"));
+  /** Opens on the panel for that return, so the workspace behind it is never
+   *  replaced by the sign-in page while the ticket is being exchanged. */
+  const [accountOpen, setAccountOpen] = useState(() => returnToAccount.current);
   const [settingsGroup, setSettingsGroup] = useState<SettingsGroup>("general");
+  /** Bumped when 设置 closes after showing 技能. The composer's `/` palette reads
+   *  the skill catalog once, so a skill installed or edited behind that surface
+   *  would otherwise stay missing from — or stale in — the palette until the
+   *  window reloads. Another page's close does not re-read it. */
+  const [skillsEpoch, setSkillsEpoch] = useState(0);
+  const skillsVisited = useRef(false);
   /** The citation whose memory card is open. It is a dialog over whichever
    *  document cites it, not a surface: closing it leaves the reader exactly
    *  where the chip was pressed. */
@@ -131,7 +176,12 @@ export function App({ initialToken }: Props) {
   const [linkedArtifactId, setLinkedArtifactId] = useState<string | undefined>();
   /** The task sidebar folds away; the conversation's does too when the panel
    *  needs the room. */
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // The permission mode new conversations inherit: the reader's last choice, stored so
+  // it survives a restart, and never applied to a session that already exists (#1204).
+  const [lastApprovalMode, setLastApprovalMode] = useState(inheritedApprovalMode());
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    readStoredFlagOnByDefault(localStorage, SIDEBAR_STORAGE_KEY),
+  );
   const [workspaceOpen, setWorkspaceOpen] = useState(() =>
     readStoredFlag(localStorage, RIGHT_PANEL_STORAGE_KEY),
   );
@@ -139,6 +189,11 @@ export function App({ initialToken }: Props) {
    *  elsewhere in the app lands on the group that lists it; a panel that is
    *  simply being opened lands on 产物, which is what a run produces. */
   const [panelGroup, setPanelGroup] = useState<PanelGroup>("artifacts");
+  /** Latest values for the turn strip's stable callback — see
+   *  `previewTurnArtifact`. Assigned during render, the way `use-workspace`
+   *  keeps its own `tabsRef`. */
+  const openArtifactInPanelRef = useRef<(output: SessionArtifactOutput) => void>(() => {});
+  const outputsRef = useRef<readonly SessionArtifactOutput[]>([]);
   /** The subagent whose execution the panel is showing, if any. It is a
    *  mode of the panel rather than a fourth tab: the transcript's line opens
    *  it, and the panel's own back arrow closes it. */
@@ -164,12 +219,96 @@ export function App({ initialToken }: Props) {
       // A credential we could not clear is still one we do not use.
     }
   }, []);
+  // The latest account, read by callbacks that must not change identity when
+  // the account page updates the record (a new callback would restart its load).
+  const accountSessionRef = useRef(accountSession);
+  accountSessionRef.current = accountSession;
+  // The page reads the account back after every change, so the record it hands
+  // over is written through to storage as well: a rename must survive a reload.
+  const updateAccountSession = useCallback((next: UserSession) => {
+    setAccountSession(next);
+    saveSession(next);
+  }, []);
 
   // The client is rebuilt with the token, because every request carries it. A
   // token change is rare enough that re-creating it is cheaper than threading
   // a mutable header through every call site.
   const client = useMemo(() => new ApiClient(token, onAuthRejected), [onAuthRejected, token]);
   const { actions, boot, state } = useWorkspace(client, onAuthRejected);
+  // A Git Skill import keeps running in the API across a reload, but switching
+  // its new packages on is the client's work. Pick the job back up once the
+  // backend has answered, before the reader opens 设置 again; an extra request
+  // during the auth checks could turn a stale id into a 401 for the whole app.
+  useEffect(() => {
+    if (boot !== "ready" && boot !== "setup") return;
+    void resumeGitSkillImport(client);
+  }, [boot, client]);
+  // Signing out drops the account, not the machine's credential: a workspace
+  // running on a custom model keeps working, and the user surface turns into a
+  // signed-out page with the one way back in. It is a decision with a visible
+  // cost — the credit model stops answering until the next sign-in — so the
+  // button asks before it acts.
+  const signOut = useCallback(() => {
+    actions.confirmAction({
+      accept: TEXT.account.signOut,
+      body: TEXT.account.signOutBody,
+      eyebrow: "",
+      onAccept: () => {
+        const current = accountSessionRef.current;
+        if (current) void revokeAccountSession(current.accessToken).catch(() => undefined);
+        clearSession();
+        setAccountSession(undefined);
+        setAccountOpen(true);
+      },
+      title: TEXT.account.signOutTitle,
+      warning: true,
+    });
+  }, [actions]);
+  const creditsModelToken = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!accountSession || boot !== "ready") return;
+    // A build with no account-service base cannot reach the credits gateway:
+    // `ensureCreditsModel` would fetch `/v1/models` from the local API and get
+    // the SPA's index.html. Skip it instead of failing invisibly.
+    if (!accountsConfigured()) return;
+    if (creditsModelToken.current === accountSession.accessToken) return;
+    creditsModelToken.current = accountSession.accessToken;
+    void ensureCreditsModel(client, accountSession)
+      .then((models) => {
+        if (models) void actions.refreshCatalog();
+      })
+      .catch(() => undefined);
+  }, [accountSession, actions, boot, client]);
+  // The account session is what the composer's balance and the sidebar's user
+  // card read. The local service token alone is not an account: it is only the
+  // credential that lets the shell reach this machine.
+  useEffect(() => {
+    if (!accountSession) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+    const schedule = (delay: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void ensureFreshAccountSession(accountSession).then((next) => {
+          if (!cancelled && next && next.accessToken !== accountSession.accessToken) setAccountSession(next);
+        }).catch((error: unknown) => {
+          if (!cancelled && error instanceof AccountApiError && error.denied) {
+            clearSession();
+            setAccountSession(undefined);
+            setToken("");
+          }
+        }).finally(() => {
+          schedule(Math.max(sessionRefreshDelayMs(accountSession), 30_000));
+        });
+      }, delay);
+    };
+    schedule(sessionRefreshDelayMs(accountSession));
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [accountSession]);
   const resize = usePanelWidth();
 
   /** The runtime and the open Session's searches. The transcript's run cards
@@ -177,6 +316,22 @@ export function App({ initialToken }: Props) {
    *  than inside the panel: the searches must stay reachable while the panel is
    *  closed. */
   const evolve = useEvolve(client, state.sessionId);
+  /** The session's Idea Tree researches. Read at this level for the same reason
+   *  as the searches: a card stays reachable while the task panel is closed. */
+  const idea = useIdeaResearches(client, state.sessionId);
+  /** Sessions written before the research API still carry a legacy tree; it is
+   *  only asked for when the session has no research to describe it. */
+  const legacy = useLegacyIdeaTree(client, state.sessionId, idea.views.length === 0 && !idea.unavailable);
+  /** Which research the task panel shows, by id. */
+  const [ideaResearchId, setIdeaResearchId] = useState<string>();
+  /** True from the moment `/idea-tree <task>` is sent until the research it
+   *  starts shows up in the list. The command is a message the agent acts on —
+   *  it is not intercepted — so the only way to open the panel at the start
+   *  rather than at the next unrelated refresh is to know that one is expected. */
+  const [awaitingIdea, setAwaitingIdea] = useState(false);
+  /** The legacy tree, open in the 任务 tab. It has no research and no stream, so
+   *  it is selected separately from `ideaResearchId`. */
+  const [legacyOpen, setLegacyOpen] = useState(false);
   const refreshEvolve = evolve.refresh;
   /** Which search the panel is showing, by id. Storing the id rather than the
    *  record keeps the panel reading the same list the run cards do, so a status
@@ -190,6 +345,12 @@ export function App({ initialToken }: Props) {
   /** The ids the list already held, so "new" means new and not merely "the
    *  first list a slow poll happened to return". */
   const seenRunIds = useRef<Set<string>>(new Set());
+  /** The same for the session's researches, kept apart from the runs: an Idea
+   *  Tree research is created by the agent, so it can only be recognised after
+   *  the fact. `awaitingIdeaFrom` records how many list reads had finished when
+   *  the command left, which is what makes the first read after it a baseline
+   *  rather than news — a read that started earlier can still land later. */
+  const awaitingIdeaFrom = useRef<{ loads: number; baseline?: ReadonlySet<string> } | undefined>(undefined);
   /** The instant the command was sent; a run older than it was already there. */
   const awaitingSince = useRef(0);
   /** The create dialog, open with a typed goal when the command was diverted
@@ -199,28 +360,97 @@ export function App({ initialToken }: Props) {
     checkpointMode?: "auto" | "confirm";
     goal?: string;
   } | undefined>();
+  /** The Idea Tree parameters card. Declared with the other state, above the
+   *  early returns, so the hook order never depends on which branch renders. */
+  const [ideaTreeOpen, setIdeaTreeOpen] = useState(false);
+  /** An Idea Tree command waiting for its parameters; the card is open on it. */
+  const [pendingIdeaSend, setPendingIdeaSend] = useState<string>();
+  /** The card was opened from 会话设置 instead of from a typed command. Confirming
+   *  it starts the research, so the command is one this window sends itself —
+   *  there is no draft to send, and cancelling must not seed one. */
+  const [ideaTreeStart, setIdeaTreeStart] = useState(false);
+  /** The task the composer held when the settings row was pressed. It becomes
+   *  the sentence under the token, so a draft the reader already wrote is kept
+   *  rather than replaced by an empty box. */
+  const [ideaTreeTask, setIdeaTreeTask] = useState("");
+  /** The same value for the callbacks a card holds from an earlier render: a
+   *  write that resolves after the reader cancelled must not resurrect it. */
+  const pendingIdeaSendRef = useRef<string | undefined>(undefined);
+
+  const rememberPendingIdeaSend = (text: string | undefined) => {
+    pendingIdeaSendRef.current = text;
+    setPendingIdeaSend(text);
+  };
   /** A design command the dialog placed in the composer instead of sending.
    *  Held here because the composer has two mounts — the welcome page and the
-   *  conversation — and the dialog opens over either. Cleared when the composer
+   *  conversation — and the dialog opens over either. Each seed names the
+   *  surface it was collected for (#1434), and is cleared when the composer
    *  sends, when the reader removes the token, and when the session changes: a
-   *  token that outlived its session would turn the next ordinary message into
-   *  a long, costly search the reader never asked for. */
+   *  token kept across the switch would come back as a search in the session
+   *  that collected it the next time the reader returned there. */
   const [seededCommand, setSeededCommand] = useState<SeededCommand>();
+  const [specialistSeed, setSpecialistSeed] = useState<{ sessionId: string; nonce: number; text: string }>();
 
   // An open panel belongs to one session's searches, like a selected
   // subagent. The create dialog is deliberately left alone: it starts a run
   // in whichever session is open when it sends, and the session the app is
   // opening as it boots is not a reason to close a dialog the user just opened.
   //
-  // The seeded command is not left alone: the dialog collected its goal for
-  // the session it was opened in, and the composer it would land in survives
-  // the switch.
+  // The seeded command is not left alone either. The composer ignores a seed
+  // another surface owns (#1434), but the seed itself belongs to the session
+  // it was collected in: keeping it would put the token back in that session's
+  // input on the next visit, where the reader never asked for it again.
   useEffect(() => {
     setEvolveRunId(undefined);
+    // A research id is the previous session's, so it goes with the run id.
+    setIdeaResearchId(undefined);
+    setLegacyOpen(false);
     setAwaitingRun(false);
+    setAwaitingIdea(false);
+    awaitingIdeaFrom.current = undefined;
     setSeededCommand(undefined);
+    setIdeaTreeStart(false);
     seenRunIds.current = new Set();
   }, [state.sessionId]);
+
+  // The list is not polled until a research is live, and the agent creates this
+  // one during a run, so the panel would otherwise wait for an unrelated
+  // refresh. Looking every few seconds is bounded: a command that never produced
+  // a research must not keep the window asking forever.
+  useEffect(() => {
+    if (!awaitingIdea) return undefined;
+    void idea.reload();
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      if (Date.now() - started > 5 * 60_000) {
+        setAwaitingIdea(false);
+        return;
+      }
+      idea.reload();
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [awaitingIdea, idea.reload]);
+
+  // Open a research this window asked for. The first list read that finishes
+  // after the command is the state the session was already in — a read that
+  // started earlier can still land later — so only an id that appears in a later
+  // read is the research the agent just created. A reopened session ends up with
+  // no wait at all, and nothing opens by itself.
+  useEffect(() => {
+    if (!awaitingIdea) return;
+    const wait = awaitingIdeaFrom.current;
+    if (wait === undefined || idea.loads <= wait.loads) return;
+    const step = stepAwaitingIdea(wait.baseline, idea.views.map((view) => view.research.id));
+    wait.baseline = step.baseline;
+    if (step.fresh === undefined) return;
+    setAwaitingIdea(false);
+    awaitingIdeaFrom.current = undefined;
+    setIdeaResearchId(step.fresh);
+    setEvolveRunId(undefined);
+    setLegacyOpen(false);
+    setPanelGroup("task");
+    setWorkspaceOpen(true);
+  }, [awaitingIdea, idea.loads, idea.views]);
 
   // A start is only visible once the list is re-read, and the list poll is
   // idle until something is active. Looking every few seconds until the new
@@ -254,10 +484,15 @@ export function App({ initialToken }: Props) {
 
   // 任务 is a tab an open panel shows; when the Session's runs go away (a new
   // Session, a deleted run) the tab goes with them, and an empty mode would
-  // leave the column with nothing in it.
+  // leave the column with nothing in it. An Idea Tree research is the other
+  // thing the tab shows, so a selected one keeps the tab: without it, opening
+  // a research's card landed on 产物 and the panel never appeared.
   useEffect(() => {
-    if (panelGroup === "task" && evolve.runs.length === 0) setPanelGroup("artifacts");
-  }, [evolve.runs.length, panelGroup]);
+    if (panelGroup !== "task") return;
+    const selected = idea.views.some((view) => view.research.id === ideaResearchId);
+    if (taskTabKept(evolve.runs.length, selected)) return;
+    setPanelGroup("artifacts");
+  }, [evolve.runs.length, idea.views, ideaResearchId, panelGroup]);
 
   // A search is created by the server while the agent's turn is running, and
   // the list is not polled until one is active. The created event is therefore
@@ -265,6 +500,15 @@ export function App({ initialToken }: Props) {
   useEffect(() => {
     if (state.run.evolveRunsCreated > 0) void refreshEvolve();
   }, [refreshEvolve, state.run.evolveRunsCreated]);
+
+  // The same for a research: the agent starts it partway through the turn, the
+  // list is only polled while one is live, and the command's waiting window is
+  // shorter than a real model's preparation. The created event is the one
+  // moment the app knows to look now, so the card at the transcript's foot
+  // appears with the research rather than after an unrelated refresh.
+  useEffect(() => {
+    if (state.run.ideaResearchesCreated > 0) idea.reload();
+  }, [idea.reload, state.run.ideaResearchesCreated]);
 
   // The shell (when present) pushes JiuwenSwarm cluster readiness.
   // "shell present, no verdict yet" is NOT ready — the composer stays gated
@@ -277,6 +521,13 @@ export function App({ initialToken }: Props) {
   useEffect(() => {
     writeStoredFlag(localStorage, RIGHT_PANEL_STORAGE_KEY, workspaceOpen);
   }, [workspaceOpen]);
+
+  // The task column's fold is a preference, not a side effect of the panel
+  // taking the column: after a refresh the reader gets back the width they
+  // asked for (#1291).
+  useEffect(() => {
+    writeStoredFlag(localStorage, SIDEBAR_STORAGE_KEY, sidebarOpen);
+  }, [sidebarOpen]);
 
   /** The first-run guide: three cards over the composer, 设置 and the panel. */
   const [guideOpen, setGuideOpen] = useState(false);
@@ -516,6 +767,33 @@ export function App({ initialToken }: Props) {
     setWorkspaceOpen(true);
   }, []);
 
+  /**
+   * A turn strip's overflow row (#1252): the files the strip does not list are
+   * in the panel's artifact group, so that is where it goes. Any record the
+   * panel was showing steps aside, as it does for a dependency link.
+   */
+  const openArtifactPanel = useCallback(() => {
+    setOpenSubagentId(undefined);
+    setOpenTool(undefined);
+    setPanelGroup("artifacts");
+    setWorkspaceOpen(true);
+  }, []);
+
+  /**
+   * A turn strip's card (#1252): read the file in the panel, where files are
+   * read, at the version the card printed.
+   *
+   * The output record is matched on its version id, not on the ordinal alone:
+   * the id is what the card names, and a record that has gone (deleted between
+   * the render and the press) draws nothing rather than quietly opening the
+   * newest version in place of the one asked for.
+   */
+  const previewTurnArtifact = useCallback((row: TurnArtifact) => {
+    const output = outputsRef.current.find((candidate) =>
+      candidate.artifact.id === row.artifact.id && candidate.version.id === row.version.id);
+    if (output !== undefined) openArtifactInPanelRef.current(output);
+  }, []);
+
   /** Back from a child's record or a tool's text to the panel's own groups. */
   const closePanelDetail = useCallback(() => {
     setOpenSubagentId(undefined);
@@ -588,7 +866,7 @@ export function App({ initialToken }: Props) {
   // to write into. The listeners are installed regardless of that: a file
   // dropped on a page that ignores it would otherwise navigate away from the
   // app entirely.
-  const canUpload = boot === "ready" && state.detail?.archivedAt === undefined && !isEvidenceSessionReadOnly(state.detail);
+  const canUpload = boot === "ready" && sessionReadOnly(state.detail) === undefined;
   const dragging = useFileDrop((files) => void upload(files), canUpload);
 
   /** A session with nothing to read yet shows the welcome page instead of an
@@ -608,6 +886,12 @@ export function App({ initialToken }: Props) {
   useEffect(() => {
     pageRef.current = { landing, running: state.running };
   }, [landing, state.running]);
+
+  useEffect(() => {
+    if (landing && specialistSeed && specialistSeed.sessionId === state.sessionId) {
+      setSpecialistSeed(undefined);
+    }
+  }, [landing, specialistSeed, state.sessionId]);
 
   // The tour is a tour of the page a new conversation starts on, so while it is
   // on screen the page stays there. Switching once when the guide opens is not
@@ -631,6 +915,72 @@ export function App({ initialToken }: Props) {
     actions.retryBoot();
   };
 
+  /** A HUAWEI sign-in opens the workspace directly: the credits-backed model is
+   *  registered before the new token reaches the boot effect, so the catalog is
+   *  never briefly empty (which would show the model wizard for a user who
+   *  already chose to pay with credits). */
+  const authenticate = useCallback(async (session: UserSession, localToken: string) => {
+    let creditsModelReady = false;
+    if (accountsConfigured()) {
+      try {
+        await ensureCreditsModel(new ApiClient(localToken, onAuthRejected), session);
+        creditsModelReady = true;
+      } catch {
+        // The gateway may be unreachable; the model wizard is the fallback.
+      }
+    }
+    // Otherwise this build has no account service to bill credits to: no
+    // provider is registered, so the custom-model wizard is the way in.
+    // A signed-out workspace already holds this machine's token: re-accepting
+    // the same one would restart boot behind the account panel, and a sign-in
+    // that came from that panel lands on the panel itself. Only the catalog
+    // needs refreshing, which keeps the account details on screen.
+    if (localToken !== token) {
+      acceptToken(localToken);
+    } else if (creditsModelReady) {
+      // Re-run the bootstrap so a freshly registered credits model opens the
+      // workspace. This is deliberately not gated on the `boot` value captured
+      // in this callback: a callback return can settle while boot is still
+      // reading an empty catalog, and that older closure would then leave the
+      // setup wizard on screen even though the model now exists.
+      actions.finishSetup();
+    } else {
+      void actions.refreshCatalog();
+    }
+    setAccountSession(session);
+    setSettlingAuth(false);
+    setAccountOpen(returnToAccount.current);
+  }, [actions, onAuthRejected, token]);
+
+  // A restored account settles the callback latch as well: the ticket is no
+  // longer the reason this render is a sign-in page.
+  useEffect(() => {
+    if (accountSession) setSettlingAuth(false);
+  }, [accountSession]);
+
+  // A sign-in started from the account panel is settled here, not on the
+  // sign-in page: the panel stays on screen, says it is confirming, and swaps
+  // to the details as soon as the ticket is exchanged.
+  const panelSettlementStarted = useRef(false);
+  useEffect(() => {
+    if (!returnToAccount.current || panelSettlementStarted.current) return;
+    panelSettlementStarted.current = true;
+    void (async () => {
+      try {
+        const settled = await settleAuthCallback(window.location.hash);
+        if (settled) {
+          await authenticate(settled.session, settled.localToken);
+          return;
+        }
+      } catch {
+        // A refused ticket or an unreachable service falls through to the
+        // panel's signed-out state, which offers the button again.
+      }
+      window.history.replaceState(null, "", window.location.pathname);
+      setSettlingAuth(false);
+    })();
+  }, [authenticate]);
+
   /** The command is a way into the surface, not only a message.
    *
    *  A command typed as text — pasted, or written without picking the skill
@@ -647,8 +997,36 @@ export function App({ initialToken }: Props) {
    *  Defined above the boot screens' early returns because the checkpoint
    *  provider below reads it in an effect: a `const` declared after an early
    *  `return` is still in its temporal dead zone when that effect commits. */
-  const sendMessage = (content: string, command?: string, direction?: EvolveDirectionInput) => {
-    if (isEvidenceSessionReadOnly(state.detail)) { actions.toast(TEXT.researchPackage.readOnly, "error"); return; }
+  /** A research is expected: remember the baseline its panel opens against.
+   *
+   *  The command stays a message — the agent runs its preparation and calls
+   *  `create_idea_research`, because the evidence it gathers cannot be produced
+   *  here. Remembering that one was asked for, plus the ids the session already
+   *  had when a read has finished, is what lets the panel open on the research
+   *  that request creates rather than on one that was already there. */
+  const rememberAwaitingIdea = () => {
+    awaitingIdeaFrom.current = idea.loads > 0
+      ? { loads: idea.loads, baseline: new Set(idea.views.map((view) => view.research.id)) }
+      : { loads: idea.loads };
+    setAwaitingIdea(true);
+  };
+
+  const sendMessage = (content: string, command?: string, direction?: EvolveDirectionInput): boolean => {
+    if (isEvidenceSessionReadOnly(state.detail)) { actions.toast(TEXT.researchPackage.readOnly, "error"); return true; }
+    // An archived Session is read-only on the server, and the composer alone is
+    // not enough: a Session with no transcript opens on the welcome page, whose
+    // composer had no reason to show. The refusal belongs at the send, where it
+    // is one rule for both surfaces.
+    if (state.detail?.archivedAt !== undefined) { actions.toast(TEXT.errors.archivedComposer, "error"); return true; }
+    // The Idea Tree token the parameters card seeded. The composer will not send
+    // it without a task, so a task is always here; composing rather than
+    // deferring is what keeps the card out of the send path.
+    if (command !== undefined && isIdeaTreeCommand(command)) {
+      setSeededCommand(undefined);
+      rememberAwaitingIdea();
+      void actions.send(composeIdeaMessage(command, content));
+      return true;
+    }
     // The token came from the design dialog, which collected the goal, the
     // search and the no-sandbox consent before placing it. Sending it is a
     // question about the sentence only, so the detour below — which is for
@@ -659,7 +1037,7 @@ export function App({ initialToken }: Props) {
       setAwaitingRun(true);
       const message = composeEvolveMessage(command, content);
       void actions.send(direction ? appendEvolveDirection(message, direction) : message);
-      return;
+      return true;
     }
     const goal = evolveCommandGoal(content);
     if (goal !== undefined) {
@@ -668,9 +1046,26 @@ export function App({ initialToken }: Props) {
         checkpointMode: evolveCommandCheckpointMode(content),
         goal: goal === "" ? undefined : goal,
       });
-      return;
+      return true;
+    }
+    // Only a Session can hold parameters. With no conversation open the card's
+    // confirm is disabled by construction, so deferring there would hold the
+    // command behind a button nobody can press: the welcome page sends it as it
+    // always did, and `send()` creates the Session on the way.
+    if (defersIdeaSend(content) && state.detail?.id !== undefined) {
+      // #1277: the parameters card opens before an Idea Tree command leaves, but
+      // the command is not intercepted — `confirmIdeaSend` sends the same draft
+      // unchanged once the card is confirmed. The composer keeps it meanwhile,
+      // because this send did not happen.
+      rememberPendingIdeaSend(content);
+      setIdeaTreeOpen(true);
+      return false;
+    }
+    if (isIdeaTreeCommand(content)) {
+      rememberAwaitingIdea();
     }
     void actions.send(content);
+    return true;
   };
 
   /** The current `sendMessage`, read at press time. Holding it in a ref is
@@ -736,12 +1131,29 @@ export function App({ initialToken }: Props) {
     sessionId: state.sessionId,
   });
 
-  // No token is its own screen, ahead of the boot states: without one nothing
-  // the app can say about the server is knowable, including whether it is up.
-  if (token === "") {
+  // Returning from HUAWEI ID takes priority over every other gate: the ticket
+  // has to be exchanged even when the machine already has its local token (and
+  // therefore a perfectly usable, signed-out workspace). A sign-in that came
+  // from the account panel settles inside the panel instead (see above), so
+  // the page is only shown for a callback that started on it.
+  if (settlingAuth && !accountSession && !returnToAccount.current) {
     return (
       <>
-        <AuthScreen onSubmit={acceptToken} rejected={rejected} />
+        <LoginPage onAuthenticated={(session, localToken) => void authenticate(session, localToken)} />
+        <Toasts onDismiss={actions.dismissToast} toasts={state.toasts} />
+      </>
+    );
+  }
+
+  // The local service token is the only hard credential: without it even the
+  // model catalog is unreadable, so a browser that has never been handed one
+  // can only be signed in through HUAWEI ID.
+  if (requiresLocalToken(token)) {
+    return (
+      <>
+        <LoginPage
+          onAuthenticated={(session, localToken) => void authenticate(session, localToken)}
+        />
         <Toasts onDismiss={actions.dismissToast} toasts={state.toasts} />
       </>
     );
@@ -768,6 +1180,26 @@ export function App({ initialToken }: Props) {
       <>
         <OfflineScreen onRetry={actions.retryBoot} reason="unreachable" />
         <FeedbackDialog />
+      </>
+    );
+  }
+
+  // No account and no model: the entry page offers the two ways in — sign in
+  // for credits, or point the workspace at a model endpoint. Either one is
+  // enough to open the workspace; the other stays configurable from there.
+  if (!accountSession && (boot === "setup" || boot === "auth")) {
+    return (
+      <>
+        <LoginPage
+          client={client}
+          offerModelSetup
+          onAuthenticated={(session, localToken) => void authenticate(session, localToken)}
+          onModelConfigured={() => actions.finishSetup()}
+          onProvidersChanged={actions.refreshCatalog}
+          presets={state.presets}
+          providers={state.providers}
+        />
+        <Toasts onDismiss={actions.dismissToast} toasts={state.toasts} />
       </>
     );
   }
@@ -826,11 +1258,49 @@ export function App({ initialToken }: Props) {
   // the grid here, because two things have to agree on it: the shell's third
   // track, and the panel that fills it. `--panel-width` inherits, so setting it
   // once on the shell reaches both, and neither has to be told twice.
+  outputsRef.current = state.outputs;
+
   const shellStyle = { "--panel-width": `${resize.width}px` } as CSSProperties;
 
   const openSettings = (group: SettingsGroup) => {
     setSettingsGroup(group);
+    // 会话 / 设置 / 用户 are peers in the rail: opening one puts the other away,
+    // so the user page is never buried under the settings surface.
+    setAccountOpen(false);
+    if (group === "skills") skillsVisited.current = true;
     setSettingsOpen(true);
+  };
+
+  const closeSettings = () => {
+    setSettingsOpen(false);
+    // 导入 or a card's 编辑 happens on this surface, so closing it after 技能 is
+    // the moment the composer's palette is known to be out of date.
+    if (skillsVisited.current) {
+      skillsVisited.current = false;
+      setSkillsEpoch((epoch) => epoch + 1);
+    }
+  };
+
+  // Try is a new, bound conversation with an editable draft, never an automatic Run.
+  const trySpecialist = async (specialist: Specialist, prompt?: string) => {
+    const current = (await listSpecialists(client)).find(row => row.id === specialist.id);
+    if (!current || current.enabled === false) throw new Error(TEXT.settings.system.specialists.tryDisabled);
+    const inbox = state.inboxProject ?? await ensureInbox(client);
+    const created = await createSession(client, inbox.id, {
+      ...newSessionRequest(),
+      title: specialist.name,
+      specialistId: specialist.id,
+      ...(state.selectedModelId ? { settingsOverrides: { modelId: state.selectedModelId } } : {}),
+    }).catch((reason: unknown) => {
+      if (reason instanceof ApiRequestError && reason.code === "SPECIALIST_DISABLED") {
+        throw new Error(TEXT.settings.system.specialists.tryDisabled);
+      }
+      throw reason;
+    });
+    await actions.refreshSessions();
+    await actions.openSession(created.id, inbox.id);
+    if (prompt !== undefined) setSpecialistSeed({ sessionId: created.id, nonce: Date.now(), text: prompt });
+    closeSettings();
   };
 
   /** The run the 任务 tab shows: the one the reader picked, else the one that
@@ -839,26 +1309,118 @@ export function App({ initialToken }: Props) {
   const evolveRun = evolve.runs.find((run) => run.id === evolveRunId)
     ?? evolve.runs.find((run) => isEvolveRunActive(run.status))
     ?? evolve.runs[0];
+  /** Retry writes a new run into the Session, so a read-only Session only
+   *  gets the reason. The server enforces the same rule; this keeps the card
+   *  from offering an action it knows will be refused. */
+  const evolveRetryAllowed = state.detail?.archivedAt === undefined
+    && !isEvidenceSessionReadOnly(state.detail);
 
-  /** Open a run in the panel: the card and 会话设置 both land here, and neither
-   *  should have to open the panel first. */
+  /** Open a run in the panel from its card in the transcript: the card should
+   *  not have to open the panel first. */
+  /** The research the 任务 tab shows, when its card was the way in. */
+  const ideaResearch = idea.views.find((view) => view.research.id === ideaResearchId);
+
   const showEvolveRun = (id: string) => {
     setEvolveRunId(id);
+    // 任务 shows one thing: a research or a legacy tree left selected would keep
+    // drawing over the run the reader just asked for, and #1169 requires Evolve
+    // to stay usable in a session that has both.
+    setIdeaResearchId(undefined);
+    setLegacyOpen(false);
     setPanelGroup("task");
     setWorkspaceOpen(true);
   };
 
-  /** 会话设置's row goes to the search that wants attention — a running one,
-   *  else the newest — and starts one only when the session has none. The
-   *  composer's draft rides into the new design's task field: a sentence
-   *  already written is the one the design would start from. */
+  /** Retry a failed search from the card. The server owns the goal: this only
+   *  names the failed record, so the frozen scorecard/baseline cannot be
+   *  replaced by a client. A refusal is already a localized sentence when it
+   *  comes from this side's own rules; anything else is reported with the
+   *  card's own retry sentence rather than leaking a raw server string. */
+  const retryEvolve = async (id: string) => {
+    try {
+      await retryEvolveRun(client, id);
+      // The new run is active, so the poll picks it up; refreshing now makes
+      // the replacement card appear without waiting for the next three-second
+      // tick.
+      await refreshEvolve();
+    } catch {
+      actions.toast(TEXT.evolve.retryFailed, "error");
+    }
+  };
+
+  /** The same for a research's card: the panel is the 任务 tab, and the search
+   *  detail steps aside for it. */
+  const showIdeaResearch = (id: string) => {
+    setIdeaResearchId(id);
+    setEvolveRunId(undefined);
+    setLegacyOpen(false);
+    setPanelGroup("task");
+    setWorkspaceOpen(true);
+  };
+
+  /** 会话设置's row always starts a new design. A search already in the
+   *  session stays reachable through its card in the transcript, so opening
+   *  the newest one here would only hide the create dialog behind a run that
+   *  has nothing left to do. The composer's draft rides into the new design's
+   *  task field: a sentence already written is the one the design would start
+   *  from. */
   const openEvolve = (draft?: string) => {
-    const target = evolve.runs.find((run) => isEvolveRunActive(run.status)) ?? evolve.runs[0];
-    if (target === undefined) setEvolveCreate({ goal: evolveDraftTask(draft ?? "") });
-    else showEvolveRun(target.id);
+    setEvolveCreate({ goal: evolveDraftTask(draft ?? "") });
   };
 
   const closeEvolveCreate = () => setEvolveCreate(undefined);
+
+  /** The Idea Tree parameters card, opened from 会话设置's `idea-tree` row.
+   *
+   *  Confirming it is not a send. The card writes this conversation's parameters
+   *  and then `seedIdeaTree` places the command token in the composer, where the
+   *  reader completes the task and sends it — the same shape Evolve's setup
+   *  dialog already uses. `goal` is whatever the composer held; a draft that is
+   *  itself an Idea Tree command contributes no task, so a token can never
+   *  become another token's objective. */
+  const openIdeaTree = (goal = "") => {
+    rememberPendingIdeaSend(undefined);
+    setIdeaTreeTask(ideaTaskOf(goal));
+    setIdeaTreeStart(true);
+    setIdeaTreeOpen(true);
+  };
+
+  const closeIdeaTree = () => {
+    setIdeaTreeStart(false);
+    setIdeaTreeOpen(false);
+  };
+
+  /** Put the command token in the composer, with the task the reader already
+   *  wrote under it. Nothing is sent: the send button is theirs, and it is also
+   *  the only place a running turn refuses the message. */
+  const seedIdeaCommand = (command: string, task: string) => {
+    setIdeaTreeStart(false);
+    setIdeaTreeOpen(false);
+    setIdeaTreeTask("");
+    setSeededCommand({ command, nonce: Date.now(), owner: landingKey(state), text: task });
+  };
+
+  const seedIdeaTree = () => seedIdeaCommand(IDEA_TREE_TEAM_COMMAND, ideaTreeTask);
+
+  /** A typed Idea Tree command was waiting for the card: turn it into the token
+   *  the reader sends, keeping the command they typed and the task under it. */
+  const confirmIdeaSend = () => {
+    // Read through the ref: the card may be calling a callback captured before a
+    // cancel cleared this.
+    const pending = pendingIdeaSendRef.current;
+    rememberPendingIdeaSend(undefined);
+    setIdeaTreeOpen(false);
+    if (pending === undefined) return;
+    seedIdeaCommand(ideaCommandOf(pending) ?? IDEA_TREE_TEAM_COMMAND, ideaTaskOf(pending));
+  };
+
+  /** The card was dismissed: nothing is sent and the draft comes back. */
+  const cancelIdeaSend = () => {
+    const pending = pendingIdeaSendRef.current;
+    rememberPendingIdeaSend(undefined);
+    setIdeaTreeOpen(false);
+    if (pending !== undefined) setSeededCommand({ nonce: Date.now(), owner: landingKey(state), text: pending });
+  };
 
   /**
    * A 上游文件 link inside the open artifact dialog.
@@ -897,6 +1459,11 @@ export function App({ initialToken }: Props) {
     }
   };
 
+  // The strip's door into the panel: `openDependencyInPanel` already focuses an
+  // open tab and moves it to the requested version, which is exactly the gesture
+  // a card asks for.
+  openArtifactInPanelRef.current = openDependencyInPanel;
+
   // The dialog only keeps its offset while the panel is still showing the
   // dependency: pointing the panel at another document or another group ends
   // the gesture, and the dialog goes back to the middle of the window.
@@ -908,22 +1475,83 @@ export function App({ initialToken }: Props) {
     && panelGroup === "artifacts"
     && activeArtifactId === linkedArtifactId;
 
+  /** Checkpoints whose review is still queued or running. The review card
+   *  reads this to draw its running line instead of an empty verdict.
+   *
+   *  Deliberately not a hook: this sits below the boot screens' early returns,
+   *  and a hook here would change the hook order when boot settles. */
+  const reviewerActive = new Set(
+    state.reviewerTasks
+      .filter((task) => task.status === "queued" || task.status === "running")
+      .map((task) => task.toolCallId),
+  );
+
   /** The composer is one component in two places — under the transcript, and
    *  in the middle of the welcome page — so its props are assembled once. */
+  // Signing out revokes the credits provider's token, so leaving it in the
+  // picker would offer a model whose every run fails with 401. The provider
+  // stays in the catalog — signing back in needs no setup — it just is not
+  // offered until there is an account again.
+  const creditsProviderIds = new Set(
+    state.providers
+      .filter((provider) => provider.name === CREDITS_PROVIDER_NAME)
+      .map((provider) => provider.id)
+      .filter((id): id is string => Boolean(id)),
+  );
+  const isCreditsModel = (model: { providerId?: string }) => model.providerId !== undefined && creditsProviderIds.has(model.providerId);
+  const offeredModels = accountSession ? state.models : state.models.filter((model) => !isCreditsModel(model));
+  const creditsModelSignedOut = !accountSession
+    && state.models.some((model) => model.id === state.selectedModelId && isCreditsModel(model));
   const composerProps: Omit<ComponentProps<typeof Composer>, "landing" | "seed" | "tag"> = {
     activeProjectId: state.activeProjectId,
-    approvalMode: state.detail?.approvalMode,
+    // The session's own mode, else the reader's last choice, else the project/global
+  // default the service would apply — never a third "follow settings" state (#1204).
+  approvalMode: state.detail?.approvalMode ?? lastApprovalMode ?? state.defaultApprovalMode ?? "ask_for_dangerous",
+    // A review is something a Session does. On the welcome or draft composer
+    // there is nothing to review, and the rows would answer a click by
+    // returning early; they are not drawn at all.
+    automaticReviewEnabled: state.sessionId === undefined ? undefined : state.reviewerSettings?.automaticReviewEnabled,
+    reviewerEnabled: state.sessionId === undefined ? undefined : state.reviewerEnabled,
+    // The same queued-or-running test the cards use: one notion of "a review
+    // is happening now", so the menu's 停止审查 and the running lines cannot
+    // disagree about whether there is anything to stop.
+    reviewerRunning: state.sessionId !== undefined && reviewerActive.size > 0,
+    reviewLevel: state.sessionId === undefined ? undefined : state.reviewerSettings?.level,
+    onAutomaticReview: state.sessionId === undefined
+      ? undefined
+      : (enabled) => void actions.setAutomaticReview(enabled),
+    onReviewLevel: state.sessionId === undefined
+      ? undefined
+      : (level) => void actions.setReviewLevel(level),
+    onRunReview: state.sessionId === undefined ? undefined : () => void actions.runReview(),
+    onStopReview: state.sessionId === undefined ? undefined : () => void actions.stopReview(),
     attachBlocked: canUpload ? undefined : TEXT.composer.attachArchived,
     attachLimit,
     attachments: state.attachments,
     client,
     jwBlocked: jwReady ? undefined : TEXT.composer.jwBlocked,
-    models: state.models,
-    onApprovalMode: (mode) => void actions.setApprovalMode(mode),
+    models: offeredModels,
+    // Part of the props, not of one call site: the composer is drawn under the
+    // transcript *and* in the middle of the welcome page, and an archived
+    // Session with an empty transcript takes the second path. Passing the reason
+    // only where the transcript is non-empty left that Session looking writable.
+    readOnlyReason: state.detail?.archivedAt !== undefined ? TEXT.errors.archivedComposer : undefined,
+    onApprovalMode: (mode) => {
+    // The choice is remembered before it is applied: a new conversation started
+    // from this instance inherits it, and the selector on the landing page has
+    // nothing else to read it from.
+    rememberApprovalMode(mode);
+    setLastApprovalMode(mode);
+    // Unconditional: the action itself is a no-op without an open session, while
+    // `state.detail` is cleared during a read, so guarding on it loses the choice
+    // made in that window.
+    void actions.setApprovalMode(mode);
+  },
     onClearAttachments: actions.clearAttachments,
     onClearCommand: () => setSeededCommand(undefined),
     onCreateProject: (name) => void actions.createProject(name),
     onEvolve: openEvolve,
+    onIdeaTree: openIdeaTree,
     onOpenSettings: () => openSettings("models"),
     // A skill that has a setup surface opens it instead of dropping its
     // command into the draft — the same dialog 会话设置's evolve row opens.
@@ -951,7 +1579,13 @@ export function App({ initialToken }: Props) {
     running: state.running,
     seededCommand,
     selectedModelId: state.selectedModelId,
-    unavailableModel: Boolean(state.detail?.settingsOverrides?.modelId && !state.models.some(model => model.id === state.detail?.settingsOverrides.modelId)),
+    // A seed is drawn only by the surface that created it (#1434): the
+    // page and the conversation are named the way `Landing` is keyed.
+    surfaceKey: landingKey(state),
+    skillsEpoch,
+    unavailableModel: creditsModelSignedOut
+      || Boolean(state.detail?.settingsOverrides?.modelId && !state.models.some(model => model.id === state.detail?.settingsOverrides.modelId)),
+    unavailableModelText: creditsModelSignedOut ? TEXT.errors.modelSignInRequired : undefined,
     selectedSpecialistId: state.detail?.specialistId,
     uploading: state.uploading,
   };
@@ -973,14 +1607,24 @@ export function App({ initialToken }: Props) {
     "page-task",
     taskSidebar ? "" : "sidebar-hidden",
     panelOpen ? "panel-open" : "workspace-hidden",
+    accountOpen ? "account-open" : "",
   ].filter(Boolean).join(" ");
 
   return (
     <CheckpointReplyProvider value={checkpointReply}>
       <div className={shellClass} style={shellStyle}>
         <Rail
+          account={accountSession}
+          accountOpen={accountOpen}
+          onOpenAccount={() => {
+            setSettingsOpen(false);
+            setAccountOpen(true);
+          }}
           onOpenSettings={() => openSettings(settingsGroup)}
-          onSelectTask={() => setSettingsOpen(false)}
+          onSelectTask={() => {
+            setSettingsOpen(false);
+            setAccountOpen(false);
+          }}
           settingsOpen={settingsOpen}
         />
 
@@ -988,7 +1632,7 @@ export function App({ initialToken }: Props) {
           <Sidebar
             actions={actions}
             onExportSession={session => {
-              if (session.projectId !== state.inboxProject?.id && !state.projects.some(project => project.id === session.projectId)) { actions.toast(TEXT.researchPackage.sourceUnavailable, "error"); return; }
+              if (!canExportSession(session, state.projects, state.inboxProject?.id)) { actions.toast(TEXT.researchPackage.sourceUnavailable, "error"); return; }
               setPackageRequest({ kind: "export", sessionId: session.id, projectId: session.projectId });
             }}
             onImportSession={() => setPackageRequest({ kind: "import", projectId: state.inboxProject?.id })}
@@ -998,6 +1642,11 @@ export function App({ initialToken }: Props) {
             projects={state.projects}
             recent={state.recent}
             running={state.running}
+            searchError={state.searchError}
+            searchQuery={state.searchQuery}
+            searchResults={state.searchResults}
+            onSearch={(query) => actions.search(query)}
+            onSearchOpen={(result) => actions.openSearchResult(result)}
             sessionsByProject={state.sessionsByProject}
           />
         ) : null}
@@ -1007,7 +1656,6 @@ export function App({ initialToken }: Props) {
             actions={actions}
             detail={state.detail}
             onExpandSidebar={expandSidebar}
-            onExport={() => setPackageRequest({ kind: "export", projectId: state.detail?.projectId, sessionId: state.detail?.id })}
             onToggleWorkspace={() => setWorkspaceOpen(true)}
             // A Session outside every Project is not "in 会话": that is
             // the column's name for the list, not a place to print beside the
@@ -1019,7 +1667,7 @@ export function App({ initialToken }: Props) {
           {landing ? (
             /* The page's category and its open topic row belong to one
                session; the key is what ends them when the session does. */
-            <Landing composer={composerProps} key={landingKey(state)} />
+            <Landing composer={composerProps} externalSeed={specialistSeed?.sessionId === state.sessionId ? specialistSeed : undefined} key={landingKey(state)} />
           ) : (
             <>
               {/* A design the client stopped carrying says so on the card it
@@ -1035,24 +1683,71 @@ export function App({ initialToken }: Props) {
                   detail={state.detail}
                   configuration={configuration}
                   onConfigurationChange={actions.refreshConfiguration}
-                  configurationReadOnly={isEvidenceSessionReadOnly(state.detail) || state.detail?.archivedAt !== undefined}
-                  // A search keeps running after the turn that started it, so its
-                  // card is the last thing the conversation produced. It draws
-                  // nothing at all for a session that has no searches.
-                  evolve={<EvolveRuns onOpen={showEvolveRun} runs={evolve.runs} />}
+                  configurationReadOnly={sessionReadOnly(state.detail) !== undefined}
+                  // One card per research; the panel is where the tree and the
+                  // controls live, so the card itself only opens it. These are
+                  // the transcript's foot, not its header: `Conversation` draws
+                  // them after the last turn, where an Evolve run card also sits.
+                  // They keep their order: researches, the legacy graph that
+                  // predates them, and a list that could not be read. An empty
+                  // column would otherwise read as "nothing was ever started"
+                  // when the sidecar is down.
+                  ideaCards={idea.views.length ? <IdeaResearchCards onOpen={showIdeaResearch} views={idea.views} /> : null}
+                  ideaLegacy={legacy.graph ? (
+                    <LegacyIdeaCard
+                      graph={legacy.graph}
+                      onOpen={() => { setLegacyOpen(true); setIdeaResearchId(undefined); setEvolveRunId(undefined); setPanelGroup("task"); setWorkspaceOpen(true); }}
+                    />
+                  ) : null}
+                  ideaNotice={idea.unavailable || idea.error || legacy.error ? (
+                    <p className="idea-notice" role="alert">
+                      {idea.unavailable ? TEXT.ideaTree.unavailable : idea.error ?? legacy.error}
+                    </p>
+                  ) : null}
+                  // A design the client will not carry any further says why
+                  // above the searches: a stall with no card to carry the badge
+                  // has nothing else on screen to say the search never started.
+                  // Hidden while a turn runs, like the card's own stop badge.
+                  evolve={<>
+                    <EvolveStallNotice
+                      busy={state.running}
+                      notice={state.running ? undefined : autoContinue.notice}
+                      onSend={(text) => latestSend.current(text)}
+                    />
+                    {/* A search keeps running after the turn that started it, so
+                        its card is the last thing the conversation produced. It
+                        draws nothing for a session that has no searches. */}
+                    <EvolveRuns
+                      onOpen={showEvolveRun}
+                      onRetry={evolveRetryAllowed ? retryEvolve : undefined}
+                      runs={evolve.runs}
+                    />
+                  </>}
                   loading={state.loadingSession}
                   onDecidePermission={decidePermission}
+                  onOpenArtifactPanel={openArtifactPanel}
                   onOpenSubagent={openSubagentDetails}
+                  onPreviewArtifact={previewTurnArtifact}
+                  onPublishArtifact={writableAction(state.detail, actions.publishWorkspaceArtifact)}
                   onOpenTool={openToolDetails}
                   onBranch={isEvidenceSessionReadOnly(state.detail) || state.running ? undefined : messageId => setPackageRequest({ kind: "branch", sessionId: state.detail?.id, projectId: state.detail?.projectId, messageId })}
                   onReferenceClick={openReference}
+                  outputs={state.outputs}
                   pending={state.pendingMessage}
+                  reviews={state.reviews}
+                  reviewerActive={reviewerActive}
+                  onReview={() => void actions.reviewCheckpoint()}
                   replays={state.replays}
                   run={state.run}
                   workspaceFiles={state.panelFiles}
                 />
               </CheckpointRefusedProvider>
-              {isEvidenceSessionReadOnly(state.detail) ? null : <Composer {...composerProps} />}
+              {sessionReadOnly(state.detail) === "archived" ? (
+            <p className="session-archived-banner" role="status">{TEXT.errors.archivedBanner}</p>
+          ) : null}
+          {isEvidenceSessionReadOnly(state.detail) ? null : (
+            <Composer {...composerProps} key={landingKey(state)} />
+          )}
             </>
           )}
           <ResearchPackage client={client} request={packageRequest} projects={state.projects} detail={state.detail} onOpen={(id) => void actions.openSession(id)} onRefresh={actions.refreshSessions} />
@@ -1073,25 +1768,66 @@ export function App({ initialToken }: Props) {
           subagent={openSubagent}
           subagentLoading={subagentLoading && (openSubagent?.steps.length ?? 0) === 0}
           subagentStale={subagentStale}
-          task={evolveRun === undefined ? undefined : <EvolveDetail
-            client={client}
-            key={evolveRun.id}
-            onError={(message) => actions.toast(message, "error")}
-            onRunChanged={() => void refreshEvolve()}
-            run={evolveRun}
-          />}
+          task={legacyOpen && legacy.graph !== undefined
+            ? <LegacyIdeaTreePanel graph={legacy.graph} onClose={() => setLegacyOpen(false)} />
+            : ideaResearch !== undefined
+              ? <IdeaResearchPanel
+                client={client}
+                key={ideaResearch.research.id}
+                onClose={() => setIdeaResearchId(undefined)}
+                onResearchChanged={idea.apply}
+                researchId={ideaResearch.research.id}
+                sessionId={state.sessionId!}
+              />
+              : evolveRun === undefined ? undefined : <EvolveDetail
+                client={client}
+                key={evolveRun.id}
+                onError={(message) => actions.toast(message, "error")}
+                onRunChanged={() => void refreshEvolve()}
+                run={evolveRun}
+              />}
           tabs={state.tabs}
           tool={openTool}
         />
       </div>
+      {accountOpen && accountSession ? (
+        <AccountPage
+          account={accountSession}
+          onAccountChange={updateAccountSession}
+          onSignOut={signOut}
+          onToggleSidebar={expandSidebar}
+          sidebarOpen={taskSidebar}
+        />
+      ) : accountOpen ? (
+        // After signing out the account surface shows a grey avatar and the
+        // single way back in; the workspace behind it stays usable with a
+        // custom model.
+        <SignedOutAccount
+          onClose={() => setAccountOpen(false)}
+          pending={settlingAuth}
+          onBrowserSignIn={(ticket) => settleAuthTicket(ticket)}
+          onSignedIn={async (session, localToken) => {
+            // The panel is the account surface, so a settled sign-in swaps it
+            // for the details rather than stopping on a success summary or
+            // leaving for the workspace. authenticate() closes the panel on its
+            // ordinary path, so it is reopened on the details afterwards.
+            await authenticate(session, localToken);
+            setAccountOpen(true);
+          }}
+        />
+      ) : null}
 
       {settingsOpen ? (
         <SystemSettingsDialog
+          onTrySpecialist={trySpecialist}
           actions={actions}
           client={client}
           group={settingsGroup}
-          onClose={() => setSettingsOpen(false)}
-          onGroupChange={setSettingsGroup}
+          onClose={closeSettings}
+          onGroupChange={(next) => {
+            if (next === "skills") skillsVisited.current = true;
+            setSettingsGroup(next);
+          }}
           // 设置 is where a user looks when the interface is what they cannot
           // find, so the guide's one replay lives there. The dialog has to go
           // first: the cards point at the page behind it.
@@ -1099,6 +1835,7 @@ export function App({ initialToken }: Props) {
             setSettingsOpen(false);
             openGuide();
           }}
+          signedIn={accountSession !== undefined}
           state={state}
         />
       ) : null}
@@ -1134,9 +1871,24 @@ export function App({ initialToken }: Props) {
 
       {guideOpen ? <Guide onClose={closeGuide} onStep={guideStep} /> : null}
 
+      {ideaTreeOpen ? (
+        <IdeaTreeOverrideDialog
+          client={client}
+          onClose={pendingIdeaSend === undefined ? closeIdeaTree : cancelIdeaSend}
+          // Both paths seed the command token; neither sends. The settings row's
+          // confirm is also the write, so it needs a Session open.
+          onConfirm={pendingIdeaSend === undefined
+            ? (ideaTreeStart && state.detail?.id !== undefined ? seedIdeaTree : undefined)
+            : confirmIdeaSend}
+          sessionId={state.detail?.id}
+          seedsCommand={pendingIdeaSend === undefined && ideaTreeStart}
+        />
+      ) : null}
+
       {evolveCreate === undefined ? null : (
         <EvolveCreateDialog
-          archived={state.detail?.archivedAt !== undefined}
+          activeRun={evolve.runs.some((run) => isEvolveRunActive(run.status))}
+          archived={sessionReadOnly(state.detail) === "archived"}
           error={evolve.error}
           initialAlgorithm={evolveCreate.algorithm}
           initialCheckpointMode={evolveCreate.checkpointMode}
@@ -1147,6 +1899,7 @@ export function App({ initialToken }: Props) {
             ? (task, signal) => draftEvolveDirection(client, state.detail!.id, task, signal)
             : undefined}
           onInitialize={() => void evolve.initialize()}
+          onRefreshStatus={evolve.refreshStatus}
           onSend={(command, direction) => {
             closeEvolveCreate();
             // The flags become a token in the composer, the task the sentence
@@ -1155,7 +1908,13 @@ export function App({ initialToken }: Props) {
             // when the dialog closes: the design usually needs a sentence of
             // its own added after the task.
             const draft = splitEvolveCommand(command);
-            setSeededCommand({ command: draft.command, direction, nonce: Date.now(), text: draft.goal });
+            setSeededCommand({
+              command: draft.command,
+              direction,
+              nonce: Date.now(),
+              owner: landingKey(state),
+              text: draft.goal,
+            });
           }}
           running={state.running}
           status={evolve.status}
@@ -1171,7 +1930,11 @@ export function App({ initialToken }: Props) {
           <div className={`drop-card${canUpload ? "" : " is-blocked"}`}>
             <span className="drop-mark" aria-hidden="true">{canUpload ? "⬇" : "⊘"}</span>
             <strong className="drop-title">
-              {canUpload ? TEXT.upload.dropTitle : TEXT.upload.archived}
+              {canUpload
+                ? TEXT.upload.dropTitle
+                : state.detail?.archivedAt !== undefined
+                  ? TEXT.upload.archived
+                  : TEXT.upload.readOnly}
             </strong>
             {canUpload ? <span className="drop-body">{TEXT.upload.dropBody(attachLimit)}</span> : null}
           </div>

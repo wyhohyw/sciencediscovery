@@ -17,6 +17,7 @@ import type {
   ArtifactVersionProvenance,
   CreateSessionRequest,
   Project,
+  RuntimeSettingsDetails,
   ScientificArtifact,
   ScientificArtifactVersion,
   Session,
@@ -114,6 +115,13 @@ export function updateSession(
   });
 }
 
+/** The Session's own settings record: `overrides` is what it has pinned,
+ *  `sources` says which layer each field came from. The Idea Tree card reads
+ *  this so it opens on the values in force rather than on the global ones. */
+export function getSessionSettings(client: ApiClient, sessionId: string): Promise<RuntimeSettingsDetails> {
+  return client.request<RuntimeSettingsDetails>(`/api/sessions/${encodeURIComponent(sessionId)}/settings`);
+}
+
 /** The only place a run id is available after the fact: `POST /messages`
  *  never returns one. Ordered by `queueOrder`, so the last entry is the most
  *  recent run. */
@@ -188,6 +196,27 @@ export function listArtifactOutputs(
   );
 }
 
+/**
+ * Publish one existing workspace file as an Artifact.
+ *
+ * The model declares artifacts with `declare_artifact`, which a cancelled or
+ * failed run never reaches. The reader picks the file instead, and `runId` is
+ * the run whose notice listed it. The service resolves the version's `turnId`
+ * from the file's newest recorded producer when that names a Session run, and
+ * falls back to `runId` only when it does not; either way the version is what
+ * `artifact-outputs` lists.
+ */
+export function publishWorkspaceArtifact(
+  client: ApiClient,
+  sessionId: string,
+  input: { path: string; runId: string },
+): Promise<{ artifact: ScientificArtifact; version: ScientificArtifactVersion }> {
+  return client.request(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/artifacts`,
+    { body: JSON.stringify(input), method: "POST" },
+  );
+}
+
 /** Every version of one Artifact, oldest first. The artifact dialog's picker
  *  lists them newest first; a citation pins a version *number*, which this
  *  list turns into the version id the provenance and content routes read. */
@@ -253,6 +282,22 @@ export function deleteSession(client: ApiClient, sessionId: string): Promise<{ d
   return client.request<{ deleted: string }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
     body: JSON.stringify({ confirmationId: sessionId }),
     method: "DELETE",
+  });
+}
+
+/** Reversible: the Session stops appearing in 活跃 and becomes read-only. The
+ *  service answers with the Session as stored, which is what the row shows. */
+export function archiveSession(client: ApiClient, sessionId: string): Promise<Session> {
+  return client.request<Session>(`/api/sessions/${encodeURIComponent(sessionId)}/archive`, {
+    method: "POST",
+  });
+}
+
+/** The inverse of {@link archiveSession}; the service answers with the restored
+ *  Session so the row can move back into 活跃 without a second read. */
+export function restoreSession(client: ApiClient, sessionId: string): Promise<Session> {
+  return client.request<Session>(`/api/sessions/${encodeURIComponent(sessionId)}/restore`, {
+    method: "POST",
   });
 }
 

@@ -13,14 +13,16 @@
 // limitations under the License.
 
 
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile, stat, lstat, readdir, utimes } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, readFile, writeFile, stat, lstat, readdir, utimes, copyFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { RefStore, VersionStore, withWorkspaceMutation, type ObjectRef } from "@sciencediscovery/cas";
 import { researchPackagePlugin } from "@sciencediscovery/research-package/plugin";
 import { exportEvolveRuns, restoreEvolveRuns, MAX_RUNS } from "./evolution/package.js";
-import { createResearchPackageAsync, estimateResearchPackageBytes, jsonBytes, jsonByteLength, jsonDigest, sha256, type ExportInput, type ImportedResearchPackage, type ResearchPackageCounts, type ResearchPackageExportProfile } from "@sciencediscovery/research-package";
+import { RESEARCH_PACKAGE_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, appendJsonTextSample, estimateResearchPackageBytes, estimateResearchPackageDownloadBytes, jsonBytes, jsonByteLength, jsonDigest, researchPackageArchiveBytes, researchPackageArchiveParts, sha256, writeResearchPackage, type ExportInput, type ImportedResearchPackage, type ResearchPackageCounts, type ResearchPackageExportProfile, type ResearchPackagePayloadBytes } from "@sciencediscovery/research-package";
 import { contextBlocks, type TrajectoryDetail, type TrajectoryEntry } from "@sciencediscovery/trajectory";
 import type { MemoryGraphSnapshot } from "@sciencediscovery/memory";
 import type { ArtifactAnnotation, ArtifactOriginMeta, ArtifactReviewRun, ChatMessage, EnvironmentRevision, ResearchSnapshot, ReviewRun, ReviewerAuditTask, ReviewFeedback, ScientificArtifact, ScientificArtifactVersion, ScientificMemorySummary, Session, SessionRun, SessionRunEvent, WorkspaceFileProvenance } from "@sciencediscovery/schema";
@@ -36,13 +38,14 @@ type WorkspaceListing = Awaited<ReturnType<typeof listWorkspaceFiles>>;
 function isExecutionLedgerPath(path: string): boolean {
   return /[\\/]execution-runs[\\/][^\\/]+\.json$/u.test(path);
 }
-import { SessionStoreHttpError } from "./store.js";
+import { SessionStoreHttpError, artifactNameKey } from "./store.js";
+import { apiLog } from "./logging.js";
 import type { createPlatformServices } from "./bootstrap/platform.js";
 import { createContinuationOperations } from "./research-continuations.js";
 import { buildConversationBranch } from "./conversation-branches.js";
 import { verifyResearchCopy } from "./research-snapshot-integrity.js";
 import { filterTrajectoryIndex, readTrajectoryDetail } from "./research-trajectory-detail.js";
-import { ResearchExportPreviews } from "./research-export-previews.js";
+import { PREVIEW_EVIDENCE_MUTATED, ResearchExportPreviews } from "./research-export-previews.js";
 import { ResearchPackageExports, type ResearchPackageExportOptions } from "./research-package-exports.js";
 import { sessionTrajectory } from "./trajectory.js";
 import { emptyPackageTrajectory, importedTrajectoryAccess, remapPackageTrajectory, validatePackageTrajectory, writePackageTrajectory, type PackageTrajectory } from "./research-package-trajectory.js";
@@ -51,6 +54,13 @@ import { casHashes, versionRefs, remapRunEvent, remapRunStreamId, remapReference
 type Ports = Pick<ReturnType<typeof createPlatformServices>, "store" | "memoryGraphClient" | "memoryGraphEnabled" | "provenanceRecorder" | "evolutionStore" | "evolveCandidates">;
 type PreviewSizing = {
   objectSizes: Map<string, number>; additionalRecordBytes: number;
+  /**
+   * Sizes of objects the writer will add but whose address the preview cannot know
+   * without reading the payload — a workspace file the exporter copies and hashes
+   * while it writes. They are counted as objects, not as record bytes, so the
+   * estimate keeps matching the archive the same selection produces (#1216 review 4).
+   */
+  unpinnedObjectBytes: number[];
   hashes: Set<string>; refs: Map<string, ObjectRef>;
   jsonSizes: WeakMap<object, number>; casVisited: WeakSet<object>; refsVisited: WeakSet<object>;
   /**
@@ -64,6 +74,27 @@ type PreviewSizing = {
    */
   trajectorySizing?: Map<string, TrajectorySizingEntry[]>;
   /**
+   * Bounded JSON text sampled from the record bytes counted only in
+   * `additionalRecordBytes` — the trajectory details the preview measures but
+   * deliberately does not keep. The download estimate compresses it to learn how well
+   * the largest part of a trajectory export shrinks (#1347). It holds strings, never
+   * the details themselves, is shared by the profiles of one revision, and never
+   * exceeds `RECORD_SAMPLE_BYTES`.
+   */
+  recordSamples: RecordSample;
+  /**
+   * The name or media type seen for each object address. Classification happens once
+   * the selection is final: counting while the walk runs also counted objects a custom
+   * selection later dropped (and counted the same content twice), which made the
+   * displayed download larger than the archive itself (#1347 review).
+   */
+  payloadHints: Map<string, string>;
+  /**
+   * Object payload bytes split by how gzip treats them, filled from the objects the
+   * package really carries once the selection is final.
+   */
+  payloadBytes: ResearchPackagePayloadBytes;
+  /**
    * The complete workspace listing of each session, shared by the profiles of one
    * dialog request for as long as it is young (#1140 §7.8).
    *
@@ -75,6 +106,8 @@ type PreviewSizing = {
    * evidence revision moves.
    */
   workspaceListings?: PreviewWorkspaceListings;
+  /** Set when this preview's workspace reconcile actually wrote provenance. */
+  workspaceMutated?: boolean;
 };
 
 /**
@@ -90,18 +123,45 @@ type PreviewSizing = {
  */
 type PreviewWorkspaceListings = Map<string, Promise<WorkspaceListing>>;
 
-function previewWorkspaceListing(listings: PreviewWorkspaceListings, store: Ports["store"], sessionId: string): Promise<WorkspaceListing> {
+function previewWorkspaceListing(
+  listings: PreviewWorkspaceListings,
+  store: Ports["store"],
+  sessionId: string,
+  onMutation?: () => void,
+): Promise<WorkspaceListing> {
   const shared = listings.get(sessionId);
   if (shared) return shared;
-  const listing = listWorkspaceFiles(store, sessionId, true);
+  const listing = listWorkspaceFiles(store, sessionId, true, { onMutation });
   listings.set(sessionId, listing);
   void listing.catch(() => { if (listings.get(sessionId) === listing) listings.delete(sessionId); });
   return listing;
 }
 
+type RecordSample = { revision: string; bytes: number; text: string[] };
+/** Upper bound on the record JSON the download estimate may compress. */
+const RECORD_SAMPLE_BYTES = 256 * 1024;
+
 type TrajectorySizingEntry =
   | { unreadable: string }
   | { bytes: number; hashes: string[]; id: string; refs: Array<[string, ObjectRef]> };
+
+/** Extensions whose bytes gzip compresses like text. */
+const TEXT_PAYLOAD_PATH = /\.(?:md|markdown|txt|text|csv|tsv|json|jsonl|ndjson|ipynb|py|pyi|ts|tsx|js|jsx|mjs|cjs|html?|css|scss|sass|less|xml|ya?ml|toml|ini|cfg|conf|log|diff|patch|tex|bib|r|jl|m|mm|sh|bash|zsh|sql|svg)$/i;
+
+/**
+ * Whether a payload is expected to gzip well.
+ *
+ * The hint is a workspace path or an artifact media type. An empty hint counts as
+ * text: objects referenced from the JSON records are evidence such as code, stdout or
+ * a prompt far more often than an already-compressed blob, and treating them as opaque
+ * would inflate every such export.
+ */
+function payloadCompressesAsText(hint: string): boolean {
+  if (!hint) return true;
+  if (/^text\//i.test(hint)) return true;
+  if (/(?:json|xml|csv|tsv|yaml|yml|javascript|ecmascript|markdown)/i.test(hint)) return true;
+  return TEXT_PAYLOAD_PATH.test(hint);
+}
 
 export type ExportSessionRecord = PackageHistory & {
   session: Omit<Session, "settingsOverrides"> & { settingsOverrides?: undefined };
@@ -109,6 +169,8 @@ export type ExportSessionRecord = PackageHistory & {
   runs: SessionRun[];
   artifactAnnotations: ArtifactAnnotation[];
   runEvents?: Array<{ runId: string; streams: Array<{ streamId: string; events: SessionRunEvent[] }> }>;
+  /** Run-stream event count for profiles that do not materialise `runEvents`. */
+  runEventCount?: number;
   trajectory: PackageTrajectory;
   workspace: Array<{ path: string; objectPath: string; size?: number; modifiedAt?: string }>;
   workspaceProvenance: WorkspaceFileProvenance[];
@@ -116,6 +178,18 @@ export type ExportSessionRecord = PackageHistory & {
 };
 
 export type ExportArtifact = ScientificArtifact & { currentVersion: number; versions: Array<ScientificArtifactVersion & { objectPath?: string }> };
+
+/**
+ * Per-phase export timing. A regression in the export path used to be visible
+ * only as a slow dialog (#1365), so each stage reports its own milliseconds.
+ * Logging is best-effort: `apiLog` is a no-op facade until the service configures
+ * a logger.
+ */
+function packageStageLogger(base: Record<string, unknown>): (phase: string, started: number, fields?: Record<string, unknown>) => void {
+  return (phase, started, fields = {}) => apiLog.info("research-package.stage", {
+    ...base, phase, ms: Math.round((performance.now() - started) * 10) / 10, ...fields,
+  });
+}
 
 function idSet(values: Iterable<string>): Set<string> { return new Set(values); }
 
@@ -191,7 +265,9 @@ export function countExport(sessions: ExportSessionRecord[], artifacts: ExportAr
   return { sessions: sessions.length, messages: sum((row) => row.messages.length), artifacts: artifacts.length,
     artifactVersions: artifacts.reduce((total, row) => total + row.versions.length, 0), workspaceFiles: sum((row) => row.workspace.length),
     executionRuns: sum((row) => new Set([...(row.executionRuns ?? []).map((run) => run.id), ...(row.shellExecutions ?? []).map((run) => run.result?.executionId ?? run.id)]).size), runs: sum((row) => row.runs.length),
-    runEvents: sum((row) => (row.runEvents ?? []).reduce((total, run) => total + run.streams.reduce((count, stream) => count + stream.events.length, 0), 0)),
+    runEvents: sum((row) => row.runEvents
+      ? row.runEvents.reduce((total, run) => total + run.streams.reduce((count, stream) => count + stream.events.length, 0), 0)
+      : row.runEventCount ?? 0),
     trajectoryEvents: sum((row) => row.trajectory.index.entries.length + (row.trajectory.index.untimedEntries?.length ?? 0)),
     fileRevisions: sum((row) => row.workspaceProvenance.reduce((total, file) => total + file.revisions.length, 0)), memoryNodes: graph?.nodes.length ?? 0, memoryEdges: graph?.edges.length ?? 0 };
 }
@@ -333,6 +409,14 @@ export function packageRanEvolve(artifacts: Array<{ name?: unknown }> | undefine
     typeof artifact.name === "string" && artifact.name.startsWith("evolve/"));
 }
 
+/**
+ * What a restore receives: a parsed package, the file it arrived as, or its bytes.
+ *
+ * The file form is what a streamed upload produces (#1152 stage 2): the restore reads
+ * the objects from the unpacked directory and copies the archive instead of buffering it.
+ */
+export type ImportedPackageSource = { imported?: ImportedResearchPackage; packageFile?: string; bytes?: Buffer };
+
 export function createResearchSnapshots({ store, evolutionStore, evolveCandidates, memoryGraphClient, memoryGraphEnabled, provenanceRecorder }: Ports, sessionHasResearchHistory: (sessionId: string) => Promise<boolean>) {
   const researchPackageProvider = researchPackagePlugin.create().contribution.provider;
   const previewDependencies = new Map<string, Set<string>>();
@@ -380,24 +464,72 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
       shells: sessions.map((session) => store.shellExecutions.revisionSnapshot(session.id)), environments: store.listEnvironmentRevisions(),
       memory: [memoryGraphEnabled(), memoryGraphClient.snapshotRevision(sessions.map((session) => session.id))] });
   };
-  const buildResearchPackageInput = async (projectId: string, sessionId?: string, level: "necessary" | "complete" = "necessary", selectedFiles?: Set<string>, cohort?: Set<string>, preview?: PreviewSizing, includeFullTrajectory = true, includeFullMemoryGraph = true, signal: AbortSignal = new AbortController().signal): Promise<ExportInput> => {
+  // A corrupt copy is not a missing one. The export reports absent objects as
+  // omissions so a package is still produced, but an object that is present and does
+  // not hash to its address means this installation's evidence is damaged — silently
+  // dropping it would hand back a package that looks complete (#1216 review 4).
+  const isIntegrityFailure = (error: unknown) => error instanceof Error && error.message === "CAS integrity failure";
+  // Reported as a conflict, not a server fault: the request is well formed, the stored
+  // evidence under it is not, and the client should say so instead of retrying blindly.
+  const integrityRefusal = () => new SessionStoreHttpError(
+    "证据包中有对象与其地址不符（CAS integrity failure），导出已中止；请修复存储后重试。", 409);
+
+  const buildResearchPackageInput = async (projectId: string, sessionId?: string, level: "necessary" | "complete" = "necessary", selectedFiles?: Set<string>, cohort?: Set<string>, preview?: PreviewSizing, includeFullTrajectory = true, includeFullMemoryGraph = true, signal: AbortSignal = new AbortController().signal, options: { streamObjects?: boolean } = {}): Promise<ExportInput> => {
     signal.throwIfAborted();
     const previewObjectSizes = preview?.objectSizes;
+    const stage = packageStageLogger({ projectId, sessionId, level, mode: previewObjectSizes ? "preview" : "export" });
+    const preflightStarted = performance.now();
     const project = store.getProject(projectId);
     if (!project) throw new SessionStoreHttpError("Project not found", 404);
     const availableSessions = store.researchSessions(projectId);
     const sessions = availableSessions.filter((item) => cohort ? cohort.has(item.id) : (!item.researchSnapshot || item.researchSnapshot.state === "ready") && (!sessionId || item.id === sessionId));
     if (sessionId && !sessions.length) throw new SessionStoreHttpError("Session not found", 404);
-    const objects = new Map<string, { path: string; bytes: Uint8Array; kind: "artifact" | "evidence" | "log" | "other" }>();
+    const objects = new Map<string, import("@sciencediscovery/research-package").PackageObject | import("@sciencediscovery/research-package").PackageObjectStream>();
     const omissions: string[] = [];
+    // A background export streams from the source instead of holding every object:
+    // the CAS and the workspace file are read once to name the object and again while
+    // the archive is written, so the payload never accumulates in memory.
+    const streamObjects = options.streamObjects === true;
     const addObject = async (bytes: Uint8Array, kind: "artifact" | "evidence" | "log" | "other") => {
       const path = sha256(bytes);
       if (!objects.has(path)) objects.set(path, { path, bytes, kind });
       return path;
     };
-    const addPreviewObject = (path: string, size: number, kind: "artifact" | "evidence" | "log") => {
+    const addObjectSource = async (hash: string, kind: "artifact" | "evidence" | "log" | "other") => {
+      // Dedupe before anything else: a reference already in the inventory must not be
+      // probed again (#1216 F1).
+      if (objects.has(hash)) return hash;
+      // A lazy source has no read to fail in: check the address now, or the miss would
+      // surface inside the writer and fail the whole export instead of becoming an
+      // omission like the resident path (#1211 F7). The probe is presence only — the
+      // writer streams these bytes anyway, so reading them here would put the largest
+      // object of the export in memory for an answer nothing uses (#1216 F1).
+      try {
+        if (!(await provenanceRecorder.cas.exists(hash))) throw Object.assign(new Error("CAS object not found"), { code: "ENOENT" });
+      } catch {
+        signal.throwIfAborted();
+        omissions.push(`cas:${hash}:unavailable source object`);
+        return undefined;
+      }
+      objects.set(hash, { path: hash, open: () => provenanceRecorder.cas.stream(hash), kind });
+      return hash;
+    };
+    const addFileSource = async (absolutePath: string, kind: "artifact" | "evidence" | "log" | "other") => {
+      const digest = createHash("sha256");
+      for await (const chunk of createReadStream(absolutePath)) digest.update(chunk as Buffer);
+      const path = digest.digest("hex");
+      if (!objects.has(path)) objects.set(path, { path, open: () => createReadStream(absolutePath) as AsyncIterable<Uint8Array>, kind });
+      return path;
+    };
+    const addPreviewObject = (path: string, size: number, kind: "artifact" | "evidence" | "log", hint = "") => {
       previewObjectSizes!.set(path, size);
       objects.set(path, { path, bytes: new Uint8Array(), kind });
+      // Keep the most telling name/media type seen for this address; the selection is
+      // not final yet, so the classification itself waits for the retained set.
+      if (hint) {
+        const previous = preview!.payloadHints.get(path);
+        if (!previous || (!payloadCompressesAsText(hint) && payloadCompressesAsText(previous))) preview!.payloadHints.set(path, hint);
+      }
       return path;
     };
     const scopedSessionIds = new Set(sessions.map((session) => session.id));
@@ -452,6 +584,7 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
       }
       return [{ ...artifact, currentVersion: Math.max(...versions.map((version) => version.version)), versions }];
     });
+    stage("enumerate", preflightStarted, { sessions: sessions.length, artifacts: artifacts.length });
     const sessionRecords: ExportSessionRecord[] = [];
     const trajectoryViews = new Map<string, Awaited<ReturnType<typeof sessionTrajectory>>>();
     const hydrateTrajectory = async (record: ExportSessionRecord, entries: TrajectoryEntry[], summarize = false) => {
@@ -510,6 +643,11 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
             preview.additionalRecordBytes += bytes + (counted++ ? 1 : 0);
             for (const hash of hashes) preview.hashes.add(hash);
             for (const [key, ref] of refs) preview.refs.set(key, ref);
+            // Bounded JSON text of what these bytes look like, so the download estimate
+            // can measure their gzip ratio instead of assuming it (#1347). Only the
+            // text is kept — never the detail object — so the sample cannot retain a
+            // trajectory in memory and cannot grow past the budget.
+            appendJsonTextSample(preview.recordSamples, kept, RECORD_SAMPLE_BYTES);
             measured.push({ bytes, hashes, id: entry.id, refs });
             if (counted % 32 === 0) await setImmediate();
           } else details.push(detail);
@@ -524,12 +662,14 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
       }
       return { ...record.trajectory, index: filterTrajectoryIndex(record.trajectory.index, retained), details };
     };
+    const recordsStarted = performance.now();
+    let trajectoryMs = 0;
     for (const session of sessions) {
       signal.throwIfAborted();
       const messages = await store.readMessages(session.id);
       const runs = await store.listSessionRuns(session.id);
       const workspaceFiles = await (preview?.workspaceListings
-        ? previewWorkspaceListing(preview.workspaceListings, store, session.id)
+        ? previewWorkspaceListing(preview.workspaceListings, store, session.id, () => { if (preview) preview.workspaceMutated = true; })
         : listWorkspaceFiles(store, session.id, true));
       const workspace = [];
       const workspaceProvenance = [];
@@ -537,11 +677,20 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         const provenance = store.getWorkspaceFileProvenance(session.id, file.path);
         if (provenance) workspaceProvenance.push(provenance);
         // A size preview needs metadata, not every workspace payload or its checksum.
-        // Unknown hashes get a preview-only identity. For a real export the payload bytes
-        // are read after the retained files are known, so a deselected file is never read.
-        const objectPath = previewObjectSizes
-          ? addPreviewObject(provenance?.currentRevision.contentHash ?? sha256(Buffer.from(JSON.stringify([session.id, file.path, file.modifiedAt, file.size]))), file.size, "evidence")
-          : "";
+        // When the file has a provenance revision the address is already known, so the
+        // preview can name the object the writer will emit. A file with no revision has
+        // no address yet — the exporter hashes it as it copies — so it contributes its
+        // size without inventing an identity: a preview that names an address no export
+        // can write counts an entry the archive never carries (#1216 review 4).
+        const revision = provenance?.currentRevision;
+        const known = revision?.contentHash;
+        let objectPath = "";
+        if (previewObjectSizes) {
+          if (known) {
+            addPreviewObject(known, file.size, "evidence", file.path);
+            objectPath = known;
+          } else preview!.unpinnedObjectBytes.push(file.size);
+        }
         workspace.push({ ...file, objectPath });
       }
       const validations = {
@@ -551,24 +700,48 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         reviewFeedback: await store.listReviewFeedback(session.id),
       };
       const history = await exportHistory(store, session.id);
-      const runEvents = await Promise.all(runs.map(async (run) => ({ runId: run.id, streams: await store.exportRunStreams(session.id, run.id) })));
+      // `necessary` discards the streams at selection time and only needs their
+      // count for the receipt. Materialising every event first made a 189 KB
+      // package pay for the full run history twice (#1365); complete keeps them.
+      const runEvents = level === "complete"
+        ? await Promise.all(runs.map(async (run) => ({ runId: run.id, streams: await store.exportRunStreams(session.id, run.id) })))
+        : undefined;
+      const trajectoryStarted = performance.now();
       const view = await sessionTrajectory(store, session.id, signal);
+      trajectoryMs += performance.now() - trajectoryStarted;
+      // The necessary receipt needs the count the discarded streams would have
+      // had. The trajectory walk already read every stream, so reuse its counts;
+      // only streams it did not open — an archived Run, or an orphaned tool
+      // stream — need the lightweight counter. This keeps the count identical to
+      // what `complete` materialises without parsing those events.
+      const runEventCount = level === "complete" ? undefined : (await Promise.all(runs.map(async (run) => {
+        const seen = view.visitedStreams.get(run.id);
+        return (view.eventCounts.get(run.id) ?? 0) + await store.countRunStreamEvents(session.id, run.id, seen);
+      }))).reduce((total, count) => total + count, 0);
+      stage("trajectory", trajectoryStarted, { sessionId: session.id, runs: runs.length,
+        events: runEvents ? runEvents.reduce((total, run) => total + run.streams.reduce((count, stream) => count + stream.events.length, 0), 0) : runEventCount });
       trajectoryViews.set(session.id, view);
       const trajectory: PackageTrajectory = { index: view.index, details: [], runIds: runs.map((run) => run.id) };
       sessionRecords.push({
         ...history, session: { ...session, settingsOverrides: undefined }, messages, runs,
         artifactAnnotations: store.listArtifactAnnotations(session.id),
-        ...(runEvents ? { runEvents } : {}), trajectory, workspace, workspaceProvenance, validations,
+        ...(runEvents ? { runEvents } : {}), ...(runEventCount !== undefined ? { runEventCount } : {}), trajectory, workspace, workspaceProvenance, validations,
       });
     }
+    stage("records", recordsStarted, { sessions: sessions.length, trajectoryMs: Math.round(trajectoryMs * 10) / 10 });
     const artifactObjectPaths = new Map<string, string>();
     for (const artifact of artifacts) {
       for (const version of artifact.versions) {
         try {
-          artifactObjectPaths.set(version.id, previewObjectSizes
-            ? addPreviewObject(version.content.hash, version.content.size, "artifact")
-            : await addObject(await provenanceRecorder.cas.read(version.content.hash), "artifact"));
+          const artifactPath = previewObjectSizes
+            ? addPreviewObject(version.content.hash, version.content.size, "artifact", version.mediaType)
+            : streamObjects ? await addObjectSource(version.content.hash, "artifact")
+              : await addObject(await provenanceRecorder.cas.read(version.content.hash), "artifact");
+          // A missing lazy source already recorded its omission; the version then keeps
+          // no objectPath rather than pointing at an address the package will not carry.
+          if (artifactPath) artifactObjectPaths.set(version.id, artifactPath);
         } catch (error) {
+          if (isIntegrityFailure(error)) throw integrityRefusal();
           omissions.push(`artifact:${version.id}:${error instanceof Error ? error.message : "unreadable"}`);
         }
       }
@@ -610,7 +783,7 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         for (const candidate of listed) {
           const bytes = Buffer.from(candidate.source, "utf8");
           const objectPath = previewObjectSizes
-            ? addPreviewObject(sha256(bytes), bytes.byteLength, "log")
+            ? addPreviewObject(sha256(bytes), bytes.byteLength, "log", "text/plain")
             : await addObject(bytes, "log");
           evolveCandidateSources.push({ hash: candidate.hash, objectPath, runId: run.id });
         }
@@ -683,7 +856,10 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
       trajectory.index.untimedEntries = trajectory.index.untimedEntries?.filter((entry) => agentIds.has(entry.agentId));
       trajectory.index.historicalEntries = trajectory.index.untimedEntries;
       trajectory.details = trajectory.details.filter((detail) => agentIds.has(detail.entry.agentId));
-      selectedSessionRecords.push({ ...record, ...history, runs, workspace: selectedWorkspace.workspace, workspaceProvenance, validations, runEvents: [], trajectory });
+      // The count is a builder-side measurement, not package content: never let it
+      // change records.json or the package checksum.
+      const { runEventCount: _runEventCount, ...exportedRecord } = record;
+      selectedSessionRecords.push({ ...exportedRecord, ...history, runs, workspace: selectedWorkspace.workspace, workspaceProvenance, validations, runEvents: [], trajectory });
     }
     // Read retained workspace payload bytes only after selection: a deselected
     // file is never read or hashed, and each retained file is read exactly once.
@@ -692,15 +868,19 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         const retained: typeof record.workspace = [];
         for (const file of record.workspace) {
           try {
-            file.objectPath = await addObject(await readFile(resolveWorkspaceFile(store.workspacePath(record.session.id), file.path)), "evidence");
+            const absolute = resolveWorkspaceFile(store.workspacePath(record.session.id), file.path);
+            file.objectPath = streamObjects ? await addFileSource(absolute, "evidence")
+              : await addObject(await readFile(absolute), "evidence");
             retained.push(file);
           } catch (error) {
+            if (isIntegrityFailure(error)) throw integrityRefusal();
             omissions.push(`workspace:${record.session.id}:${file.path}:${error instanceof Error ? error.message : "unreadable"}`);
           }
         }
         record.workspace = retained;
       }
     }
+    const summarizeStarted = performance.now();
     const filteredMemoryGraph = level === "complete" ? availableMemoryGraph : filterMemoryGraph(availableMemoryGraph, selectedArtifacts, new Set(selectedSessionRecords.flatMap((record) => (record.executionRuns ?? []).map((run) => run.id))));
     const packageMemoryGraph = level === "complete" && !includeFullMemoryGraph ? undefined : filteredMemoryGraph;
     const memoryGraphSummary = packageMemoryGraph ? undefined : summarizeScientificMemory(filteredMemoryGraph) ?? inheritedMemorySummary;
@@ -722,19 +902,42 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
     if (level === "necessary") omissions.push("必要导出保留当前结果及依赖证据；不包含完整历史版本、思考分片和原始事件流。直接溯源引用的执行代码和日志保留原文，其余历史执行默认不带。继续研究仅复制本包已有内容。");
     const usedEnvironments = new Set(selectedSessionRecords.flatMap((record) => [...(record.executionRuns ?? []), ...(record.shellExecutions ?? []).flatMap((row) => row.result ? [row.result] : [])].flatMap((run) => run.environmentRevisionId ? [run.environmentRevisionId] : [])));
     const environmentRevisions = store.listEnvironmentRevisions().filter((revision) => usedEnvironments.has(revision.id));
-    const needed = new Set([...selectedSessionRecords.flatMap((record) => record.workspace.map((file) => file.objectPath)), ...selectedArtifacts.flatMap((artifact) => artifact.versions.flatMap((version) => version.objectPath ? [version.objectPath] : [])), ...evolveCandidateSources.map((source) => source.objectPath), ...casHashes({ sessionRecords: selectedSessionRecords, environmentRevisions, memoryGraph: packageMemoryGraph }), ...(preview?.hashes ?? [])]);
+    stage("summarize", summarizeStarted, { includedEvents: included.runEvents, omittedEvents: omitted.runEvents, environmentRevisions: environmentRevisions.length });
+    const sizingStarted = performance.now();
+    // A workspace file whose current revision has no `contentHash` has no address in a
+    // preview: its bytes are already booked in `unpinnedObjectBytes`, and the export
+    // hashes it while it copies, so the package does carry it. An empty address must
+    // never reach the CAS work set — looking `""` up throws and would report
+    // `cas::unavailable source object`, a loss the package does not have (#1543).
+    const needed = new Set([
+      ...selectedSessionRecords.flatMap((record) => record.workspace.flatMap((file) => file.objectPath ? [file.objectPath] : [])),
+      ...selectedArtifacts.flatMap((artifact) => artifact.versions.flatMap((version) => version.objectPath ? [version.objectPath] : [])),
+      ...evolveCandidateSources.flatMap((source) => source.objectPath ? [source.objectPath] : []),
+      ...casHashes({ sessionRecords: selectedSessionRecords, environmentRevisions, memoryGraph: packageMemoryGraph }),
+      ...(preview?.hashes ?? []),
+    ]);
     for (const hash of objects.keys()) if (!needed.has(hash)) objects.delete(hash);
     for (const hash of needed) {
       signal.throwIfAborted();
       if (objects.has(hash)) continue;
       try {
         if (previewObjectSizes) {
-          let size = 0;
-          for await (const chunk of provenanceRecorder.cas.stream(hash)) { signal.throwIfAborted(); size += chunk.byteLength; }
+          // A preview needs the length, not the payload: `stream()` hashes the
+          // whole object before its first byte and hashes it again while copying
+          // (#1365). The writer still verifies every object it copies.
+          // `undefined` means missing or layouts disagree; a verified read answers
+          // the latter with the same intact copy the writer would choose.
+          const storedSize = await provenanceRecorder.cas.storedSize(hash);
+          const size = storedSize ?? (await provenanceRecorder.cas.read(hash)).byteLength;
           addPreviewObject(hash, size, "log");
-        } else await addObject(await provenanceRecorder.cas.read(hash), "log");
+        } else if (streamObjects) await addObjectSource(hash, "log");
+        else await addObject(await provenanceRecorder.cas.read(hash), "log");
       }
-      catch { signal.throwIfAborted(); omissions.push(`cas:${hash}:unavailable source object`); }
+      catch (error) {
+        if (isIntegrityFailure(error)) throw integrityRefusal();
+        signal.throwIfAborted();
+        omissions.push(`cas:${hash}:unavailable source object`);
+      }
     }
     const versions = new VersionStore(store.dataDir);
     const versionObjects = new Map<string, ReturnType<typeof versionRefs>[number]>();
@@ -752,16 +955,50 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         if (previewObjectSizes && !ref.mediaType.includes("json")) {
           const size = await versions.storedSize(ref);
           if (size === undefined) throw new Error("version object is not stored");
-          addPreviewObject(ref.digest.slice(7), size, "log");
+          addPreviewObject(ref.digest.slice(7), size, "log", ref.mediaType);
           continue;
         }
+        // Version objects are still read whole here: making them lazy changes which
+        // objects a package carries, and the preview/actual parity case rejects the
+        // naive version (#1216 F2, tracked separately).
         const bytes = await versions.read(ref);
-        if (previewObjectSizes) addPreviewObject(ref.digest.slice(7), bytes.byteLength, "log");
+        if (previewObjectSizes) addPreviewObject(ref.digest.slice(7), bytes.byteLength, "log", ref.mediaType);
         else await addObject(bytes, "log");
         if (ref.mediaType.includes("json")) {
           try { pending.push(...versionRefs(JSON.parse(bytes.toString("utf8")))); } catch { /* Opaque evidence remains byte-exact. */ }
         }
-      } catch { signal.throwIfAborted(); omissions.push(`version:${key}:unavailable source object`); }
+      } catch (error) {
+        if (isIntegrityFailure(error)) throw integrityRefusal();
+        signal.throwIfAborted();
+        omissions.push(`version:${key}:unavailable source object`);
+      }
+    }
+    stage("cas-sizing", sizingStarted, { objects: objects.size,
+      ...(previewObjectSizes ? { bytes: [...previewObjectSizes.values()].reduce((total, size) => total + size, 0) } : {}) });
+    // Classify object payload only now that the selection is final: `objects` holds the
+    // addresses the package really carries (a custom selection dropped the rest, and
+    // duplicate addresses collapse to one entry), and the retained workspace entries
+    // hold the files that had no address yet. Counting while the walk ran described
+    // payload the tar did not contain and turned the displayed download larger than the
+    // archive itself (#1347 review). This runs after main's new `cas-sizing` stage so
+    // that stage keeps measuring the object walk alone.
+    if (preview) {
+      const payload: ResearchPackagePayloadBytes = { text: 0, opaque: 0 };
+      const classify = (size: number, hint: string) => {
+        if (payloadCompressesAsText(hint)) payload.text += size;
+        else payload.opaque += size;
+      };
+      for (const [path, size] of preview.objectSizes) {
+        if (!objects.has(path)) continue;
+        classify(size, preview.payloadHints.get(path) ?? "");
+      }
+      for (const record of selectedSessionRecords) for (const file of record.workspace) {
+        // An address-less workspace file is a payload entry of its own; the addressed
+        // ones were counted above from `objects`.
+        if (file.objectPath) continue;
+        classify(file.size ?? 0, file.path);
+      }
+      preview.payloadBytes = payload;
     }
     return {
       source: { projectId, title: project.name, sessionIds: sessions.map((item) => item.id) },
@@ -797,6 +1034,17 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
     trajectorySizing.set("current", { revision, bySession });
     return bySession;
   };
+  // One bounded sample of the record bytes no profile keeps, shared per revision (see
+  // `RecordSample`). Replacing it drops the previous revision's sample.
+  const recordSample = new Map<string, RecordSample>();
+  const recordSampleFor = (revision: string): RecordSample => {
+    const current = recordSample.get("current");
+    if (current && current.revision === revision) return current;
+    const next: RecordSample = { revision, bytes: 0, text: [] };
+    recordSample.clear();
+    recordSample.set("current", next);
+    return next;
+  };
   const exportPreviews = new ResearchExportPreviews(previewRevision, async ({ projectId, sessionId, level, selectedFiles, includeFullTrajectory, includeFullMemoryGraph }, revision, signal, scope) => {
       // `defaults()` owns this map for its five profiles (#1140 §7.8). Keying it on the
       // revision was wrong: the first profile's reconcile writes the very provenance
@@ -804,19 +1052,36 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
       // dropped the listing for every profile after it. A standalone preview gets a
       // throwaway map, which is the same behaviour as before the sharing existed.
       const workspaceListings = (scope ?? new Map()) as PreviewWorkspaceListings;
-      const preview: PreviewSizing = { objectSizes: new Map(), additionalRecordBytes: 0, hashes: new Set(), refs: new Map(),
-        jsonSizes: new WeakMap(), casVisited: new WeakSet(), refsVisited: new WeakSet(),
+      const preview: PreviewSizing = { objectSizes: new Map(), additionalRecordBytes: 0, unpinnedObjectBytes: [], hashes: new Set(), refs: new Map(),
+        jsonSizes: new WeakMap(), casVisited: new WeakSet(), refsVisited: new WeakSet(), recordSamples: recordSampleFor(revision),
+        payloadHints: new Map(), payloadBytes: { text: 0, opaque: 0 },
         trajectorySizing: includeFullTrajectory ? trajectorySizingFor(revision) : undefined,
         workspaceListings };
       const input = await buildResearchPackageInput(projectId, sessionId, level, selectedFiles, undefined, preview, includeFullTrajectory, includeFullMemoryGraph, signal);
+      // Tell the preview cache whether this build moved the evidence it keyed on.
+      // Without this the request would walk the tree again on every profile just
+      // to discover its own reconcile write (#1365).
+      if (preview.workspaceMutated) scope?.set(PREVIEW_EVIDENCE_MUTATED, true);
       const records = input.records as { sessions?: Array<{ session: { id: string }; workspace?: Array<{ path: string }> }> };
       if (sessionId && level === "necessary" && !selectedFiles) {
         previewDependencies.set(sessionId, new Set(records.sessions?.map((record) => record.session.id)));
         if (previewDependencies.size > 192) previewDependencies.delete(previewDependencies.keys().next().value!);
       }
       const selectedPaths = new Set(records.sessions?.find((record) => record.session.id === sessionId)?.workspace?.map((file) => file.path));
+      const archive = researchPackageArchiveParts(input, preview.objectSizes, preview.additionalRecordBytes, preview.unpinnedObjectBytes);
       return {
-        revision, estimatedBytes: estimateResearchPackageBytes(input, preview.objectSizes, preview.additionalRecordBytes), estimateKind: "uncompressed" as const,
+        revision, estimatedBytes: estimateResearchPackageBytes(input, preview.objectSizes, preview.additionalRecordBytes, preview.unpinnedObjectBytes), estimateKind: "uncompressed" as const,
+        // The cap and the exact tar size the export would be refused on. Both are
+        // additive: a client that ignores them keeps the old behaviour, and a client
+        // that uses them gates on the quantity the exporter itself checks rather than
+        // on the approximation above (they differ by a few percent either way).
+        maxBytes: RESEARCH_PACKAGE_MAX_BYTES,
+        archiveBytes: archive.archiveBytes,
+        // What the dialog presents as the download: the `.sdresearch` the user saves
+        // is this tar through gzip (#1347). It costs one bounded 256 KiB gzip of the
+        // records sample plus arithmetic, so previewing a multi-GB Session never builds
+        // or compresses its archive. `maxBytes` above keeps describing the tar.
+        downloadBytes: estimateResearchPackageDownloadBytes(archive, input.records, preview.recordSamples.text, preview.payloadBytes),
         files: sessionId ? (await (preview.workspaceListings
           ? previewWorkspaceListing(preview.workspaceListings, store, sessionId)
           : listWorkspaceFiles(store, sessionId, true))).map((file) => ({ ...file, selected: selectedPaths.has(file.path) })) : [],
@@ -826,14 +1091,19 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
     .some((run) => run.status === "queued" || run.status === "running" || run.status === "blocked"));
   const previewResearchPackage = (projectId: string, sessionId: string | undefined, level: "necessary" | "complete", selectedFiles?: Set<string>, includeFullTrajectory = true, includeFullMemoryGraph = true) =>
     exportPreviews.get({ projectId, sessionId, level, selectedFiles, includeFullTrajectory, includeFullMemoryGraph });
-  const packageExports = new ResearchPackageExports(resolve(store.dataDir, "research-package-exports"), previewRevision, async (options: ResearchPackageExportOptions) => {
+  const packageExports = new ResearchPackageExports(resolve(store.dataDir, "research-package-exports"), previewRevision, async (options: ResearchPackageExportOptions, destination) => {
     const input = await buildResearchPackageInput(options.projectId, options.sessionId, options.level,
       options.selectedFiles ? new Set(options.selectedFiles) : undefined, undefined, undefined,
-      options.includeFullTrajectory, options.includeFullMemoryGraph);
-    return (await createResearchPackageAsync(input)).bytes;
+      options.includeFullTrajectory, options.includeFullMemoryGraph, undefined, { streamObjects: true });
+    // An acknowledged over-cap export may use the safe ceiling; nothing beyond it.
+    // Streaming writes tar → gzip → the task's file, so neither whole archive buffer
+    // is ever resident (#1152 stage 2).
+    await writeResearchPackage(input, destination,
+      options.allowOverCap ? RESEARCH_PACKAGE_MAX_MAX_BYTES : RESEARCH_PACKAGE_MAX_BYTES);
   });
 
-  const restorePackage = async (projectId: string, sessionId: string | undefined, bytes: Buffer, options: { operationId: string; sourceSessionId?: string; sourceMessageId?: string; imported?: ImportedResearchPackage }) => {
+  const restorePackage = async (projectId: string, sessionId: string | undefined, source: Buffer | ImportedPackageSource, options: { operationId: string; sourceSessionId?: string; sourceMessageId?: string }) => {
+    const pkg: ImportedPackageSource = Buffer.isBuffer(source) ? { bytes: source } : source;
     const operationId = options.operationId;
     const role = options.sourceSessionId ? "research_copy" as const : "imported_snapshot" as const;
     const restoredSessionIds: string[] = [];
@@ -848,7 +1118,28 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
           throw new SessionStoreHttpError("Session not found", 404);
         }
         if (sessionId) store.assertSessionWritable(sessionId);
-        const imported = options.imported ?? researchPackageProvider.importReadOnly(bytes);
+        const imported = pkg.imported ?? researchPackageProvider.importReadOnly(pkg.bytes ?? await readFile(pkg.packageFile!));
+        // A package from a case-insensitive source can legitimately carry two
+        // Artifacts whose names differ only by case. Restoring both would alias
+        // one physical workspace path, and discovering that in the middle of the
+        // artifact pass would leave a partial catalog. Refuse the package before
+        // any Session or Artifact is written.
+        const packageArtifacts = (imported.records as { artifacts?: Array<{ id?: string; name?: string; logicalName?: string }> }).artifacts ?? [];
+        const packageNames = new Map<string, { id?: string; name: string }>();
+        for (const artifact of packageArtifacts) {
+          const name = (artifact.logicalName || artifact.name || "").trim();
+          if (!name) continue;
+          const key = artifactNameKey(name);
+          const prior = packageNames.get(key);
+          if (prior && prior.name !== name) {
+            throw new SessionStoreHttpError(
+              `ARTIFACT_NAME_COLLISION: the package carries two Artifact names, ${JSON.stringify(prior.name)} (${prior.id ?? "unknown id"}) and ${JSON.stringify(name)} (${artifact.id ?? "unknown id"}), that differ only by case. They would resolve to one workspace path, so the package cannot be restored as-is.`,
+              409,
+              "ARTIFACT_NAME_COLLISION",
+            );
+          }
+          if (!prior) packageNames.set(key, { id: artifact.id, name });
+        }
         snapshot = { operationId, role, state: "importing", createdAt, sessionIds: restoredSessionIds,
           packageChecksum: imported.receipt.packageChecksum, sourceSnapshotSessionId: options.sourceSessionId,
           exportLevel: imported.manifest.exportProfile?.level,
@@ -898,13 +1189,14 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
         await writeFile(resolve(root, "README.md"), imported.readme, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "EEXIST") throw error;
         });
-        const importedObjects = [...imported.objects];
-        for (let offset = 0; offset < importedObjects.length; offset += 16) {
-          await Promise.all(importedObjects.slice(offset, offset + 16).map(async ([hash, object]) => {
-            await writeFile(resolve(root, "objects", hash), object, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "EEXIST") throw error;
-            });
-          }));
+        // One object at a time: the map can be directory-backed, where a spread would
+        // read every object into memory before the first write (#1200 review 1).
+        for (const hash of imported.objects.keys()) {
+          const object = imported.objects.get(hash);
+          if (!object) continue;
+          await writeFile(resolve(root, "objects", hash), object, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          });
         }
         const receipt = {
           ...imported.receipt,
@@ -970,15 +1262,48 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
           ids.id(artifact.id);
           for (const version of artifact.versions ?? []) ids.id(version.id);
         }
-        // CAS addresses are content identities and remain stable across imports.
-        const casObjects = [...imported.objects.values()];
-        for (let offset = 0; offset < casObjects.length; offset += 16) {
-          await Promise.all(casObjects.slice(offset, offset + 16).map((object) => provenanceRecorder.cas.put(Buffer.from(object))));
+        // #1300: numbers are restored verbatim, so a package that gives one
+        // Artifact the same number twice would put two versions of it under one
+        // label and the by-number lookup would serve the wrong one. An unusable
+        // number is refused too: the restore skips it and the version keeps its
+        // provisional one, which then collides with a package number just as
+        // badly. Reject both before anything is created, so a refused import
+        // leaves no partial catalog behind.
+        for (const artifact of records.artifacts ?? []) {
+          const numbers = (artifact.versions ?? []).map((version) => version.version);
+          if (numbers.some((number) => !Number.isSafeInteger(number) || number <= 0))
+            throw new SessionStoreHttpError("ARTIFACT_VERSION_INVALID: the package carries a version number that is not a positive integer", 400);
+          if (new Set(numbers).size !== numbers.length)
+            throw new SessionStoreHttpError("ARTIFACT_VERSION_DUPLICATE: the package repeats a version number for one Artifact", 400);
+        }
+        // CAS addresses are content identities and remain stable across imports. Put one
+        // object at a time: a directory-backed map would materialise the whole package.
+        for (const hash of imported.objects.keys()) {
+          const object = imported.objects.get(hash);
+          // Hand the buffer over as it is: a directory-backed object is already a Buffer,
+          // and copying it would double the peak for this object (#1200 review 2, optional).
+          if (object) await provenanceRecorder.cas.put(Buffer.isBuffer(object) ? object : Buffer.from(object));
         }
         const versions = new VersionStore(store.dataDir);
+        // `records.versionObjects` still names every version the session's records
+        // refer to, including the ones the exporter could not read: one real package
+        // carries 271 of those in `manifest.omissions` and the same 271 refs here, and
+        // none of their objects is in the archive (#1520). Skipping them is what the
+        // omission already promised; the line below is only for a package that is
+        // silent about a missing object, so the receipt never reports the same version
+        // twice.
+        const declaredOmissions = new Set(omissions);
         for (const ref of records.versionObjects ?? []) {
           const object = imported.objects.get(ref.digest.slice(7));
-          if (object) await versions.put(ref.pool, Buffer.from(object), ref.mediaType);
+          if (!object) {
+            const key = `version:${ref.pool}:${ref.digest}`;
+            if (!declaredOmissions.has(`${key}:unavailable source object`)) {
+              omissions.push(`${key}:missing object`);
+              declaredOmissions.add(`${key}:missing object`);
+            }
+            continue;
+          }
+          await versions.put(ref.pool, Buffer.isBuffer(object) ? object : Buffer.from(object), ref.mediaType);
         }
         const environmentRevisions = (records.environmentRevisions ?? []).map((revision) => ({
           ...revision, id: ids.id(revision.id), environmentId: ids.id(revision.environmentId),
@@ -1018,7 +1343,7 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
                 ...remapRunEvent(run, ids),
                 references: remapReferences(run.references, ids, projectId) ?? [],
                 id: ids.id(run.id),
-                ...(terminalStatus === "cancelled" ? { error: run.error ?? "Run was not resumed when importing a research package.", finishedAt: run.finishedAt ?? new Date().toISOString() } : {}),
+                ...(terminalStatus === "cancelled" ? { blockedReason: undefined, error: run.error ?? "Run was not resumed when importing a research package.", finishedAt: run.finishedAt ?? new Date().toISOString() } : {}),
                 sessionId: target.id,
                 status: terminalStatus,
                 notificationDelivery: undefined,
@@ -1027,16 +1352,31 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
               omissions.push(`run:${run.id}:${error instanceof Error ? error.message : "restore failed"}`);
             }
           }
-          const workspaceFiles = (source?.workspace ?? []).flatMap((file) => {
+          // Names only: the earlier version read every workspace object here, so a whole
+          // session's workspace was resident before the first file was written (#1211 F1).
+          // A legacy package leaves `objectPath` off the records row and only names it in
+          // the manifest, so both are consulted; without that the file was neither
+          // restored nor reported.
+          const manifestWorkspaceObjects = new Map<string, string>();
+          for (const file of (imported.manifest.source as { workspace?: Array<{ path?: string; objectPath?: string }> }).workspace ?? []) {
             const objectPath = file.objectPath?.replace(/^objects\//, "");
-            const object = objectPath ? imported.objects.get(objectPath) : undefined;
-            if (!object) {
-              omissions.push(`workspace:${target.id}:${file.path}:missing object`);
-              return [];
-            }
-            return [{ file, object }];
+            if (file.path && objectPath) manifestWorkspaceObjects.set(file.path, objectPath);
+          }
+          const workspaceEntries = (source?.workspace ?? []).flatMap((file) => {
+            const objectPath = file.objectPath?.replace(/^objects\//, "") ?? manifestWorkspaceObjects.get(file.path);
+            return objectPath ? [{ file, objectPath }] : [];
           });
-          if (workspaceFiles.length) {
+          // Every unresolved entry is an omission, even when none resolves: a package whose
+          // workspace digests the archive does not carry must be refused by the fatal
+          // omission rule, not silently import an empty workspace. Gating the omission
+          // push on "some object is present" lost that case (#1216 review 2).
+          const presentObjects = new Set(workspaceEntries
+            .filter((entry) => imported.objects.has(entry.objectPath))
+            .map((entry) => entry.objectPath));
+          for (const { file, objectPath } of workspaceEntries) {
+            if (!presentObjects.has(objectPath)) omissions.push(`workspace:${target.id}:${file.path}:missing object`);
+          }
+          if (presentObjects.size) {
             const workspaceRoot = store.workspacePath(target.id);
             // Acquire the workspace mutation lease once per restored session.
             // Large evidence packages often contain many files; taking the
@@ -1044,7 +1384,11 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
             // import time grow linearly with avoidable transaction overhead.
             await withWorkspaceMutation(new VersionStore(store.dataDir), workspaceRoot, async () => {
               const revisions: Array<Parameters<typeof store.recordWorkspaceFileRevisions>[1][number]> = [];
-              for (const { file, object } of workspaceFiles) {
+              for (const { file, objectPath } of workspaceEntries) {
+                const object = imported.objects.get(objectPath);
+                // The pre-pass above already recorded this entry's omission; reading can
+                // still fail if the unpacked file vanished, which throws instead.
+                if (!object) continue;
                 const targetPath = resolveWorkspaceFile(workspaceRoot, file.path);
                 await mkdir(dirname(targetPath), { recursive: true });
                 await writeFile(targetPath, object);
@@ -1134,6 +1478,9 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
             const dependencies = version.inputArtifactVersionIds.map((id) => versionIdMap.get(id)).filter((id): id is string => Boolean(id));
             const restored = await store.createArtifactVersion({
               ...(targetArtifactId && baseVersionId ? { artifactId: targetArtifactId, baseVersionId } : {}),
+              // An import reconstructs the exported history exactly; two recorded
+              // versions may carry identical bytes (#1317).
+              ...(targetArtifactId && baseVersionId ? { forceNewVersion: true } : {}),
               content,
               description: artifact.description,
               executionRunIds: version.executionRunIds.map((id) => ids.id(id)),
@@ -1248,7 +1595,8 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
           && !item.startsWith("This package contains no scientific memory snapshot")
           && isFatalRestoreOmission(item));
         if (options.sourceSessionId && restoreFailures.length) throw new Error(`研究记录复制未完整恢复：${restoreFailures.join("; ")}`);
-        let frozenBytes: Uint8Array = bytes;
+        let frozenBytes: Uint8Array | undefined = pkg.bytes;
+        let frozenFile: string | undefined = pkg.packageFile;
         let frozenChecksum = imported.receipt.packageChecksum;
         if (options.sourceSessionId) {
           const captured = await buildResearchPackageInput(projectId, undefined, "complete", undefined, new Set(restoredSessionIds));
@@ -1263,11 +1611,13 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
           const frozen = researchPackageProvider.export({ ...captured, omissions, exportProfile: sourceProfile,
             records: { ...captured.records as Record<string, unknown>, exportLevel: sourceProfile?.level, exportProfile: sourceProfile } });
           frozenBytes = frozen.bytes;
+          frozenFile = undefined;
           frozenChecksum = frozen.receipt.packageChecksum;
         }
-        // A read-only import already has an immutable, checksummed package.
-        // Reusing its bytes avoids rebuilding and recompressing a large archive.
-        await writeFile(resolve(root, "snapshot.sdresearch"), frozenBytes, { flag: "wx" });
+        // A read-only import already has an immutable, checksummed package on disk:
+        // copying it keeps the snapshot byte-identical without holding it in memory.
+        if (frozenFile) await copyFile(frozenFile, resolve(root, "snapshot.sdresearch"), fsConstants.COPYFILE_EXCL);
+        else await writeFile(resolve(root, "snapshot.sdresearch"), frozenBytes!, { flag: "wx" });
         const continuationAvailable = restoreFailures.length === 0;
         const result = {
           ...imported.receipt,
@@ -1301,11 +1651,11 @@ export function createResearchSnapshots({ store, evolutionStore, evolveCandidate
   };
 
   const activeImports = new Set<string>();
-  const persistImportedResearchPackage = async (projectId: string, sessionId: string | undefined, bytes: Buffer, imported?: ImportedResearchPackage) => {
+  const persistImportedResearchPackage = async (projectId: string, sessionId: string | undefined, source: Buffer | ImportedPackageSource) => {
     const key = sessionId ?? projectId;
     if (activeImports.has(key)) throw new SessionStoreHttpError("Research package import is already in progress", 409);
     activeImports.add(key);
-    try { return await restorePackage(projectId, sessionId, bytes, { operationId: randomUUID(), imported }); }
+    try { return await restorePackage(projectId, sessionId, source, { operationId: randomUUID() }); }
     finally { activeImports.delete(key); }
   };
   const continuations = createContinuationOperations({ store, memoryGraphClient }, restorePackage,

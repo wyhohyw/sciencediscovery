@@ -13,10 +13,12 @@ Open **System settings → Model registry**:
 
 1. choose a preset provider or add one manually;
 2. enter the provider details and API key;
-3. select **Save & connect**;
-4. confirm the connection test passes and choose a **Global default task model**.
+3. wait for the model listing, then tick the models to register (or type an exact model ID when the listing does not include it);
+4. select **Add provider**.
 
-The key here is your model provider API key. If the connection test fails, first check the API key, provider URL, model ID, and network connection.
+The first registered model becomes the default task model; change it later under **Global defaults → Task model**.
+
+The key here is your model provider API key. If the model listing fails, first check the API key, provider URL, model ID, and network connection; you can still continue by typing an exact model ID.
 
 Also check the code-execution environment: open **System settings → Local Runner → Scientific environments** and confirm the Python base environment shows **Ready**. A new data directory prepares it in the background after the first start; while it shows **Installing**, wait before you send anything. This walkthrough needs pandas, SciPy and Matplotlib, which the managed environment already includes.
 
@@ -154,7 +156,7 @@ An analysis worth repeating should become a Skill. In the Session from step 1, s
 
 The Agent writes a package with a `SKILL.md`, a script and often a report template, tests the script on [`plant-growth.csv`](../../examples/plant-growth.csv) in the sandbox, and finishes by creating a **pending draft**. Nothing is installed yet.
 
-Open **System settings → Skills**, open the draft and read **Review changes**: the `SKILL.md` instructions, the script and any other file can all be edited, which is the point of the review. Leave **Publish to** at **Project Skills** and select **Publish Skill**. Published library Skills reach a run only where their library is turned on, so open the Project's menu in the left sidebar, choose **Settings**, turn on **Project Skills** under **Skill libraries**, and save.
+Open **System settings → Skills**, open the draft and read **Review changes**: the `SKILL.md` instructions, the script and any other file can all be edited, which is the point of the review. Leave **Publish to** at **Project Skills** and select **Publish Skill**. Confirming installs the Skill in the Skill catalog as well as in **Project Skills**, so it appears in the Skills list and is selectable in a Session straight away; the Library keeps the versioned archive of what was reviewed.
 
 Create a new Session in that Project, upload [`plant-growth.csv`](../../examples/plant-growth.csv) again as in step 1, and send:
 

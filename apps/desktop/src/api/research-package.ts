@@ -1,10 +1,11 @@
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 // Licensed under the Apache License, Version 2.0 (the "License");
 import { ApiRequestError, type ApiClient } from "./client.js";
+import { withResearchPackageIdleTimeout } from "./research-package-stream.js";
 import type { ResearchContinuationOperation } from "@sciencediscovery/schema";
 
 export interface PackagePreview {
-  revision?: string; estimatedBytes: number;
+  revision?: string; estimatedBytes: number; maxBytes?: number; archiveBytes?: number; downloadBytes?: number;
   files: Array<{ path: string; size: number; selected?: boolean }>;
   omissions: string[];
 }
@@ -41,18 +42,42 @@ export function startCopy(client: ApiClient, session: string, requestId: string,
 export function readCopy(client: ApiClient, session: string, id: string) {
   return client.request<CopyOperation>(`${sessionPath(session)}/research-continuations/${encodeURIComponent(id)}`);
 }
-export function startExport(client: ApiClient, project: string, options: { sessionId: string; revision: string; level: string; includeFullTrajectory: boolean; includeFullMemoryGraph: boolean; filePaths?: string[] }) {
+export function startExport(client: ApiClient, project: string, options: { sessionId: string; revision: string; level: string; includeFullTrajectory: boolean; includeFullMemoryGraph: boolean; filePaths?: string[]; allowOverCap?: boolean }) {
   return client.request<ExportOperation>(`${projectPath(project)}/exports`, { method: "POST", body: JSON.stringify(options) });
 }
-export function readExport(client: ApiClient, project: string, id: string) {
-  return client.request<ExportOperation>(`${projectPath(project)}/exports/${encodeURIComponent(id)}`);
+export function readExport(client: ApiClient, project: string, id: string, signal?: AbortSignal) {
+  return client.request<ExportOperation>(`${projectPath(project)}/exports/${encodeURIComponent(id)}`, { signal });
 }
 export function cancelExport(client: ApiClient, project: string, id: string) {
   return client.request<ExportOperation>(`${projectPath(project)}/exports/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 }
-/** Pull the completed archive bytes; the caller decides where they are saved
- *  (native save dialog in the shell, or a browser download as a fallback). */
-export async function readExportBlob(client: ApiClient, project: string, task: ExportOperation): Promise<Blob> {
-  const response = await client.fetchStream(`${projectPath(project)}/exports/${encodeURIComponent(task.id)}/download`);
-  return response.blob();
+/** Open the completed archive as a live response. The caller decides where the
+ *  body goes: the shell writes it chunk by chunk through its opaque destination
+ *  token, and a plain browser falls back to a browser download. Nothing here
+ *  buffers the archive. */
+const EXPORT_HEADER_TIMEOUT_MS = 30 * 1000;
+const EXPORT_BODY_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+export class ResearchPackageDownloadStartTimeoutError extends Error {
+  constructor() {
+    super("Timed out waiting for research package response headers");
+    this.name = "TimeoutError";
+  }
+}
+
+export async function openExportStream(client: ApiClient, project: string, task: ExportOperation, signal?: AbortSignal): Promise<Response> {
+  const timeoutController = new AbortController();
+  const headerTimeout = new ResearchPackageDownloadStartTimeoutError();
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
+  const timeout = setTimeout(() => timeoutController.abort(headerTimeout), EXPORT_HEADER_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await client.fetchStream(`${projectPath(project)}/exports/${encodeURIComponent(task.id)}/download`, { signal: requestSignal });
+  } catch (reason) {
+    if (requestSignal.reason === headerTimeout) throw headerTimeout;
+    throw reason;
+  } finally {
+    clearTimeout(timeout);
+  }
+  return withResearchPackageIdleTimeout(response, EXPORT_BODY_IDLE_TIMEOUT_MS);
 }

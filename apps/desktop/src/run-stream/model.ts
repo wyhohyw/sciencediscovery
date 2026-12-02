@@ -16,9 +16,11 @@ import type {
   ChatMessage,
   ComposerReference,
   PermissionRequest,
+  SessionRunBlockedReason,
   SessionRunStatus,
   Subagent,
   ToolTrace,
+  WorkspaceFile,
 } from "../api/types.js";
 
 /** One model invoke attempt's visible text. A turn can hold several: the model
@@ -87,6 +89,22 @@ export interface PermissionEntry {
 }
 
 /**
+ * A sandbox network authorization Full access auto-approved for one execution.
+ *
+ * No card was shown, so without this record the transcript would never say
+ * which hosts one execution could reach. It is keyed by the authorization id,
+ * so the live event and its replay keep one line.
+ */
+export interface AutoAuthorizedNetwork {
+  agentId: string;
+  authorizationId: string;
+  executionId: string;
+  hosts: string[];
+  purpose: string;
+  runnerId: string;
+}
+
+/**
  * The live half of the transcript, rebuilt from the event stream.
  *
  * It is deliberately separate from the persisted `ChatMessage[]`: only the
@@ -96,6 +114,16 @@ export interface PermissionEntry {
  */
 export interface RunStreamState {
   cancelledReason?: string;
+  /** Why the run is parked in `blocked`: a permission or configuration wait
+   *  plus the request that resolves it. Absent when the run is not blocked and
+   *  on records written before the server persisted the reason. */
+  blockedReason?: SessionRunBlockedReason;
+  /** The automatic preamble continuation also stopped on a preamble. Recorded
+   *  so a reader can tell the one continuation did not finish the task. */
+  continuationStalled?: boolean;
+  /** How many automatic preamble continuations this run performed (max 1).
+   *  The transcript draws one visible line when this is non-zero. */
+  continuedTurns?: number;
   /** Number of earlier events the server could not replay. Non-zero means the
    *  transcript below is genuinely incomplete and must say so. */
   droppedEvents: number;
@@ -121,11 +149,37 @@ export interface RunStreamState {
    * than waiting for the next poll or a manual refresh.
    */
   evolveRunsCreated: number;
+  /**
+   * How many Idea Tree researches this stream has announced
+   * (`idea_research.created`).
+   *
+   * Same situation as `evolveRunsCreated`, and worse without it: the research is
+   * created by the agent while the turn runs, and the desktop re-reads its list
+   * only while the command that asked for it is still waiting — a real model
+   * spends minutes on preparation first, so that window can be over before the
+   * research exists and the card would never appear. Counting the event is what
+   * makes the app re-read the list the moment the research starts, however long
+   * the agent took to get there.
+   */
+  ideaResearchesCreated: number;
+  /**
+   * The workspace listing a terminal `run.cancelled` / `run.failed` carried.
+   *
+   * A model declares artifacts at the end of its turn; a run stopped or failed
+   * before that call leaves its files in the workspace with nothing in the
+   * transcript saying so. The event reports the same list `run.completed`
+   * carries, and the status line offers to publish one of them — never
+   * automatically, because that would publish intermediates the model never
+   * meant to deliver.
+   */
+  terminalFiles?: WorkspaceFile[];
   /** Largest replay cursor seen, for `?after=` on a reconnect. */
   lastSequence?: number;
   /** Connector diagnostics reported when a run starts with degraded sources. */
   mcpReadiness: string[];
   modelName?: string;
+  /** Every sandbox network grant Full access auto-approved, oldest first. */
+  autoAuthorizedNetworks: AutoAuthorizedNetwork[];
   /** Every authorization request this run raised, oldest first. */
   permissions: PermissionEntry[];
   /**
@@ -162,9 +216,12 @@ export interface RunStreamState {
 
 export function emptyRunStream(): RunStreamState {
   return {
+    autoAuthorizedNetworks: [],
+    continuedTurns: 0,
     droppedEvents: 0,
     evolveRunsCreated: 0,
     mcpReadiness: [],
+    ideaResearchesCreated: 0,
     pendingResponses: {},
     permissions: [],
     terminal: false,

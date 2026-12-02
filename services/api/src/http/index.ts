@@ -13,42 +13,64 @@
 // limitations under the License.
 
 import { diagnosticIds, diagnosticLogPaths, errorDiagnosticSnapshot } from "./error-diagnostics.js";
+import { decodePathParam } from "./path-params.js";
+import { isLoopbackHost, verifyAccountAccessToken } from "./account-verification.js";
 import { randomUUID } from "node:crypto";
 import { matchesManualModelDestination } from "./manual-model-destination.js";
 import { testProxyConnectivity } from "../proxy-connectivity.js";
-import { createResearchSnapshots } from "../research-snapshots.js";
+import { createResearchSnapshots, type ImportedPackageSource } from "../research-snapshots.js";
+import { assertResearchPackageExportCapacity, assertResearchPackageResponseExportCapacity, assertResearchPackageRestoreCapacity, assertResearchPackageUploadCapacity, measureResearchPackageCapacity, researchPackageBudgetRefusal, researchPackageUnpackBudget, restoreSizeOf, type PackageCapacity } from "../research-package-preflight.js";
 import { isEvidenceSessionReadOnly } from "@sciencediscovery/schema";
 import { handleExecutionReadiness } from "./execution-readiness.js";
 import { prepareSkillSandbox } from "../skill-sandbox.js";
+import { cancelGitSkillImportJob, getGitSkillImportJob, startGitSkillImportJob } from "../skill-import-jobs.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
 import { explicitConnectorEnableTarget } from "../configuration/explicit-connector.js";
 import { handlePluginRequest } from "../plugins/http.js";
 import { researchPackagePlugin } from "@sciencediscovery/research-package/plugin";
-import { createResearchPackageAsync, type ImportedResearchPackage } from "@sciencediscovery/research-package";
+import { RESEARCH_PACKAGE_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, RESEARCH_PACKAGE_TOO_LARGE_CODE, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, createResearchPackageAsync, RESEARCH_PACKAGE_UNPACK_BUDGET_CODE, importResearchPackageStreamed, researchPackageUploadBytes, writeResearchPackage, type ImportedResearchPackage } from "@sciencediscovery/research-package";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
-import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { CasStore, VersionStore, withWorkspaceMutation } from "@sciencediscovery/cas";
 import { sessionTrajectory, trajectoryMaxEvents } from "../trajectory.js";
-import { jiuwenSwarmConfigFromEnv } from "../agent-run/jiuwenswarm-agent.js";
-import { importSkillsToJiuwenSwarm, listJiuwenSwarmSkills, setJiuwenSwarmLanguage, setJiuwenSwarmSkillEnabled } from "../agent-run/jiuwenswarm-skills.js";
+import { jiuwenSwarmConfigFromEnv, type JiuwenSwarmAgentConfig } from "../agent-run/jiuwenswarm-agent.js";
+import { importSkillsToJiuwenSwarm, listJiuwenSwarmSkills, setJiuwenSwarmLanguage, setJiuwenSwarmSkillEnabled, setJiuwenSwarmSkillsEnabled } from "../agent-run/jiuwenswarm-skills.js";
 import { syncWebSettingsToJiuwenSwarm } from "../agent-run/jiuwenswarm-web-settings.js";
 import { dirname, join, resolve } from "node:path";
 import { listSshKeyFiles } from "../ssh-key-files.js";
 
-type ResearchPackageInspectionCacheEntry = { projectId: string; bytes: Buffer; imported: ImportedResearchPackage; expiresAt: number };
+type ResearchPackageInspectionCacheEntry = {
+  projectId: string; directory: string; packageFile: string; sizeBytes: number;
+  imported: ImportedResearchPackage; expiresAt: number;
+  /** An import is reading this directory: eviction must not delete it under that read. */
+  pinned: number;
+};
 const researchPackageInspectionCache = new Map<string, ResearchPackageInspectionCacheEntry>();
 const RESEARCH_PACKAGE_INSPECTION_CACHE_TTL_MS = 10 * 60_000;
-const RESEARCH_PACKAGE_INSPECTION_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+// The upload carries the compressed archive. Compression never makes the bytes
+// disappear, and a tiny incompressible package can be a few bytes larger than its
+// tar, so the upload bound is the package cap plus 5% and a megabyte of slack.
+// Deriving it here is the point: the old 256 MiB literal refused packages the
+// 512 MiB exporter happily produced.
+// The upload is the first bound a client meets, so it has to cover what an
+// acknowledged export may produce — the hard ceiling, not the configured cap.
+// The number itself comes from the package's own derivation, so it cannot drift away
+// from the exporter's worst case without a unit test failing.
+const RESEARCH_PACKAGE_UPLOAD_MAX_BYTES = researchPackageUploadBytes(RESEARCH_PACKAGE_MAX_MAX_BYTES);
+// The inspection cache counts compressed + unpacked bytes, so it has to hold both
+// views of one package: otherwise a valid inspect hands the dialog a checksum the
+// import cannot reuse and the client uploads the whole archive twice.
+const RESEARCH_PACKAGE_INSPECTION_CACHE_MAX_BYTES = RESEARCH_PACKAGE_UPLOAD_MAX_BYTES * 2 + 8 * 1024 * 1024;
 let researchPackageInspectionCacheBytes = 0;
 
 function inspectedResearchPackageCacheBytes(entry: ResearchPackageInspectionCacheEntry): number {
-  // The compressed upload and the decompressed tar-backed views are both kept
-  // alive until import or expiry, so count both against the process budget.
+  // The compressed upload on disk and the decompressed objects behind it are both
+  // kept alive until import or expiry, so count both against the process budget.
   const unpacked = entry.imported.manifest.inventory.reduce((total, item) => total + item.sizeBytes, 0);
-  return entry.bytes.byteLength + unpacked;
+  return entry.sizeBytes + unpacked;
 }
 
 function removeInspectedResearchPackage(key: string): void {
@@ -56,18 +78,32 @@ function removeInspectedResearchPackage(key: string): void {
   if (!entry) return;
   researchPackageInspectionCache.delete(key);
   researchPackageInspectionCacheBytes -= inspectedResearchPackageCacheBytes(entry);
+  // A pinned entry is being imported: the importer owns the directory now and deletes
+  // it when the restore finishes.
+  if (entry.pinned > 0) return;
+  // The cache owns the upload directory; dropping the entry drops its files.
+  void rm(entry.directory, { recursive: true, force: true }).catch(() => undefined);
 }
 
-function cacheInspectedResearchPackage(projectId: string, checksum: string, bytes: Buffer, imported: ImportedResearchPackage): void {
+/** A private directory for one upload: the compressed package plus its unpacked objects. */
+async function createResearchPackageUpload(dataDir: string, purpose: string): Promise<{ directory: string; packageFile: string }> {
+  const root = resolve(dataDir, "research-package-uploads");
+  await mkdir(root, { recursive: true });
+  const directory = await mkdtemp(resolve(root, `${purpose}-`));
+  return { directory, packageFile: resolve(directory, "package.sdresearch") };
+}
+
+function cacheInspectedResearchPackage(projectId: string, checksum: string,
+  upload: { directory: string; packageFile: string; sizeBytes: number }, imported: ImportedResearchPackage): boolean {
   const now = Date.now();
   for (const [key, entry] of researchPackageInspectionCache) if (entry.expiresAt <= now) removeInspectedResearchPackage(key);
   // Keep at most one large upload alive per project. The cache only bridges the
   // review and import requests made by the evidence-package dialog.
   for (const [key, entry] of researchPackageInspectionCache) if (entry.projectId === projectId && key !== checksum) removeInspectedResearchPackage(key);
   removeInspectedResearchPackage(checksum);
-  const entry = { projectId, bytes, imported, expiresAt: now + RESEARCH_PACKAGE_INSPECTION_CACHE_TTL_MS };
+  const entry = { projectId, ...upload, imported, expiresAt: now + RESEARCH_PACKAGE_INSPECTION_CACHE_TTL_MS, pinned: 0 };
   const size = inspectedResearchPackageCacheBytes(entry);
-  if (size > RESEARCH_PACKAGE_INSPECTION_CACHE_MAX_BYTES) return;
+  if (size > RESEARCH_PACKAGE_INSPECTION_CACHE_MAX_BYTES) return false;
   while (researchPackageInspectionCacheBytes + size > RESEARCH_PACKAGE_INSPECTION_CACHE_MAX_BYTES) {
     const oldest = researchPackageInspectionCache.keys().next().value as string | undefined;
     if (!oldest) break;
@@ -75,6 +111,7 @@ function cacheInspectedResearchPackage(projectId: string, checksum: string, byte
   }
   researchPackageInspectionCache.set(checksum, entry);
   researchPackageInspectionCacheBytes += size;
+  return true;
 }
 
 import {
@@ -84,7 +121,7 @@ import {
 } from "@sciencediscovery/workspace";
 import type { AgentConfig } from "@sciencediscovery/model";
 import type { RunnerClient } from "@sciencediscovery/executor";
-import { generateSshKeyPair, SshHostKeyUntrustedError } from "@sciencediscovery/executor";
+import { generateSshKeyPair, RunnerHttpError, SshHostKeyUntrustedError } from "@sciencediscovery/executor";
 import {
   listProviderModels,
   ModelCatalogFetchError,
@@ -106,12 +143,13 @@ import {
   type UpdateModelProviderRequest,
 } from "@sciencediscovery/schema";
 import { createMainAgentProfile, createSubagentProfile, resolveSubagentConfig } from "@sciencediscovery/orchestration";
-import { findWindowsReservedDeviceSegment, resolveWorkspaceFile } from "@sciencediscovery/workspace";
+import { findWindowsReservedDeviceSegment, normalizeWorkspaceRelativePath, resolveWorkspaceFile } from "@sciencediscovery/workspace";
 import { handleEvolveCompletion } from "../evolution/llm-proxy.js";
 import { handleEvolveRunner } from "../evolution/runner-proxy.js";
 import {
   handleGetCandidate as handleEvolveGetCandidate,
   handleListRuns as handleEvolveListRuns,
+  handleRetryRun as handleEvolveRetryRun,
   handleRunEvents as handleEvolveRunEvents,
   handleStopRun as handleEvolveStopRun,
 } from "../evolution/routes.js";
@@ -139,6 +177,7 @@ import type {
   CreateSpecialistRequest,
   DecidePermissionRequest,
   DecideRemoteJobRequest,
+  PermissionDescription,
   IdeaTreeSettingsDetails,
   JsonSchema,
   Subagent,
@@ -158,6 +197,7 @@ import type {
   DeleteResourceRequest,
   ImportSkillFromGitRequest,
   InspectGitSkillRepositoryRequest,
+  StartGitSkillImportJobRequest,
   MergeSkillReviewDraftsRequest,
   InstallEnvironmentRequest,
   UninstallEnvironmentRequest,
@@ -180,6 +220,9 @@ import type {
   TimeoutKind,
   ScientificEnvironmentSetup,
   SkillDeletionImpact,
+  DeleteSkillFileRequest,
+  RenameSkillFileRequest,
+  UpdateSkillMarkdownRequest,
   UpdateSkillRequest,
   UpdateSkillFileRequest,
   UpdateModelProfileRequest,
@@ -198,13 +241,15 @@ import type {
   PromptManifest,
   SubagentStep,
   UpdateSpecialistRequest,
+  JiuwenSwarmSkill,
+  JiuwenSwarmSkillSwitchResult,
+  JiuwenSwarmSkillSwitchTarget,
 } from "@sciencediscovery/schema";
 import {
   BUILT_IN_SKILL_LIBRARY_ID,
   DEFAULT_WRITABLE_SKILL_LIBRARY_ID,
   LOCAL_RUNNER_ID,
   UNTITLED_SESSION_TITLE,
-  effectiveRunnerIds,
   resolveNpuSelection,
 } from "@sciencediscovery/schema";
 import {
@@ -241,7 +286,7 @@ import {
   buildArtifactDashboard,
   buildArtifactVersionPreview,
 } from "../artifact-dashboard.js";
-import { mgLog, type ObserveUploadFilePayload } from "@sciencediscovery/memory";
+import { MEMORY_GRAPH_UNAUTHORIZED, mgLog, type ObserveUploadFilePayload } from "@sciencediscovery/memory";
 import { resolveProxyForUrl } from "@sciencediscovery/data-source";
 import { draftEvolveDirection, WORKSPACE_EVOLVE_START } from "../evolution/direction-draft.js";
 import { apiLog, runLog } from "../logging.js";
@@ -252,6 +297,7 @@ import { createPromptManifest } from "../prompt-manifest.js";
 import { createMcpWorkspaceTools } from "@sciencediscovery/artifact-manager";
 import { createWebWorkspaceTools } from "@sciencediscovery/data-source";
 import {
+  BUNDLED_SKILL_IDS,
   createDialogueSkillDraft,
   createSessionSkillDraft,
   SkillCatalogError,
@@ -259,7 +305,7 @@ import {
 } from "@sciencediscovery/specialist";
 import { SkillLibraryCatalog, SkillLibraryCatalogError } from "../skill-library-catalog.js";
 import { ModelCatalogStore } from "../model-catalog.js";
-import { handleSkillLibraryRequest } from "./skill-libraries.js";
+import { handleSkillLibraryRequest, skillLibraryErrorStatus } from "./skill-libraries.js";
 import {
   createEvidenceReferenceTracer,
   isReviewerReportCandidate,
@@ -285,6 +331,7 @@ import {
   artifactVersionProvenance,
   listWorkspaceFiles,
   mcpConnectorManifest,
+  publishWorkspaceArtifact,
   toolSummary,
   workspaceFileProvenance,
 } from "../artifacts/index.js";
@@ -312,10 +359,11 @@ import { modelUsageAnalyticsToCsv } from "../model-usage.js";
 import { UsageExchangeRateProvider } from "../exchange-rates.js";
 import { timeoutFailure, timeoutMessage } from "../timeouts/index.js";
 import { isAuthorized } from "./auth.js";
-import { readBytes, readJson, readMultipartSkill, readOptionalJson } from "./body.js";
+import { readBytes, readBytesToFile, readJson, readJsonValue, readMultipartSkill, readOptionalJson } from "./body.js";
 import { accessTokenBanner } from "./bootstrap-tokens.js";
 import { loadServerConfig, repositoryRoot, type ServerConfig } from "../bootstrap/config.js";
 import { isKnownClientInputError } from "./error-classification.js";
+import { researchPackageRefusal } from "./research-package-refusal.js";
 import { ApiStatusError } from "./api-status-error.js";
 import { send, sendError, sendJson } from "./response.js";
 import { handleCustomMcpRequest, handleMcpOAuthCallback } from "./custom-mcp.js";
@@ -342,7 +390,7 @@ import {
 import { syncScientificEnvironmentCatalog } from "../scientific-environment-catalog.js";
 import { NotificationDispatcher } from "../notification-dispatch.js";
 import { manageRunnerEnvironment, runnerWorkspaceBindings, runnerTarget } from "../runner-management.js";
-import { ModelConnectivityTestCoordinator, testModelConnectivity } from "../model-connectivity.js";
+import { ModelConnectivityTestCoordinator, modelConnectivityTimeoutMs, testModelConnectivity } from "../model-connectivity.js";
 import { modelDestination } from "../configuration/model-destination.js";
 import { configurationConnectorReadinessReason } from "../configuration/connector-directory.js";
 import { configurationFramework } from "../configuration/framework.js";
@@ -410,6 +458,15 @@ function usageDisplayCurrency(url: URL): "CNY" | "USD" | undefined {
   return value === "CNY" || value === "USD" ? value : undefined;
 }
 
+function readEnvironmentPackages(body: unknown): string[] {
+  if (typeof body !== "object" || body === null || Array.isArray(body)
+    || !Array.isArray((body as { packages?: unknown }).packages)
+    || (body as { packages: unknown[] }).packages.some((value) => typeof value !== "string")) {
+    throw new ApiStatusError(400, "packages must be an array of strings");
+  }
+  return (body as { packages: string[] }).packages;
+}
+
 function extractReplacementModelId(body: unknown): string | null | undefined {
   if (body === undefined) return undefined;
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw new ApiStatusError(400, "Deletion options must be an object");
@@ -445,6 +502,7 @@ const SPECIALIST_REJECTIONS: ReadonlyArray<readonly [string | RegExp, 400 | 404]
   ["Specialist description is required", 400],
   ["Specialist description must be 1-500 characters", 400],
   ["Specialist instructions must be 1-20000 characters", 400],
+  ["Specialist prompt examples must contain at most 10 nonempty strings of 1-1000 characters", 400],
   ["Specialist name already exists", 400],
   [/^Specialist (?:skills|connectors) are unavailable: /, 400],
   ["Built-in specialists are read-only; only their enabled flag can be toggled", 400],
@@ -494,24 +552,121 @@ async function answerSpecialistRoute<T>(
 }
 
 /**
- * Read a Specialist body that has to be a JSON object.
- *
- * `readJson` returns whatever `JSON.parse` produced, so a bare `null` body
- * reaches the store and fails on a property read. That `TypeError` names
- * nothing in `SPECIALIST_REJECTIONS`, so the route would answer it as a 500
- * fault; rejecting it here keeps the status class the base answered for a
- * malformed client body, before any of it touches the store.
+ * Import one catalog skill package into JiuwenSwarm and answer the name it lists
+ * it under. The single-skill and the bulk route share this so both persist the
+ * same first use.
  */
-async function readSpecialistBody<T>(request: IncomingMessage): Promise<T> {
-  const body = (await readJson<unknown>(request)) as unknown;
-  if (body === null || typeof body !== "object" || Array.isArray(body)) {
-    throw new ApiStatusError(400, "Request body must be a JSON object");
+async function importJiuwenSwarmSkill(config: JiuwenSwarmAgentConfig, snapshot: RuntimeSkillSnapshot): Promise<string> {
+  const tempRoot = join(tmpdir(), randomUUID());
+  const packagesRoot = join(tempRoot, "packages");
+  try {
+    await prepareSkillSandbox(packagesRoot, join(tempRoot, "workspace"), [snapshot]);
+    const imported = await importSkillsToJiuwenSwarm(config, [{ hash: snapshot.hash, id: snapshot.id }], packagesRoot);
+    const name = imported.get(snapshot.id);
+    if (!name) throw new Error("JiuwenSwarm did not import the skill");
+    return name;
+  } finally {
+    await rm(tempRoot, { force: true, recursive: true });
   }
-  return body as T;
+}
+
+/**
+ * The skill names the adapter accepts as one URL path segment.
+ *
+ * JiuwenSwarm's own `_validate_skill_name` is wider (letters of any script,
+ * digits, dots, dashes, underscores and spaces) because a skill name is its
+ * library directory; the adapter's management route is narrower and answers
+ * anything else with HTTP 400. Kept beside `switchJiuwenSwarmSkills` because it
+ * is a per-target refusal there, not a rejection of the request.
+ */
+const JIUWENSWARM_SWITCHABLE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Apply one on/off state to every target of a bulk switch.
+ *
+ * Answers one result per target, in request order, instead of one HTTP status
+ * for the page: a bulk action over a list must not let a single refused skill
+ * hide the ones that were switched. A target that brings its own `name` is
+ * switched without any lookup, which is every row a page already lists; only a
+ * `skillId` JiuwenSwarm does not have yet costs the one skills listing (shared
+ * by all such targets) and, for an enable, an import. A disable of a skill that
+ * was never installed is already the requested state (`skills-by-id` says the
+ * same), so it is not imported just to be switched off.
+ *
+ * A name is checked for the form the adapter can address as one path segment
+ * before it is sent, but that refusal is the row's own `ok: false`: JiuwenSwarm
+ * names a skill after its library directory and accepts letters of any script
+ * and spaces, so a listing can carry a name this route cannot switch without
+ * every other row in the same page failing too.
+ */
+async function switchJiuwenSwarmSkills(options: {
+  bundledSkillIds: readonly string[];
+  config: JiuwenSwarmAgentConfig;
+  resolveSkill: (id: string) => RuntimeSkillSnapshot;
+  targets: readonly JiuwenSwarmSkillSwitchTarget[];
+  enabled: boolean;
+}): Promise<JiuwenSwarmSkillSwitchResult[]> {
+  const { bundledSkillIds, config, enabled, resolveSkill, targets } = options;
+  const results: JiuwenSwarmSkillSwitchResult[] = targets.map((target) => ({
+    ...(target.name === undefined ? {} : { name: target.name }),
+    ...(target.skillId === undefined ? {} : { skillId: target.skillId }),
+    ok: true,
+  }));
+  let installed: Promise<JiuwenSwarmSkill[]> | undefined;
+  const installedOnce = (): Promise<JiuwenSwarmSkill[]> => (installed ??= listJiuwenSwarmSkills(config));
+  const toSwitch: Array<{ index: number; name: string }> = [];
+  for (const [index, target] of targets.entries()) {
+    try {
+      if (target.name !== undefined && !JIUWENSWARM_SWITCHABLE_NAME.test(target.name)) {
+        throw new Error("not a skill name");
+      }
+      const name = target.name
+        ?? (await installedOnce()).find((skill) => skill.skillId === target.skillId)?.name;
+      if (name !== undefined) {
+        toSwitch.push({ index, name });
+        continue;
+      }
+      if (!enabled && !bundledSkillIds.some((id) => id === target.skillId)) continue;
+      toSwitch.push({ index, name: await importJiuwenSwarmSkill(config, resolveSkill(target.skillId!)) });
+    } catch (error) {
+      results[index] = { ...results[index]!, ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  const switched = await setJiuwenSwarmSkillsEnabled(config, toSwitch.map(({ name }) => name), enabled);
+  for (const [position, outcome] of switched.entries()) {
+    const index = toSwitch[position]!.index;
+    results[index] = outcome.error === undefined
+      ? { ...results[index]!, ok: true }
+      : { ...results[index]!, ok: false, error: outcome.error };
+  }
+  return results;
+}
+
+/** The only graph labels a person may delete one record of from the desktop
+ *  citation card. Evidence is a declaration with no shared identity; Artifact
+ *  version lineage and SourceFile/DbRecord citation inputs stay immutable.
+ *  Keep this list in step with the sidecar's DELETABLE_NODE_TYPE_KEYS. */
+const DELETABLE_MEMORY_NODE_TYPES = new Set<string>(["Evidence"]);
+
+/** A startup component that never became available. Routes must report this as
+ *  a service fault (503), not as the code of the validation that stopped the
+ *  component: the caller did not send the file that failed to parse. */
+class StartupUnavailableError extends Error {
+  readonly code = "STARTUP_UNAVAILABLE";
+
+  constructor(readonly reason: unknown) {
+    super(reason instanceof Error ? reason.message : "Service initialization failed", { cause: reason });
+    this.name = "StartupUnavailableError";
+  }
 }
 
 export function createApiServer(config = loadServerConfig(), dependencies: ApiServerDependencies = {}): Server {
-  const platform = createPlatformServices(config, repositoryRoot, dependencies);
+  // The bundled Skill packages are read once from this root. Tests point it at
+  // a temporary tree so a malformed built-in can be reproduced without editing
+  // the checkout; production keeps the checkout it is running from.
+  const bundledSkillsRoot = dependencies.repositoryRoot ?? repositoryRoot;
+  const platform = createPlatformServices(config, bundledSkillsRoot, dependencies);
+  const measurePackageCapacity = dependencies.measureResearchPackageCapacity ?? measureResearchPackageCapacity;
   const {
     artifactManager,
     evolutionStore,
@@ -539,6 +694,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     store,
     webBroker,
   } = platform;
+  /** How much room a package operation has. The test seam lets a case report a
+   *  short volume without filling one; production measures `dataDir`'s. */
   const skillLibraryCatalog = new SkillLibraryCatalog(config.dataDir);
   const modelConnectivityTests = new ModelConnectivityTestCoordinator();
   /** Availability plus the isolation a run would actually get.
@@ -622,6 +779,31 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     });
   };
   const researchPackageProvider = researchPackagePlugin.create().contribution.provider;
+
+  /** Best-effort kernel teardown for a Session that loses its persistent state.
+   *
+   *  The runner is the only owner of the kernel directory, so an unreachable
+   *  `/health` means "unknown", never "no kernels": probing first turned an
+   *  unreachable runner into a silently skipped teardown while the route still
+   *  answered 200 (#1405). The request is therefore sent unconditionally —
+   *  `teardownKernels` is idempotent per Session — and a failure is recorded
+   *  with the same shape as `sandbox_network_teardown_failed`, leaving the
+   *  caller free to decide how the request answers. `undefined` means the count
+   *  is unknown, never that nothing was torn down. */
+  const teardownSessionKernels = async (
+    sessionId: string,
+    reason: string,
+  ): Promise<{ count: number; reason: string } | undefined> => {
+    try {
+      return await runnerClient.teardownKernels(sessionId, reason);
+    } catch (error) {
+      runLog.warn("session_kernel_teardown_failed", {
+        errorMessage: shortErrorMessage(error),
+        sessionId,
+      });
+      return undefined;
+    }
+  };
 
   const sessionHasResearchHistory = async (sessionId: string): Promise<boolean> => {
     // A session is importable only while it is truly unused. Keep this check
@@ -743,6 +925,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           getEpoch: () => store.getSessionPermissionEpoch(task.sessionId)!,
           requirePrivilege: async (privilege: {
             action: "code" | "connector" | "host";
+            description?: PermissionDescription;
             executionId?: string;
             resource: string;
             signal?: AbortSignal;
@@ -750,6 +933,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
             toolCallId?: string;
           }) => {
             const check = await store.requestPermission(task.sessionId, privilege.action, privilege.resource, privilege.summary, {
+              ...(privilege.description ? { description: privilege.description } : {}),
               ...(privilege.executionId ? { executionId: privilege.executionId } : {}),
               ...(privilege.toolCallId ? { toolCallId: privilege.toolCallId } : {}),
             });
@@ -904,6 +1088,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   });
   const usageAnalyticsSummary = async (url: URL) => {
     const summary = await store.getModelUsageAnalyticsSummary(usageAnalyticsFilters(url));
+    if (url.searchParams.get("includeExchangeRates") === "false") return summary;
     const exchangeRates = await usageExchangeRateProvider.rates();
     return exchangeRates.length ? { ...summary, exchangeRates } : summary;
   };
@@ -963,7 +1148,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   const ready = modelCatalog.load()
     .then(() => skillLibraryCatalog.load())
     .then(() => store.setConfigurationSkillLibrarySource(() => skillLibraryCatalog.list()))
-    .then(() => skillLibraryCatalog.seedBuiltInSkillLibrary(repositoryRoot))
+    .then(() => skillLibraryCatalog.seedBuiltInSkillLibrary(bundledSkillsRoot))
     .then(() => initializePlatformServices(platform, config, skillLibraryCatalog))
     .then(() => conversationalConfiguration().service.recoverPendingVerifications())
     .then(() => store.plugins.bindAssets(async (settings) => {
@@ -975,7 +1160,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     }))
     .then(() => recoverContinuations())
     .then(() => reviewerAuditCoordinator.resume())
-    .then(() => undefined);
+    .then(() => undefined)
+    // Initialization is the process's own work, not something the caller sent.
+    // Tag a failed component so a request that waits here answers "service
+    // unavailable" instead of the client-error code of whatever stopped it
+    // (a SKILL_VALIDATION used to make every route answer 400).
+    .catch((error: unknown) => {
+      throw new StartupUnavailableError(error);
+    });
 
   // With the JiuwenSwarm backend its web search is configured from the web settings: pushed once the store has
   // loaded (a few tries, the adapter may still be starting) and again on every change.
@@ -1155,6 +1347,31 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     const requestPath = (request.url ?? "/").split("?", 1)[0] || "/";
     try {
       const url = new URL(request.url ?? "/", "http://localhost");
+      // The desktop shell has already authenticated the person through HUAWEI
+      // ID. Its local control plane still needs the internal bearer token, but
+      // asking a person to copy that token is a setup step, not a security
+      // boundary: only a loopback caller may read it. The presented account
+      // access token is checked with the account service first — a `Bearer`
+      // prefix is not proof of anything — and a Host header that is not this
+      // machine is refused so a page cannot reach the route by DNS rebinding.
+      if (request.method === "POST" && url.pathname === "/api/bootstrap/local-token") {
+        const address = request.socket.remoteAddress ?? "";
+        const loopback = address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+        if (!loopback || !isLoopbackHost(request.headers.host)) {
+          sendError(response, 403, "Forbidden");
+          return;
+        }
+        const verified = await verifyAccountAccessToken(request.headers.authorization, {
+          baseUrl: config.accountsBaseUrl ?? "",
+        });
+        if (!verified.ok) {
+          if (verified.reason === "unauthorized") sendError(response, 401, "Unauthorized");
+          else sendError(response, 503, "Account verification is unavailable");
+          return;
+        }
+        sendJson(response, 200, { token: config.authToken });
+        return;
+      }
       // F10.6p: /health used to gate on `await ready` like every route and then
       // wait out the runner client's 5s timeout — on a machine whose runner
       // wedged, every answer arrived after the shell wizard's shorter poll
@@ -1163,8 +1380,19 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       // Answer fast instead: 503 "starting" until ready, bounded component
       // checks after that — never a hung response.
       if (request.method === "GET" && (url.pathname === "/health" || url.pathname === "/api/health")) {
-        if (!(await settleWithin(ready.then(() => true), 3_000, false))) {
-          sendJson(response, 503, { service: "sciencediscovery-api", liveness: "starting" });
+        // A rejected startup promise is a service state, not a request error:
+        // `settleWithin` races, and an unhandled rejection would reject the race
+        // and send the raw initialization error to every probe.
+        const startup = await settleWithin(
+          ready.then(() => "ready" as const, () => "failed" as const),
+          3_000,
+          "starting" as const,
+        );
+        if (startup !== "ready") {
+          sendJson(response, 503, {
+            liveness: startup === "failed" ? "unavailable" : "starting",
+            service: "sciencediscovery-api",
+          });
           return;
         }
         // Liveness for everyone, detail for a caller that proves it may read it:
@@ -1221,7 +1449,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         /^\/internal\/evolve-llm\/([^/]+)\/v1\/chat\/completions$/,
       );
       if (evolveLlmMatch && request.method === "POST") {
-        await handleEvolveCompletion(request, response, decodeURIComponent(evolveLlmMatch[1]!), {
+        await handleEvolveCompletion(request, response, decodePathParam(evolveLlmMatch[1]!, "researchId"), {
           store,
           tokens: evolveRunTokens,
         });
@@ -1254,17 +1482,17 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         const suffix = scopedSession[2] ?? "";
         const management = suffix === "" && request.method === "DELETE"
           || /^\/(archive|restore|research-continuations|conversation-branches)(?:\/|$)/.test(suffix);
-        const target = decodeURIComponent(scopedSession[1]!);
+        const target = decodePathParam(scopedSession[1]!, "sessionId");
         if (!management && isEvidenceSessionReadOnly(store.getSession(target))) throw new SessionEvidenceLockedError();
       }
       const branchMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/conversation-branches$/);
       if (branchMatch && request.method === "POST") {
         const body = await readJson<{ messageId: string; requestId: string }>(request);
-        return sendJson(response, 202, await startConversationBranch(decodeURIComponent(branchMatch[1]!), body.messageId, body.requestId));
+        return sendJson(response, 202, await startConversationBranch(decodePathParam(branchMatch[1]!, "sessionId"), body.messageId, body.requestId));
       }
       const continuationMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/research-continuations(?:\/([^/]+))?$/);
       if (continuationMatch) {
-        const sourceId = decodeURIComponent(continuationMatch[1]!);
+        const sourceId = decodePathParam(continuationMatch[1]!, "sourceId");
         // A durable operation stays readable after its source session is gone:
         // the status route reads the operation file (and checks its source id)
         // instead of requiring the session to still exist.
@@ -1317,7 +1545,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       if (await handlePluginRequest(request, response, url, store.plugins, () => readJson(request))) return;
       const conversationExportMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/conversation-export$/);
       if (conversationExportMatch && request.method === "GET") {
-        const sessionId = decodeURIComponent(conversationExportMatch[1]!);
+        const sessionId = decodePathParam(conversationExportMatch[1]!, "sessionId");
         const session = store.getSession(sessionId);
         if (!session) return sendError(response, 404, "Session not found");
         const allMessages = await store.readMessages(sessionId);
@@ -1352,7 +1580,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const researchPackageExportMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/research-package\/exports(?:\/([^/]+)(?:\/(download|cancel))?)?$/);
       if (researchPackageExportMatch) {
-        const projectId = decodeURIComponent(researchPackageExportMatch[1]!);
+        const projectId = decodePathParam(researchPackageExportMatch[1]!, "projectId");
         if (!store.getProject(projectId)) return sendError(response, 404, "Project not found");
         const taskId = researchPackageExportMatch[2];
         const action = researchPackageExportMatch[3];
@@ -1361,7 +1589,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (request.method === "POST" && !taskId) {
           const body = await readJson(request) as {
             sessionId?: unknown; level?: unknown; filePaths?: unknown; includeFullTrajectory?: unknown;
-            includeFullMemoryGraph?: unknown; revision?: unknown;
+            includeFullMemoryGraph?: unknown; revision?: unknown; allowOverCap?: unknown;
           };
           if (body.level !== "necessary" && body.level !== "complete") return sendError(response, 400, "Invalid export level");
           if (body.sessionId !== undefined && typeof body.sessionId !== "string") return sendError(response, 400, "Invalid session id");
@@ -1371,13 +1599,40 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           const sessionId = body.sessionId as string | undefined;
           const title = (sessionId ? store.getSession(sessionId)?.title : undefined) || store.getProject(projectId)?.name || projectId;
           const packageFileName = title.trim().replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, " ").slice(0, 120) || "科研会话";
+          const allowOverCap = body.allowOverCap === true;
+          const sizeCap = allowOverCap ? RESEARCH_PACKAGE_MAX_MAX_BYTES : RESEARCH_PACKAGE_MAX_BYTES;
+          // Size from metadata before the task reads anything: the preview walks the same
+          // closure without loading payloads, so an over-cap selection is refused up
+          // front instead of after the read it was supposed to avoid.
+          const preflightStarted = performance.now();
+          let sized!: Awaited<ReturnType<typeof previewResearchPackage>>;
+          let preflightOk = false;
+          try {
+            sized = await previewResearchPackage(projectId, sessionId, body.level,
+              body.filePaths ? new Set(body.filePaths as string[]) : undefined,
+              body.level === "complete" && body.includeFullTrajectory === true,
+              body.level === "complete" && body.includeFullMemoryGraph === true);
+            if ((sized.archiveBytes ?? 0) > sizeCap)
+              return sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, "RESEARCH_PACKAGE_TOO_LARGE");
+            try {
+              assertResearchPackageExportCapacity(await measurePackageCapacity(store.dataDir), sized.archiveBytes ?? 0);
+            } catch (error) {
+              return sendError(response, 507, error instanceof Error ? error.message : "Insufficient capacity",
+                (error as { code?: string }).code);
+            }
+            preflightOk = true;
+          } finally {
+            apiLog.info("research-package.stage", { projectId, sessionId, level: body.level, mode: "export",
+              phase: "preflight", ms: Math.round((performance.now() - preflightStarted) * 10) / 10, ok: preflightOk,
+              ...(sized?.archiveBytes !== undefined ? { bytes: sized.archiveBytes } : {}) });
+          }
           try {
             const task = await packageExports.start({
               projectId, sessionId, level: body.level,
               selectedFiles: body.filePaths as string[] | undefined,
               includeFullTrajectory: body.level === "complete" && body.includeFullTrajectory === true,
               includeFullMemoryGraph: body.level === "complete" && body.includeFullMemoryGraph === true,
-              revision: body.revision,
+              revision: body.revision, observedRevision: sized.revision, allowOverCap,
             }, `${packageFileName}.sdresearch`);
             return sendJson(response, 202, task);
           } catch (error) { return sendError(response, 409, error instanceof Error ? error.message : "Unable to start export"); }
@@ -1407,7 +1662,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const researchPackageMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/research-package(?:\/(inspect|import|preview))?$/);
       if (researchPackageMatch) {
-        const projectId = decodeURIComponent(researchPackageMatch[1]!);
+        const projectId = decodePathParam(researchPackageMatch[1]!, "projectId");
         const sessionId = url.searchParams.get("sessionId") ?? undefined;
         const previewRead = request.method === "GET" && (!researchPackageMatch[2] || researchPackageMatch[2] === "preview");
         // Only the polling shape (`defaults=1`, what a mounted panel asks every
@@ -1435,7 +1690,10 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           if (researchPackageMatch[2] === "preview") {
             try {
               if (sessionId && url.searchParams.get("defaults") === "1") {
-                exportPreviews.watch(projectId, sessionId);
+                // Register the watcher without warming: `defaults()` below is
+                // this request's build, and a warm first would walk the evidence
+                // revision twice for the same dialog.
+                exportPreviews.watch(projectId, sessionId, false);
                 return sendJson(response, 200, await exportPreviews.defaults(projectId, sessionId, true));
               }
               return sendJson(response, 200, await previewResearchPackage(projectId, sessionId, level, selectedFiles, includeFullTrajectory, includeFullMemoryGraph));
@@ -1458,33 +1716,106 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
               throw error;
             }
           }
-          const input = await buildResearchPackageInput(projectId, sessionId, level, selectedFiles, undefined, undefined, includeFullTrajectory, includeFullMemoryGraph);
-          const result = await createResearchPackageAsync(input);
+          const allowOverCap = url.searchParams.get("allowOverCap") === "1";
+          const sizeCap = allowOverCap ? RESEARCH_PACKAGE_MAX_MAX_BYTES : RESEARCH_PACKAGE_MAX_BYTES;
+          // Size from metadata first: the preview measures the same closure without
+          // reading payloads, so the refusal costs a walk instead of the whole read.
+          const preflightStarted = performance.now();
+          let sized!: Awaited<ReturnType<typeof previewResearchPackage>>;
+          let preflightOk = false;
+          try {
+            sized = await previewResearchPackage(projectId, sessionId, level, selectedFiles,
+              includeFullTrajectory, includeFullMemoryGraph);
+            if ((sized.archiveBytes ?? 0) > sizeCap)
+              return sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, "RESEARCH_PACKAGE_TOO_LARGE");
+            // The archive streams straight into the response: with the 5 GiB default the old
+            // path held payload + tar + gzip and then copied the archive again for the body,
+            // which OOMed the API on a package the cap allowed (#1211 F2).
+            // This route writes the response, not a file: only its memory headroom is
+            // charged, so a short data volume cannot refuse a streamed download (#1216
+            // review 1).
+            try {
+              assertResearchPackageResponseExportCapacity(await measurePackageCapacity(store.dataDir), sized.archiveBytes ?? 0);
+            } catch (error) {
+              return sendError(response, 507, error instanceof Error ? error.message : "Insufficient capacity",
+                (error as { code?: string }).code);
+            }
+            preflightOk = true;
+          } finally {
+            apiLog.info("research-package.stage", { projectId, sessionId, level, mode: "download",
+              phase: "preflight", ms: Math.round((performance.now() - preflightStarted) * 10) / 10, ok: preflightOk,
+              ...(sized?.archiveBytes !== undefined ? { bytes: sized.archiveBytes } : {}) });
+          }
+          const input = await buildResearchPackageInput(projectId, sessionId, level, selectedFiles, undefined, undefined,
+            includeFullTrajectory, includeFullMemoryGraph, undefined, { streamObjects: true });
           const packageFileName = ((sessionId ? store.getSession(sessionId)?.title : undefined) || input.source.title || projectId).trim().replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, " ").slice(0, 120) || "科研会话";
           response.writeHead(200, {
             "cache-control": "no-store",
             "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(`${packageFileName}.sdresearch`)}`,
-            "content-length": result.bytes.byteLength,
             "content-type": "application/octet-stream",
             "x-content-type-options": "nosniff",
           });
-          response.end(Buffer.from(result.bytes));
+          const writeStarted = performance.now();
+          let writeOk = false;
+          try {
+            await writeResearchPackage(input, response, sizeCap);
+            writeOk = true;
+          } catch (error) {
+            // Headers are out already; a truncated body is the honest signal the client gets.
+            response.destroy(error instanceof Error ? error : undefined);
+          } finally {
+            apiLog.info("research-package.stage", { projectId, sessionId, level, mode: "download",
+              phase: "write", ms: Math.round((performance.now() - writeStarted) * 10) / 10, ok: writeOk });
+          }
           return;
         }
         if (request.method === "POST" && researchPackageMatch[2] === "inspect") {
-          const bytes = await readBytes(request, 256 * 1024 * 1024, "Research package");
-          const imported = researchPackageProvider.importReadOnly(bytes);
-          const inspection = {
-            manifest: imported.manifest,
-            packageChecksum: imported.receipt.packageChecksum,
-            files: imported.manifest.inventory,
-            recordsBytes: imported.receipt.importedRecordBytes,
-            objectCount: imported.receipt.importedObjectCount,
-            totalBytes: imported.manifest.inventory.reduce((sum, entry) => sum + entry.sizeBytes, 0),
-            valid: true as const,
-          };
-          cacheInspectedResearchPackage(projectId, inspection.packageChecksum, bytes, imported);
-          sendJson(response, 200, inspection);
+          // The archive lands on disk as it arrives and is parsed from there, so an
+          // upload never becomes one resident buffer (#1152 stage 2).
+          const upload = await createResearchPackageUpload(store.dataDir, "research-package-inspect");
+          try {
+            await readBytesToFile(request, RESEARCH_PACKAGE_UPLOAD_MAX_BYTES, "Research package", upload.packageFile);
+            // Bound the unpacking by the disk the restore can hold, so a highly
+            // compressible archive is refused before it fills the volume.
+            const opening = await measurePackageCapacity(store.dataDir);
+            // An inspect unpacks one copy and writes nothing else, so it is bounded at
+            // `free / 2`; the restore's three extra copies would refuse it (#1216 review 3).
+            const unpackBudget = researchPackageUnpackBudget(opening, RESEARCH_PACKAGE_MAX_MAX_BYTES, 1);
+            const imported = await importResearchPackageStreamed(createReadStream(upload.packageFile), {
+              objectDirectory: resolve(upload.directory, "objects"),
+              maxBytes: unpackBudget,
+            });
+            // An inspect writes nothing after this point: the unpacked objects are the
+            // ones the parser already wrote, and the upload file is the one it read.
+            // Its disk was bounded by `researchPackageUnpackBudget` above, so charging
+            // the restore's two remaining copies here would refuse a package that fits
+            // (#1200 review 3).
+            const inspection = {
+              manifest: imported.manifest,
+              packageChecksum: imported.receipt.packageChecksum,
+              files: imported.manifest.inventory,
+              recordsBytes: imported.receipt.importedRecordBytes,
+              objectCount: imported.receipt.importedObjectCount,
+              totalBytes: imported.manifest.inventory.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+              valid: true as const,
+            };
+            const { size } = await stat(upload.packageFile);
+            if (!cacheInspectedResearchPackage(projectId, inspection.packageChecksum, { ...upload, sizeBytes: size }, imported))
+              await rm(upload.directory, { recursive: true, force: true }).catch(() => undefined);
+            sendJson(response, 200, inspection);
+          } catch (error) {
+            // The streamed parse stops at the measured free-disk budget: that is a disk
+            // answer, not an internal failure. Measure before dropping the staged upload,
+            // so the message compares what the package needs with the space it met.
+            if ((error as { code?: string }).code === RESEARCH_PACKAGE_UNPACK_BUDGET_CODE) {
+              const capacity = await measurePackageCapacity(store.dataDir);
+              await rm(upload.directory, { recursive: true, force: true }).catch(() => undefined);
+              const refusal = researchPackageBudgetRefusal((error as { unpackedBytes?: number }).unpackedBytes ?? 0, capacity.freeDiskBytes);
+              return sendError(response, 507, refusal.message, RESEARCH_PACKAGE_UNPACK_BUDGET_CODE);
+            }
+            await rm(upload.directory, { recursive: true, force: true }).catch(() => undefined);
+            throw error;
+          }
           return;
         }
         if (request.method === "POST" && researchPackageMatch[2] === "import") {
@@ -1493,11 +1824,66 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           const reusable = cached && cached.projectId === projectId && cached.expiresAt > Date.now() ? cached : undefined;
           if (cached && cached.expiresAt <= Date.now()) removeInspectedResearchPackage(checksum!);
           if (checksum && !reusable && Number(request.headers["content-length"] ?? "0") === 0) return sendError(response, 409, "Inspected package expired; upload it again");
-          const bytes = reusable
-            ? reusable.bytes
-            : await readBytes(request, 256 * 1024 * 1024, "Research package");
-          if (reusable) removeInspectedResearchPackage(checksum!);
-          sendJson(response, 201, await persistImportedResearchPackage(projectId, sessionId, bytes, reusable?.imported));
+          if (!reusable) {
+            // Refuse before a long upload when the machine cannot hold the work, and
+            // say what is missing rather than failing halfway through the restore.
+            try {
+              assertResearchPackageUploadCapacity(await measurePackageCapacity(store.dataDir),
+                Number(request.headers["content-length"] ?? "0"));
+            } catch (error) {
+              return sendError(response, 507, error instanceof Error ? error.message : "Insufficient capacity",
+                (error as { code?: string }).code);
+            }
+          }
+          let source: ImportedPackageSource;
+          let owned: string | undefined;
+          let imported: ImportedResearchPackage;
+          if (reusable) {
+            // Pin the upload for this import: another inspect would evict the entry and
+            // delete the directory the restore is still reading (#1200 review 6).
+            reusable.pinned += 1;
+            removeInspectedResearchPackage(checksum!);
+            owned = reusable.directory;
+            imported = reusable.imported;
+            source = { imported, packageFile: reusable.packageFile };
+          } else {
+            const upload = await createResearchPackageUpload(store.dataDir, "research-package-import");
+            owned = upload.directory;
+            try {
+              await readBytesToFile(request, RESEARCH_PACKAGE_UPLOAD_MAX_BYTES, "Research package", upload.packageFile);
+              const opening = await measurePackageCapacity(store.dataDir);
+              imported = await importResearchPackageStreamed(createReadStream(upload.packageFile), {
+                objectDirectory: resolve(upload.directory, "objects"),
+                maxBytes: researchPackageUnpackBudget(opening, RESEARCH_PACKAGE_MAX_MAX_BYTES),
+              });
+              source = { imported, packageFile: upload.packageFile };
+            } catch (error) {
+              if ((error as { code?: string }).code === RESEARCH_PACKAGE_UNPACK_BUDGET_CODE) {
+                const capacity = await measurePackageCapacity(store.dataDir);
+                await rm(upload.directory, { recursive: true, force: true }).catch(() => undefined);
+                const refusal = researchPackageBudgetRefusal((error as { unpackedBytes?: number }).unpackedBytes ?? 0, capacity.freeDiskBytes);
+                return sendError(response, 507, refusal.message, RESEARCH_PACKAGE_UNPACK_BUDGET_CODE);
+              }
+              await rm(upload.directory, { recursive: true, force: true }).catch(() => undefined);
+              throw error;
+            }
+          }
+          try {
+            // The compressed upload says nothing about the unpacked work: check what the
+            // restore will write and hold now that the archive has been parsed.
+            try {
+              assertResearchPackageRestoreCapacity(await measurePackageCapacity(store.dataDir),
+                restoreSizeOf(imported.manifest.inventory, imported.receipt.importedRecordBytes));
+            } catch (error) {
+              return sendError(response, 507, error instanceof Error ? error.message : "Insufficient capacity",
+                (error as { code?: string }).code);
+            }
+            sendJson(response, 201, await persistImportedResearchPackage(projectId, sessionId, source));
+          } finally {
+            // The restore has already copied the archive into its snapshot and read
+            // every object it needed, so the upload is disposable now.
+            if (owned) await rm(owned, { recursive: true, force: true }).catch(() => undefined);
+          }
           return;
         }
         return sendError(response, 405, "Unsupported research package operation");
@@ -1746,13 +2132,13 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       const proxyServerMatch = url.pathname.match(/^\/api\/proxy\/servers\/([^/]+)$/);
       if (proxyServerMatch && request.method === "PUT") {
         sendJson(response, 200, await store.updateProxyServer(
-          decodeURIComponent(proxyServerMatch[1]!),
+          decodePathParam(proxyServerMatch[1]!, "serverId"),
           await readJson<UpdateProxyServerRequest>(request),
         ));
         return;
       }
       if (proxyServerMatch && request.method === "DELETE") {
-        const serverId = decodeURIComponent(proxyServerMatch[1]!);
+        const serverId = decodePathParam(proxyServerMatch[1]!, "serverId");
         await store.deleteProxyServer(serverId);
         sendJson(response, 200, { deleted: serverId });
         return;
@@ -1808,12 +2194,67 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         }
         return;
       }
+      // One write for a whole list (the page's "Enable all"/"Disable all"): every row a
+      // page lists brings the name JiuwenSwarm knows it by, so this stays a single
+      // request instead of one per skill, and only ids JiuwenSwarm does not have cost
+      // the shared skills listing. `skills-batch` rather than a `/skills/state` child
+      // because the by-name route below is one path segment wide and a skill may
+      // itself be named `state`.
+      if (url.pathname === "/api/jiuwenswarm/skills-batch" && request.method === "PUT") {
+        if (!jiuwenSwarm) throw new ApiStatusError(409, "Skills are switched in JiuwenSwarm only when it is the agent backend");
+        const body = await readJson<{ enabled?: unknown; targets?: unknown }>(request);
+        if (typeof body.enabled !== "boolean") throw new ApiStatusError(400, "enabled must be true or false");
+        if (!Array.isArray(body.targets) || body.targets.length > 1000) {
+          throw new ApiStatusError(400, "targets must be an array of at most 1000 skills");
+        }
+        const targets = body.targets.map((raw): JiuwenSwarmSkillSwitchTarget => {
+          if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+            throw new ApiStatusError(400, "each target must be an object");
+          }
+          const { name, skillId } = raw as { name?: unknown; skillId?: unknown };
+          if (name === undefined && skillId === undefined) {
+            throw new ApiStatusError(400, "a target needs a name or a skillId");
+          }
+          // Only the shape of the body is checked here. Whether the name can be
+          // switched is a result for that target, because a listed JiuwenSwarm
+          // name may carry a space or another script and must not fail the batch.
+          if (name !== undefined && typeof name !== "string") {
+            throw new ApiStatusError(400, "a name must be a string");
+          }
+          if (skillId !== undefined && (typeof skillId !== "string" || skillId === "")) {
+            throw new ApiStatusError(400, "skillId must be a non-empty string");
+          }
+          return {
+            ...(name === undefined ? {} : { name }),
+            ...(skillId === undefined ? {} : { skillId }),
+          };
+        });
+        sendJson(response, 200, {
+          enabled: body.enabled,
+          results: await switchJiuwenSwarmSkills({
+            bundledSkillIds: BUNDLED_SKILL_IDS,
+            config: jiuwenSwarm,
+            enabled: body.enabled,
+            resolveSkill: (id) => {
+              const snapshot = skillCatalog.resolve([id])[0];
+              // `resolve` throws its own `Skill not found: <id>`, so this only
+              // keeps the row's message named instead of a TypeError if a
+              // catalog ever answers an empty list. The throw stays inside the
+              // per-target try, which is what turns it into a result row.
+              if (!snapshot) throw new Error(`Skill not found: ${id}`);
+              return snapshot;
+            },
+            targets,
+          }),
+        });
+        return;
+      }
       const jiuwenSwarmSkillMatch = url.pathname.match(/^\/api\/jiuwenswarm\/skills\/([^/]+)$/);
       if (jiuwenSwarmSkillMatch && request.method === "PUT") {
         if (!jiuwenSwarm) throw new ApiStatusError(409, "Skills are switched in JiuwenSwarm only when it is the agent backend");
         const body = await readJson<{ enabled?: unknown }>(request);
         if (typeof body.enabled !== "boolean") throw new ApiStatusError(400, "enabled must be true or false");
-        const name = decodeURIComponent(jiuwenSwarmSkillMatch[1]!);
+        const name = decodePathParam(jiuwenSwarmSkillMatch[1]!, "name");
         try {
           await setJiuwenSwarmSkillEnabled(jiuwenSwarm, name, body.enabled);
         } catch (error) {
@@ -1827,10 +2268,17 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (!jiuwenSwarm) throw new ApiStatusError(409, "Skills are switched in JiuwenSwarm only when it is the agent backend");
         const body = await readJson<{ enabled?: unknown }>(request);
         if (typeof body.enabled !== "boolean") throw new ApiStatusError(400, "enabled must be true or false");
-        const skillId = decodeURIComponent(jiuwenSwarmSkillByIdMatch[1]!);
+        const skillId = decodePathParam(jiuwenSwarmSkillByIdMatch[1]!, "skillId");
         let snapshot: RuntimeSkillSnapshot;
         try {
-          snapshot = skillCatalog.resolve([skillId])[0]!;
+          const resolved = skillCatalog.resolve([skillId])[0];
+          // `resolve` drops a saved selection naming a bundled package that
+          // failed to load, so it answers an empty list instead of throwing.
+          // That package has no snapshot to import: answer 404 as for an id
+          // that was never installed, not a TypeError the catch below would
+          // report as HTTP 502.
+          if (!resolved) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${skillId}`);
+          snapshot = resolved;
         } catch (error) {
           throw new ApiStatusError(404, error instanceof Error ? error.message : String(error));
         }
@@ -1854,23 +2302,17 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           sendJson(response, 200, { enabled: body.enabled, name: existingName, skillId });
           return;
         }
-        if (!body.enabled) {
+        // Persist a disable even before a default-enabled bundled skill is first used.
+        if (!body.enabled && !BUNDLED_SKILL_IDS.some((id) => id === skillId)) {
           sendJson(response, 200, { enabled: false, name: null, skillId });
           return;
         }
-        const tempRoot = join(tmpdir(), randomUUID());
-        const packagesRoot = join(tempRoot, "packages");
         try {
-          await prepareSkillSandbox(packagesRoot, join(tempRoot, "workspace"), [snapshot]);
-          const imported = await importSkillsToJiuwenSwarm(jiuwenSwarm, [{ hash: snapshot.hash, id: snapshot.id }], packagesRoot);
-          const name = imported.get(snapshot.id);
-          if (!name) throw new ApiStatusError(502, "JiuwenSwarm did not import the skill");
-          await setJiuwenSwarmSkillEnabled(jiuwenSwarm, name, true);
-          sendJson(response, 200, { enabled: true, name, skillId });
+          const name = await importJiuwenSwarmSkill(jiuwenSwarm, snapshot);
+          await setJiuwenSwarmSkillEnabled(jiuwenSwarm, name, body.enabled);
+          sendJson(response, 200, { enabled: body.enabled, name, skillId });
         } catch (error) {
           throw new ApiStatusError(502, error instanceof Error ? error.message : String(error));
-        } finally {
-          await rm(tempRoot, { force: true, recursive: true });
         }
         return;
       }
@@ -2000,7 +2442,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const legacyCancelRunMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/run\/cancel$/);
       if (legacyCancelRunMatch && request.method === "POST") {
-        const sessionId = decodeURIComponent(legacyCancelRunMatch[1]!);
+        const sessionId = decodePathParam(legacyCancelRunMatch[1]!, "sessionId");
         await cancelCurrentSessionRun(response, store, sessionId, true);
         scheduleSessionRuns(store, runnerClient, provenanceRecorder, mcpBroker, webBroker, mcpRegistry, mcpCatalog,
           artifactManager, paperService, remoteCompute, skillCatalog, skillLibraryCatalog,
@@ -2010,7 +2452,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const teardownKernelMatch = url.pathname.match(/^\/api\/runtime-status\/kernels\/([^/]+)\/teardown$/);
       if (teardownKernelMatch && request.method === "POST") {
-        const kernelId = decodeURIComponent(teardownKernelMatch[1]!);
+        const kernelId = decodePathParam(teardownKernelMatch[1]!, "kernelId");
         sendJson(response, 200, await runnerClient.teardownKernel(
           kernelId,
           "User cleared the persistent Kernel from Runtime status",
@@ -2029,7 +2471,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const runnerDetail = url.pathname.match(/^\/api\/runners\/([^/]+)$/);
       if (runnerDetail && request.method === "GET" && runnerDetail[1] !== "npu") {
-        const id = decodeURIComponent(runnerDetail[1]!);
+        const id = decodePathParam(runnerDetail[1]!, "runnerId");
         if (id !== "local" && !store.getRemoteHost(id)) return sendError(response, 404, "Runner not found");
         sendJson(response, 200, await runnerTarget(store, runnerClient, remoteCompute, id, { reachability: "now" }));
         return;
@@ -2138,7 +2580,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const runnerNpuMatch = url.pathname.match(/^\/api\/runners\/([^/]+)\/npu-devices$/);
       if (runnerNpuMatch && request.method === "PUT") {
-        const runnerId = decodeURIComponent(runnerNpuMatch[1]!);
+        const runnerId = decodePathParam(runnerNpuMatch[1]!, "runnerId");
         const body = await readJson<{ devices?: unknown }>(request);
         const devices = body.devices;
         if (!Array.isArray(devices) || devices.some((entry) => typeof entry !== "number")) {
@@ -2229,7 +2671,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const remoteRunnerActionMatch = url.pathname.match(/^\/api\/(?:remote-hosts\/([^/]+)\/runner|runners\/([^/]+))\/(connect|disconnect)$/);
       if (remoteRunnerActionMatch && request.method === "POST") {
-        const host = store.getRemoteHost(decodeURIComponent((remoteRunnerActionMatch[1] ?? remoteRunnerActionMatch[2])!));
+        const host = store.getRemoteHost(decodePathParam((remoteRunnerActionMatch[1] ?? remoteRunnerActionMatch[2])!, "host"));
         if (!host) return sendError(response, 404, "Remote host not found");
         if (remoteRunnerActionMatch[3] === "disconnect") {
           sendJson(response, 200, await remoteCompute.disconnectRunner(host.id));
@@ -2252,7 +2694,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       const remoteConnectLogMatch = url.pathname.match(/^\/api\/runners\/([^/]+)\/connect-log$/)
         ?? url.pathname.match(/^\/api\/remote-hosts\/([^/]+)\/runner\/connect-log$/);
       if (remoteConnectLogMatch && request.method === "GET") {
-        const hostId = decodeURIComponent(remoteConnectLogMatch[1]!);
+        const hostId = decodePathParam(remoteConnectLogMatch[1]!, "hostId");
         if (hostId !== "local" && !store.getRemoteHost(hostId)) return sendError(response, 404, "Runner not found");
         sendJson(response, 200, { entries: remoteCompute.connectLog(hostId), hostId } satisfies RemoteConnectLog);
         return;
@@ -2308,7 +2750,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const skillReviewConfirmMatch = url.pathname.match(/^\/api\/skill-review-drafts\/([^/]+)\/confirm$/);
       if (skillReviewConfirmMatch && request.method === "POST") {
-        const draftId = decodeURIComponent(skillReviewConfirmMatch[1]!);
+        const draftId = decodePathParam(skillReviewConfirmMatch[1]!, "draftId");
         const body = await readJson<ConfirmSkillReviewDraftRequest>(request);
         const requestedLibraryId = body.libraryId?.trim();
         const libraryId = requestedLibraryId || DEFAULT_WRITABLE_SKILL_LIBRARY_ID;
@@ -2364,19 +2806,23 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
             versionId: commit.version.id,
           };
         });
+        // The publication also installed the package into the catalog; that set is
+        // what `resolveRuntimeSettings` resolves `all` mode from and what a run
+        // stages, so every other catalog mutation refreshes it too.
+        store.setAvailableSkillIds(skillCatalog.ids());
         sendJson(response, 201, published);
         return;
       }
       const skillReviewDraftMatch = url.pathname.match(/^\/api\/skill-review-drafts\/([^/]+)$/);
       if (skillReviewDraftMatch && request.method === "GET") {
-        const draftId = decodeURIComponent(skillReviewDraftMatch[1]!);
+        const draftId = decodePathParam(skillReviewDraftMatch[1]!, "draftId");
         const draft = await skillCatalog.getReviewDraft(draftId);
         if (!draft) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill review draft not found: ${draftId}`);
         sendJson(response, 200, draft);
         return;
       }
       if (skillReviewDraftMatch && request.method === "DELETE") {
-        const draftId = decodeURIComponent(skillReviewDraftMatch[1]!);
+        const draftId = decodePathParam(skillReviewDraftMatch[1]!, "draftId");
         await skillCatalog.discardReviewDraft(draftId);
         sendJson(response, 200, { discarded: draftId });
         return;
@@ -2395,13 +2841,13 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/specialists") {
-        const body = await readSpecialistBody<CreateSpecialistRequest>(request);
+        const body = await readJson<CreateSpecialistRequest>(request);
         await answerSpecialistRoute(response, request, url.pathname, 201, () => store.createSpecialist(body));
         return;
       }
       const specialistMatch = url.pathname.match(/^\/api\/specialists\/([^/]+)$/);
       if (specialistMatch && request.method === "PUT") {
-        const body = await readSpecialistBody<UpdateSpecialistRequest>(request);
+        const body = await readJson<UpdateSpecialistRequest>(request);
         await answerSpecialistRoute(response, request, url.pathname, 200, () => store.updateSpecialist(specialistMatch[1]!, body));
         return;
       }
@@ -2420,10 +2866,53 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       if (request.method === "POST" && url.pathname === "/api/skills/import") {
         const upload = await readMultipartSkill(request);
-        const detail = await skillCatalog.import(upload.filename, upload.bytes);
+        const onDuplicate = url.searchParams.get("onDuplicate");
+        if (onDuplicate !== null && onDuplicate !== "rename") {
+          throw new ApiStatusError(400, "onDuplicate must be rename when present");
+        }
+        const detail = await skillCatalog.import(
+          upload.filename,
+          upload.bytes,
+          onDuplicate === "rename" ? { onDuplicate: "rename" } : {},
+        );
         store.setAvailableSkillIds(skillCatalog.ids());
         sendJson(response, 201, detail);
         return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/skills/import-git/jobs") {
+        // The import runs in the API process, not in this request: the reader
+        // may leave 设置 while the packages are installed.
+        let job;
+        try {
+          job = startGitSkillImportJob(
+            skillCatalog,
+            await readJson<StartGitSkillImportJobRequest>(request),
+            () => store.setAvailableSkillIds(skillCatalog.ids()),
+          );
+        } catch (error) {
+          if (error instanceof Error && /already running/.test(error.message)) {
+            throw new ApiStatusError(409, error.message);
+          }
+          throw error;
+        }
+        sendJson(response, 202, job);
+        return;
+      }
+      const gitImportJobMatch = url.pathname.match(/^\/api\/skills\/import-git\/jobs\/([^/]+)$/);
+      if (gitImportJobMatch) {
+        const jobId = decodePathParam(gitImportJobMatch[1]!, "jobId");
+        if (request.method === "GET") {
+          const job = getGitSkillImportJob(jobId);
+          if (!job) throw new ApiStatusError(404, "Git Skill import job not found");
+          sendJson(response, 200, job);
+          return;
+        }
+        if (request.method === "DELETE") {
+          const job = cancelGitSkillImportJob(jobId);
+          if (!job) throw new ApiStatusError(404, "Git Skill import job not found");
+          sendJson(response, 202, job);
+          return;
+        }
       }
       if (request.method === "POST" && url.pathname === "/api/skills/import-git/inspect") {
         sendJson(response, 200, await skillCatalog.inspectGitRepository(
@@ -2463,7 +2952,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
 
       const skillDeletionImpactMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/deletion-impact$/);
       if (skillDeletionImpactMatch && request.method === "GET") {
-        const skillId = decodeURIComponent(skillDeletionImpactMatch[1]!);
+        const skillId = decodePathParam(skillDeletionImpactMatch[1]!, "skillId");
         const skill = skillCatalog.get(skillId);
         if (!skill) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${skillId}`);
         const impact = store.getSkillDeletionImpact(skillId);
@@ -2479,23 +2968,54 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       const skillVersionMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/versions\/([^/]+)$/);
       if (skillVersionMatch && request.method === "GET") {
         sendJson(response, 200, await skillCatalog.getSkillVersion(
-          decodeURIComponent(skillVersionMatch[1]!),
-          decodeURIComponent(skillVersionMatch[2]!),
+          decodePathParam(skillVersionMatch[1]!, "skillId"),
+          decodePathParam(skillVersionMatch[2]!, "version"),
         ));
         return;
       }
       const skillVersionsMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/versions$/);
       if (skillVersionsMatch && request.method === "GET") {
-        sendJson(response, 200, await skillCatalog.listSkillVersions(decodeURIComponent(skillVersionsMatch[1]!)));
+        sendJson(response, 200, await skillCatalog.listSkillVersions(decodePathParam(skillVersionsMatch[1]!, "skillId")));
+        return;
+      }
+
+      const skillFileRenameMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/files\/(.+)\/rename$/);
+      if (skillFileRenameMatch && request.method === "POST") {
+        sendJson(response, 200, await skillCatalog.renameFile(
+          decodePathParam(skillFileRenameMatch[1]!, "skillId"),
+          decodePathParam(skillFileRenameMatch[2]!, "filePath"),
+          await readJson<RenameSkillFileRequest>(request),
+        ));
         return;
       }
 
       const skillFileMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/files\/(.+)$/);
       if (skillFileMatch && request.method === "PUT") {
         sendJson(response, 200, await skillCatalog.updateFile(
-          decodeURIComponent(skillFileMatch[1]!),
-          decodeURIComponent(skillFileMatch[2]!),
+          decodePathParam(skillFileMatch[1]!, "skillId"),
+          decodePathParam(skillFileMatch[2]!, "filePath"),
           await readJson<UpdateSkillFileRequest>(request),
+        ));
+        return;
+      }
+      if (skillFileMatch && request.method === "DELETE") {
+        sendJson(response, 200, await skillCatalog.deleteFile(
+          decodePathParam(skillFileMatch[1]!, "skillId"),
+          decodePathParam(skillFileMatch[2]!, "filePath"),
+          await readJson<DeleteSkillFileRequest>(request),
+        ));
+        return;
+      }
+
+      const skillMarkdownMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/skill-md$/);
+      if (skillMarkdownMatch && request.method === "GET") {
+        sendJson(response, 200, skillCatalog.readSkillMarkdown(decodePathParam(skillMarkdownMatch[1]!, "skillId")));
+        return;
+      }
+      if (skillMarkdownMatch && request.method === "PUT") {
+        sendJson(response, 200, await skillCatalog.updateSkillMarkdown(
+          decodePathParam(skillMarkdownMatch[1]!, "skillId"),
+          await readJson<UpdateSkillMarkdownRequest>(request),
         ));
         return;
       }
@@ -2503,27 +3023,41 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       const skillResourceMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/resources\/(.+)$/);
       if (skillResourceMatch && request.method === "GET") {
         sendJson(response, 200, skillCatalog.readCurrentResource(
-          decodeURIComponent(skillResourceMatch[1]!),
-          decodeURIComponent(skillResourceMatch[2]!),
+          decodePathParam(skillResourceMatch[1]!, "skillId"),
+          decodePathParam(skillResourceMatch[2]!, "resourcePath"),
         ));
+        return;
+      }
+
+      const skillPackageMatch = url.pathname.match(/^\/api\/skills\/([^/]+)\/package$/);
+      if (skillPackageMatch && request.method === "GET") {
+        const archive = skillCatalog.exportPackage(decodePathParam(skillPackageMatch[1]!, "skillId"));
+        response.writeHead(200, {
+          "cache-control": "no-store",
+          "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(archive.filename)}`,
+          "content-length": String(archive.bytes.byteLength),
+          "content-type": "application/zip",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(archive.bytes);
         return;
       }
 
       const skillMatch = url.pathname.match(/^\/api\/skills\/([^/]+)$/);
       if (skillMatch && request.method === "GET") {
-        const skillId = decodeURIComponent(skillMatch[1]!);
+        const skillId = decodePathParam(skillMatch[1]!, "skillId");
         const detail = skillCatalog.get(skillId);
         if (!detail) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${skillId}`);
         sendJson(response, 200, detail);
         return;
       }
       if (skillMatch && request.method === "PUT") {
-        const skillId = decodeURIComponent(skillMatch[1]!);
+        const skillId = decodePathParam(skillMatch[1]!, "skillId");
         sendJson(response, 200, await skillCatalog.update(skillId, await readJson<UpdateSkillRequest>(request)));
         return;
       }
       if (skillMatch && request.method === "DELETE") {
-        const skillId = decodeURIComponent(skillMatch[1]!);
+        const skillId = decodePathParam(skillMatch[1]!, "skillId");
         const skill = skillCatalog.get(skillId);
         if (!skill) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${skillId}`);
         const impact: SkillDeletionImpact = store.getSkillDeletionImpact(skillId);
@@ -2542,7 +3076,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const runnerManagement = url.pathname.match(/^\/api\/(?:remote-hosts|runners)\/([^/]+)\/(environment-setup|environment-revisions|environments(?:\/[^/]+(?:\/(?:install|uninstall))?)?|workspaces(?:\/[^/]+(?:\/files)?)?)$/);
       if (runnerManagement) {
-        const hostId = decodeURIComponent(runnerManagement[1]!);
+        const hostId = decodePathParam(runnerManagement[1]!, "hostId");
         const host = store.getRemoteHost(hostId);
         if (hostId !== "local" && !host) return sendError(response, 404, "Runner not found");
         const operation = runnerManagement[2]!;
@@ -2555,7 +3089,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         catch (error) { return sendError(response, 503, error instanceof Error ? error.message : "Connect this Runner first"); }
         const workspaceFiles = operation.match(/^workspaces\/([^/]+)\/files$/);
         if (workspaceFiles && request.method === "GET") {
-          const sessionId = decodeURIComponent(workspaceFiles[1]!);
+          const sessionId = decodePathParam(workspaceFiles[1]!, "sessionId");
           const binding = (await runnerWorkspaceBindings(store, hostId)).find((item) => item.sessionId === sessionId);
           if (!binding) return sendError(response, 404, "Workspace binding not found");
           const files = hostId === "local" ? await listWorkspaceFiles(store, sessionId)
@@ -2564,7 +3098,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           return;
         }
         if (operation.startsWith("workspaces/") && request.method === "DELETE") {
-          const sessionId = decodeURIComponent(operation.slice("workspaces/".length));
+          const sessionId = decodePathParam(operation.slice("workspaces/".length), "sessionId");
           store.assertSessionWritable(sessionId);
           const binding = (await runnerWorkspaceBindings(store, hostId)).find((item) => item.sessionId === sessionId);
           if (!binding) return sendError(response, 404, "Workspace binding not found");
@@ -2621,9 +3155,10 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const environmentInstallMatch = url.pathname.match(/^\/api\/environments\/([^/]+)\/install$/);
       if (environmentInstallMatch && request.method === "POST") {
-        const body = await readJson<InstallEnvironmentRequest>(request);
-        const environmentId = decodeURIComponent(environmentInstallMatch[1]!);
-        if (body.packages.some((value) => value.trim().toLowerCase().endsWith(".whl"))) {
+        const body = await readJsonValue<InstallEnvironmentRequest>(request);
+        const packages = readEnvironmentPackages(body);
+        const environmentId = decodePathParam(environmentInstallMatch[1]!, "environmentId");
+        if (packages.some((value) => value.trim().toLowerCase().endsWith(".whl"))) {
           return sendError(
             response,
             400,
@@ -2644,9 +3179,10 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const environmentUninstallMatch = url.pathname.match(/^\/api\/environments\/([^/]+)\/uninstall$/);
       if (environmentUninstallMatch && request.method === "POST") {
-        const body = await readJson<UninstallEnvironmentRequest>(request);
-        const environmentId = decodeURIComponent(environmentUninstallMatch[1]!);
-        const revision = await runnerClient.uninstallEnvironment(environmentId, body);
+        const body = await readJsonValue<UninstallEnvironmentRequest>(request);
+        const packages = readEnvironmentPackages(body);
+        const environmentId = decodePathParam(environmentUninstallMatch[1]!, "environmentId");
+        const revision = await runnerClient.uninstallEnvironment(environmentId, { packages });
         await syncScientificEnvironmentCatalog(store, runnerClient, provenanceRecorder);
         const environment = store.listEnvironments().find((candidate) => candidate.id === environmentId);
         if (!environment) throw new Error("Updated environment disappeared from the runner catalog");
@@ -2655,7 +3191,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const environmentMatch = url.pathname.match(/^\/api\/environments\/([^/]+)$/);
       if (environmentMatch && request.method === "DELETE") {
-        const environmentId = decodeURIComponent(environmentMatch[1]!);
+        const environmentId = decodePathParam(environmentMatch[1]!, "environmentId");
         await runnerClient.deleteEnvironment(environmentId);
         await syncScientificEnvironmentCatalog(store, runnerClient, provenanceRecorder);
         sendJson(response, 200, { deleted: environmentId });
@@ -2669,7 +3205,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
 
       const modelConnectivityMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/test$/);
       if (modelConnectivityMatch && request.method === "POST") {
-        const modelId = decodeURIComponent(modelConnectivityMatch[1]!);
+        const modelId = decodePathParam(modelConnectivityMatch[1]!, "modelId");
         const savedProfile = store.getModel(modelId);
         if (!savedProfile) return sendError(response, 404, "Model not found");
         // Store edits mutate the saved object. Keep the approved revision frozen
@@ -2690,6 +3226,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         const tested = await modelConnectivityTests.run(`${modelId}:${profile.updatedAt}:${consent.compatibility === true}`, () => testModelConnectivity({
           compatibility: consent.compatibility === true,
           allowMissingToken: store.modelAllowsMissingToken(profile),
+          timeoutMs: modelConnectivityTimeoutMs(),
 
           apiToken: store.getModelApiToken(modelId),
           profile,
@@ -3011,6 +3548,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           },
           {
             allowUnconfiguredModel: body.modelId === undefined && body.settingsOverrides?.modelId === undefined,
+            requireEnabledSpecialist: true,
             selectFallbackModel: true,
           },
         ));
@@ -3027,8 +3565,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       // first, which for a long run is several megabytes nobody asked for.
       const sessionSubagentMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)$/);
       if (sessionSubagentMatch && request.method === "GET") {
-        const sessionId = decodeURIComponent(sessionSubagentMatch[1]!);
-        const subagentId = decodeURIComponent(sessionSubagentMatch[2]!);
+        const sessionId = decodePathParam(sessionSubagentMatch[1]!, "sessionId");
+        const subagentId = decodePathParam(sessionSubagentMatch[2]!, "subagentId");
         if (!store.getSession(sessionId)) return sendError(response, 404, `Session not found: ${sessionId}`);
         const child = store.getSubagent(sessionId, subagentId);
         if (child === undefined) return sendError(response, 404, `Subagent not found: ${subagentId}`);
@@ -3037,8 +3575,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const stopSubagentMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)\/stop$/);
       if (stopSubagentMatch && request.method === "POST") {
-        const sessionId = decodeURIComponent(stopSubagentMatch[1]!);
-        const subagentId = decodeURIComponent(stopSubagentMatch[2]!);
+        const sessionId = decodePathParam(stopSubagentMatch[1]!, "sessionId");
+        const subagentId = decodePathParam(stopSubagentMatch[2]!, "subagentId");
         if (!store.getSession(sessionId)) return sendError(response, 404, `Session not found: ${sessionId}`);
         if (!stopSessionSubagent(store, sessionId, subagentId)) sendError(response, 404, `Subagent not found: ${subagentId}`);
         else sendJson(response, 200, { stopped: true, sessionId, subagentId });
@@ -3145,8 +3683,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           return sendError(response, 409, "Cannot change archive state during an active run");
         }
         const isArchive = sessionArchiveMatch[2] === "archive";
-        if (isArchive && (await runnerClient.health().catch(() => undefined))?.scientificEnvs?.available) {
-          await runnerClient.teardownKernels(sessionArchiveMatch[1]!, "Session was archived; persistent memory was lost");
+        if (isArchive) {
+          await teardownSessionKernels(sessionArchiveMatch[1]!, "Session was archived; persistent memory was lost");
         }
         const updated = isArchive
           ? await store.archiveSession(sessionArchiveMatch[1]!)
@@ -3265,9 +3803,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         // recording a no-op re-selection and the "from" side of the audit entry.
         const previousApprovalMode = requestedApprovalMode ? store.getSession(sessionId)?.approvalMode : undefined;
         if (requestedApprovalMode && previousApprovalMode !== requestedApprovalMode) {
-          const teardown = (await runnerClient.health().catch(() => undefined))?.scientificEnvs?.available
-            ? await runnerClient.teardownKernels(sessionId, "Approval mode changed; persistent memory was lost")
-            : undefined;
+          const teardown = await teardownSessionKernels(sessionId, "Approval mode changed; persistent memory was lost");
           const modeChange = await store.setApprovalMode(
             sessionId,
             requestedApprovalMode,
@@ -3305,9 +3841,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           .some((run) => run.settingsSnapshot.ideaTreeEnabled)
           ? ideaTreeRepository(sessionMatch[1]!)
           : undefined;
-        if ((await runnerClient.health().catch(() => undefined))?.scientificEnvs?.available) {
-          await runnerClient.teardownKernels(sessionMatch[1]!, "Session was deleted; persistent memory was lost");
-        }
+        // Before the record disappears: once it is gone nothing can name the
+        // kernels left behind, so the teardown attempt is unconditional.
+        await teardownSessionKernels(sessionMatch[1]!, "Session was deleted; persistent memory was lost");
         // Cancel delayed and active Reviewer work while its durable task
         // records still exist. Otherwise a quiet-window timer can wake after
         // deletion and attempt to read a Session that no longer exists.
@@ -3448,7 +3984,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           body.action,
           body.resource,
           body.summary,
-          { executionId: body.executionId, toolCallId: body.toolCallId },
+          { description: body.description, executionId: body.executionId, toolCallId: body.toolCallId },
         ));
         return;
       }
@@ -3561,8 +4097,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         /^\/api\/sessions\/([^/]+)\/web-pages\/([^/]+)\/content$/,
       );
       if (webPageContentMatch && request.method === "GET") {
-        const sessionId = decodeURIComponent(webPageContentMatch[1]!);
-        const webPageId = decodeURIComponent(webPageContentMatch[2]!);
+        const sessionId = decodePathParam(webPageContentMatch[1]!, "sessionId");
+        const webPageId = decodePathParam(webPageContentMatch[2]!, "webPageId");
         if (!store.getSession(sessionId)) return sendError(response, 404, "Session not found");
         if (!memoryGraphEnabled()) {
           // Mirror the toggle-off shape of the other /api/memory/* endpoints:
@@ -3578,8 +4114,15 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           // without serialising the whole subgraph.
           const { contentHash, reason } =
             await memoryGraphClient.getWebPageContentHash(sessionId, webPageId);
-          if (reason === "memory_graph_unreachable") {
-            return sendError(response, 502, "memory graph unreachable");
+          // A reason means the graph could not answer: unreachable, busy, or
+          // refusing this installation's credential. None of those mean the
+          // WebPage is gone, so every reason must stay a 502 — folding an auth
+          // rejection into the 404 would tell the reader their page no longer
+          // exists. The client maps 401/403 to `memory_graph_unauthorized`.
+          if (reason) {
+            return sendError(response, 502, reason === "memory_graph_unauthorized"
+              ? "memory graph rejected the internal token"
+              : "memory graph unreachable");
           }
           if (typeof contentHash !== "string" || !/^[a-f0-9]{64}$/.test(contentHash)) {
             return sendError(response, 404, "WebPage not found or has no content_hash");
@@ -3636,6 +4179,29 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         return;
       }
 
+      // Publish one existing workspace file as an Artifact. The model does this
+      // through `declare_artifact`; a cancelled or failed run never reaches that
+      // call, so the reader gets an explicit route that records the version
+      // under the run that wrote the file (`turnId`), which is what makes it
+      // appear in artifact-outputs.
+      const workspaceArtifactsMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/workspace\/artifacts$/);
+      if (workspaceArtifactsMatch && request.method === "POST") {
+        const sessionId = workspaceArtifactsMatch[1]!;
+        store.assertSessionWritable(sessionId);
+        const body = await readJson<Record<string, unknown> | null>(request);
+        const path = body?.path;
+        const runId = body?.runId;
+        if (typeof path !== "string" || typeof runId !== "string") {
+          return sendError(response, 400, "path and runId are required");
+        }
+        sendJson(response, 201, await publishWorkspaceArtifact(store, provenanceRecorder, {
+          path,
+          runId,
+          sessionId,
+        }));
+        return;
+      }
+
       const workspaceUploadMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/workspace\/upload$/);
       if (workspaceUploadMatch && request.method === "POST") {
         const sessionId = workspaceUploadMatch[1]!;
@@ -3649,6 +4215,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         };
         const parts = await readMultipartUploads(request, uploadLimits.maxRequestBytes);
         const result: WorkspaceUploadResult = await withWorkspaceMutation(new VersionStore(store.dataDir), store.workspacePath(sessionId), () => uploadWorkspaceParts({
+          assertArtifactPath: (path) => store.assertArtifactNameAvailable(sessionId, path),
           conflict,
           limits: uploadLimits,
           listFiles: () => listWorkspaceFiles(store, sessionId),
@@ -3688,7 +4255,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
 
       const trajectoryMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/trajectory(?:\/(detail|export))?$/);
       if (trajectoryMatch && request.method === "GET") {
-        const sessionId = decodeURIComponent(trajectoryMatch[1]!);
+        const sessionId = decodePathParam(trajectoryMatch[1]!, "sessionId");
         if (!store.getSession(sessionId)) return sendError(response, 404, "Session not found");
         const controller = new AbortController();
         response.once("close", () => controller.abort());
@@ -3773,7 +4340,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         }
         const maxNodes = Number(url.searchParams.get("maxNodes") ?? "0");
         sendJson(response, 200, await memoryGraphClient.getSearchGraph(
-          decodeURIComponent(searchGraphMatch[1]!),
+          decodePathParam(searchGraphMatch[1]!, "sessionId"),
           Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : undefined,
         ));
         return;
@@ -3781,7 +4348,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
 
       const evolveDraftMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/evolve\/draft$/);
       if (evolveDraftMatch && request.method === "POST") {
-        const sessionId = decodeURIComponent(evolveDraftMatch[1]!);
+        const sessionId = decodePathParam(evolveDraftMatch[1]!, "sessionId");
         const session = store.assertSessionWritable(sessionId);
         const body = await readJson<{ task?: unknown }>(request);
         const task = typeof body.task === "string" ? body.task.trim() : "";
@@ -3792,7 +4359,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         const abort = new AbortController();
         response.once("close", () => abort.abort());
         const project = store.getProject(session.projectId);
-        const hostId = project ? effectiveRunnerIds(project, session).find((id) => id !== "local") : undefined;
+        const hostId = project ? store.effectiveRunnerIds(sessionId).find((id) => id !== "local") : undefined;
         if (hostId) {
           await syncRemoteWorkspace({
             hostId,
@@ -3819,7 +4386,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (!Number.isFinite(after) || after < 0) return sendError(response, 400, "after must be a non-negative number");
         await handleEvolveRunEvents(
           request, response, evolutionStore, evolveOrchestrator,
-          decodeURIComponent(evolveRunEventsMatch[1]!), Math.floor(after),
+          decodePathParam(evolveRunEventsMatch[1]!, "runId"), Math.floor(after),
         );
         return;
       }
@@ -3830,15 +4397,24 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       if (evolveCandidateMatch && request.method === "GET") {
         await handleEvolveGetCandidate(
           response, evolutionStore, evolveCandidates,
-          decodeURIComponent(evolveCandidateMatch[1]!),
-          decodeURIComponent(evolveCandidateMatch[2]!),
+          decodePathParam(evolveCandidateMatch[1]!, "runId"),
+          decodePathParam(evolveCandidateMatch[2]!, "candidateId"),
         );
         return;
       }
 
       const evolveRunStopMatch = url.pathname.match(/^\/api\/evolve\/runs\/([^/]+)\/stop$/);
       if (evolveRunStopMatch && request.method === "POST") {
-        await handleEvolveStopRun(response, evolutionStore, evolveOrchestrator, decodeURIComponent(evolveRunStopMatch[1]!));
+        await handleEvolveStopRun(response, evolutionStore, evolveOrchestrator, decodePathParam(evolveRunStopMatch[1]!, "runId"));
+        return;
+      }
+
+      const evolveRunRetryMatch = url.pathname.match(/^\/api\/evolve\/runs\/([^/]+)\/retry$/);
+      if (evolveRunRetryMatch && request.method === "POST") {
+        await handleEvolveRetryRun(
+          response, evolutionStore, evolveOrchestrator,
+          decodePathParam(evolveRunRetryMatch[1]!, "runId"), store,
+        );
         return;
       }
 
@@ -4112,7 +4688,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           const result = await ideaResearch.command(sid, operation, input);
           if (operation === "create" && typeof input.content === "string") {
             await store.appendMessage(sid, "user", input.content);
-            await store.appendMessage(sid, "assistant", `已启动 Idea Tree 研究（${result.research.id}）。Python 引擎正在后台执行构思、设计、独立评估和迭代。请在 Idea Tree 卡片查看实时进度，也可以稍后询问研究结果。`);
+            await store.appendMessage(sid, "assistant", `已启动研究思路树（${result.research.id}）。Python 引擎正在后台执行构思、设计、独立评估和迭代。请在研究思路树卡片查看实时进度，也可以稍后询问研究结果。`);
           }
           sendJson(response, 200, result);
         }
@@ -4163,13 +4739,65 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         sendJson(response, 200, subgraph);
         return;
       }
+      // A person deleting one Evidence record from the desktop's citation
+      // card. This is a write, so it cannot use the read routes' empty-payload
+      // degradation: the card must know whether the record is gone. Refusals
+      // are explicit HTTP statuses instead — 404 for an unknown node, 400 for
+      // a non-whitelisted type, 409 when memory is off, 502 when the sidecar
+      // cannot be reached. cleanup/session|project keep their bulk semantics.
+      if (request.method === "POST" && url.pathname === "/api/memory/delete/node") {
+        const body = await readJson<{
+          node_id?: unknown;
+          node_type?: unknown;
+          session_id?: unknown;
+        }>(request);
+        if (typeof body.node_id !== "string" || !body.node_id.trim()) {
+          return sendError(response, 400, "node_id must be non-empty");
+        }
+        if (typeof body.node_type !== "string" || !DELETABLE_MEMORY_NODE_TYPES.has(body.node_type)) {
+          return sendError(response, 400, "node_type must be Evidence", "node_type_not_deletable");
+        }
+        if (body.session_id !== undefined
+          && (typeof body.session_id !== "string" || !body.session_id.trim())) {
+          return sendError(response, 400, "session_id must be a non-empty string");
+        }
+        if (!memoryGraphEnabled()) {
+          return sendError(response, 409, "Scientific memory is not enabled", "memory_graph_disabled");
+        }
+        const result = await memoryGraphClient.deleteNode(
+          body.node_id.trim(),
+          body.node_type as MemoryGraphNodeLabel,
+          body.session_id as string | undefined,
+        );
+        if (result.status === "not_found") {
+          return sendError(response, 404, "Memory node not found", "node_not_found");
+        }
+        if (result.status === "rejected") {
+          return sendError(response, 400, "Memory node type is not deletable", "node_type_not_deletable");
+        }
+        if (result.status === "degraded") {
+          // A refused internal token is not a service that never answered. The
+          // status stays 502 (the write did not happen) but the message and
+          // code carry the real reason, matching the read routes.
+          return sendError(
+            response,
+            502,
+            result.reason === MEMORY_GRAPH_UNAUTHORIZED
+              ? "memory graph rejected the internal token"
+              : "memory graph unreachable",
+            result.reason ?? "memory_graph_unreachable",
+          );
+        }
+        sendJson(response, 200, result);
+        return;
+      }
       // --- Memory-graph cross-session read endpoints --------------------------
       // All reverse-proxy to the Python sidecar; when the feature is off
       // (toggle off) or the sidecar/Neo4j is down, each returns an empty
       // result carrying a `reason` so the frontend degrades without errors.
       if (request.method === "POST" && url.pathname === "/api/memory/query/match") {
         const body = await readJson<{ query: string; session_id?: string }>(request);
-        if (!body.query?.trim()) return sendError(response, 400, "query must be non-empty");
+        if (typeof body.query !== "string" || !body.query.trim()) return sendError(response, 400, "query must be non-empty");
         // Frontend search box: term-AND so typing a paper's full title returns
         // just that paper (and nodes sharing its title words), not the whole
         // corpus. The agent query_graph path pins any_term (OR) separately.
@@ -4181,7 +4809,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       if (request.method === "POST" && url.pathname === "/api/memory/query/by-node-type") {
         const body = await readJson<{ node_types: MemoryGraphNodeLabel[]; session_id?: string }>(request);
-        if (!body.node_types?.length) return sendError(response, 400, "node_types must be a non-empty list");
+        if (!Array.isArray(body.node_types) || body.node_types.length === 0 || body.node_types.some((item) => typeof item !== "string" || !item.trim())) return sendError(response, 400, "node_types must be a non-empty list");
         const result = memoryGraphEnabled()
           ? await memoryGraphClient.byNodeType(body.node_types, body.session_id).catch(() => emptyMatch("memory_graph_unreachable"))
           : emptyMatch("memory_graph_disabled");
@@ -4190,7 +4818,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       if (request.method === "POST" && url.pathname === "/api/memory/query/by-edge-type") {
         const body = await readJson<{ edge_types: MemoryGraphEdgeType[]; session_id?: string }>(request);
-        if (!body.edge_types?.length) return sendError(response, 400, "edge_types must be a non-empty list");
+        if (!Array.isArray(body.edge_types) || body.edge_types.length === 0 || body.edge_types.some((item) => typeof item !== "string" || !item.trim())) return sendError(response, 400, "edge_types must be a non-empty list");
         const result = memoryGraphEnabled()
           ? await memoryGraphClient.byEdgeType(body.edge_types, body.session_id).catch(() => ({
               edges: [], nodes: [], total: 0, truncated: false, reason: "memory_graph_unreachable",
@@ -4233,7 +4861,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           kinds: string[];
         }>(request);
         if (!body.node_id?.trim()) return sendError(response, 400, "node_id must be non-empty");
-        if (!Array.isArray(body.kinds) || body.kinds.length === 0) {
+        if (!Array.isArray(body.kinds) || body.kinds.length === 0 || body.kinds.some((item) => typeof item !== "string" || !item.trim())) {
           return sendError(response, 400, "kinds must be a non-empty list");
         }
         const result = memoryGraphEnabled()
@@ -4249,7 +4877,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         // produces/contains/next edges (the "click to expand a scope" payload).
         // Same reverse-proxy defensive shape as query/chain — toggle off or
         // sidecar down → empty subgraph with a reason, never a 500. A 404
-        // (scope absent / not a subagent) surfaces as node_not_found so the
+        // (scope absent / not a subagent) surfaces as not_found so the
         // frontend can show "scope gone" rather than a blank expansion.
         const body = await readJson<{ scope_task_id: string; session_id: string }>(request);
         if (!body.scope_task_id?.trim()) return sendError(response, 400, "scope_task_id must be non-empty");
@@ -4269,7 +4897,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         // into the real member products + one surrogate scope→member produces
         // edge each. Same defensive shape as scope-expansion — toggle off or
         // sidecar down → empty subgraph with a reason; a 404 (malformed id /
-        // absent scope) surfaces as node_not_found.
+        // absent scope) surfaces as not_found.
         const body = await readJson<{ group_id: string; session_id: string }>(request);
         if (!body.group_id?.trim()) return sendError(response, 400, "group_id must be non-empty");
         if (!body.session_id?.trim()) return sendError(response, 400, "session_id must be non-empty");
@@ -4333,7 +4961,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
 
       const activityMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/agent-activity(?:\/(executions|transfers|timers)\/([^/]+)\/(logs|cancel|reconcile))?$/);
       if (activityMatch) {
-        const sessionId = decodeURIComponent(activityMatch[1]!);
+        const sessionId = decodePathParam(activityMatch[1]!, "sessionId");
         if (!store.getSession(sessionId)) return sendError(response, 404, `Session not found: ${sessionId}`);
         const owners = [{ sessionId, agentId: "main" }, ...store.listSubagents(sessionId).map((child) => ({ sessionId, agentId: `subagent:${child.id}` }))];
         const executions = owners.flatMap((owner) => store.shellExecutions.list(owner));
@@ -4343,7 +4971,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           sendJson(response, 200, { executions, transfers, timers, agents: owners.map((owner) => ({ ...owner, stopped: !store.notifications.canWakeAgent(owner) })) });
           return;
         }
-        const kind = activityMatch[2]; const id = decodeURIComponent(activityMatch[3] ?? ""); const operation = activityMatch[4];
+        const kind = activityMatch[2]; const id = decodePathParam(activityMatch[3] ?? "", "id"); const operation = activityMatch[4];
         const item = (kind === "executions" ? executions : kind === "transfers" ? transfers : timers).find((entry) => entry.id === id);
         if (!item) {
           const noun = kind === "executions" ? "Execution" : kind === "transfers" ? "Transfer" : "Timer";
@@ -4378,7 +5006,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const resumeChildMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)\/resume$/);
       if (resumeChildMatch && request.method === "POST") {
-        const sessionId = decodeURIComponent(resumeChildMatch[1]!); const subagentId = decodeURIComponent(resumeChildMatch[2]!);
+        const sessionId = decodePathParam(resumeChildMatch[1]!, "sessionId"); const subagentId = decodePathParam(resumeChildMatch[2]!, "subagentId");
         if (!store.getSession(sessionId)) return sendError(response, 404, `Session not found: ${sessionId}`);
         store.assertSessionWritable(sessionId);
         if (!store.listSubagents(sessionId).some((child) => child.id === subagentId)) return sendError(response, 404, `Subagent not found: ${subagentId}`);
@@ -4490,6 +5118,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         }
         if (Buffer.byteLength(body.content ?? "") > 1_000_000) return sendError(response, 413, "File exceeds 1 MB");
         await withWorkspaceMutation(new VersionStore(store.dataDir), workspaceRoot, async () => {
+          // This route writes the target directly (no upload allocation step),
+          // so refuse a case-only Artifact name before the write as well.
+          store.assertArtifactNameAvailable(filesMatch[1]!, normalizeWorkspaceRelativePath(workspaceRoot, body.path ?? ""));
           await mkdir(dirname(target), { recursive: true });
           await writeFile(target, body.content ?? "", "utf8");
           await provenanceRecorder.registerWorkspaceArtifact({
@@ -4608,7 +5239,22 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       const code = (error as NodeJS.ErrnoException).code;
       const message = error instanceof Error ? error.message : "Request failed";
+      const skillLibraryStatus = skillLibraryErrorStatus(error);
+      // A `.sdresearch` upload the parser refused is the caller's file: the
+      // status and the sentence the dialog shows follow that file, not the
+      // generic 500 an unclassified fault gets (#1540).
+      const packageRefusal = researchPackageRefusal(error, requestPath);
       if (error instanceof ApiStatusError) sendError(response, error.statusCode, message, error.code, error.details);
+      else if (error instanceof StartupUnavailableError) {
+        // The reason is logged for an operator; the caller gets the state, not
+        // an initialization error (a validation message here used to answer 400).
+        apiLog.error("request_service_unavailable", {
+          errorMessage: shortErrorMessage(error.reason),
+          method: request.method ?? "UNKNOWN",
+          path: requestPath,
+        });
+        sendError(response, 503, "Service is starting or unavailable");
+      }
       else if (error instanceof SessionStoreHttpError) sendError(response, error.statusCode, message, error.code);
       else if (error instanceof IdeaTreePersistenceError || error instanceof IdeaTreeRuntimeError) {
         sendError(
@@ -4617,19 +5263,46 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           message,
         );
       }
+      // A refused Skill import answers with the facts behind the sentence, so
+      // a localized surface can say what was over the cap, by how much, and
+      // what to do next instead of echoing the validator's English. The prose
+      // stays in `error` for callers that show the server's own text.
+      else if ((error as { skillRefusal?: unknown }).skillRefusal !== undefined) {
+        sendError(
+          response,
+          code === "PAYLOAD_TOO_LARGE" ? 413 : 400,
+          message,
+          "SKILL_PACKAGE_REFUSED",
+          { refusal: (error as { skillRefusal: unknown }).skillRefusal },
+        );
+      }
       else if (code === "EVOLVE_UNAVAILABLE") sendError(response, 503, message);
       else if (code === "ENOENT") sendError(response, 404, "File not found");
       else if (code === "PAYLOAD_TOO_LARGE" || code === "QUOTA_EXCEEDED") {
-        sendError(response, 413, error instanceof Error ? error.message : "Payload too large");
+        // A research package over the cap gets a stable code so both clients show
+        // localized copy; the generic branches keep their existing messages.
+        if ((error as { limitLabel?: string }).limitLabel === "Research package")
+          sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, "RESEARCH_PACKAGE_TOO_LARGE");
+        else sendError(response, 413, error instanceof Error ? error.message : "Payload too large");
       }
+      else if (code === RESEARCH_PACKAGE_TOO_LARGE_CODE || message === RESEARCH_PACKAGE_TOO_LARGE_MESSAGE)
+        sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, RESEARCH_PACKAGE_TOO_LARGE_CODE);
+      else if (packageRefusal !== undefined)
+        sendError(response, packageRefusal.status, packageRefusal.message, packageRefusal.code);
       else if (code === "CONFLICT") sendError(response, 409, message);
       else if (code === "UNSUPPORTED_MEDIA_TYPE") sendError(response, 415, message);
       else if (code === "SKILL_NOT_FOUND") sendError(response, 404, message);
       else if (code === "SKILL_CONFLICT" || code === "SKILL_READ_ONLY") sendError(response, 409, message);
-      else if (code === "SKILL_LIBRARY_NOT_FOUND") sendError(response, 404, message);
-      else if (code === "SKILL_LIBRARY_CONFLICT") sendError(response, 409, message);
-      else if (code === "SKILL_LIBRARY_VALIDATION") sendError(response, 400, message);
+      // A package the caller handed over is wrong, whatever wording the
+      // validator chose: the code is the stable signal, not its prose.
+      else if (code === "SKILL_VALIDATION") sendError(response, 400, message);
+      else if (skillLibraryStatus !== undefined) sendError(response, skillLibraryStatus, message);
       else if (code === "INVALID_WEB_SETTINGS") sendError(response, 400, message);
+      // `normalizeSandboxNetworkSettings` tags every rejection with this code,
+      // so the status follows the code rather than the prose of a message a
+      // later edit could reword. Only the validation is tagged: a catalog write
+      // failure in the same save keeps its 500 and the log line below.
+      else if (code === "INVALID_SANDBOX_NETWORK_SETTINGS") sendError(response, 400, message);
       // A refused upload name is the caller's own input, whatever the wording of
       // the guard that refused it: `sanitizeUploadFilename` tags every branch with
       // this code, so the status follows the code rather than the prose of a
@@ -4640,6 +5313,20 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       else if (message === "Session is archived and read-only") sendError(response, 409, message);
       else if (message.startsWith("Proxy server is referenced by ")) sendError(response, 409, message);
       else if (code === "SPECIALIST_RUNTIME_INVALID") sendError(response, 400, message);
+      else if (error instanceof RunnerHttpError && (error.statusCode === 401 || error.statusCode === 403)) {
+        sendError(response, 502, "Runner rejected the API server's credentials. Check the configured Runner credentials.", "RUNNER_AUTH_FAILED");
+      }
+      else if (error instanceof RunnerHttpError
+        && [400, 404, 409].includes(error.statusCode)
+        && ((request.method === "POST" && /^\/api\/environments(?:\/[^/]+\/(?:install|uninstall))?$/.test(requestPath))
+          || (request.method === "DELETE" && /^\/api\/environments\/[^/]+$/.test(requestPath)))) {
+        sendError(response, error.statusCode, message);
+      }
+      // A path segment that is not valid percent-encoding is the caller's own
+      // input, not a fault here: 400 with the parameter named, and no
+      // `unclassified_request_error` line describing a client mistake as a
+      // server fault.
+      else if (code === "MALFORMED_PATH_PARAM") sendError(response, 400, message);
       else if (isKnownClientInputError(error)) sendError(response, 400, message);
       else {
         apiLog.error("unclassified_request_error", {
@@ -4675,6 +5362,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     mcpBroker.close();
     webBroker.close();
     try {
+      await platform.customMcpServers.close();
       await mcpGateway.close?.();
     } catch (error) {
       apiLog.warn("mcp_shutdown_failed", { errorMessage: shortErrorMessage(error) });

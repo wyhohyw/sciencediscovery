@@ -5,7 +5,7 @@
 // token invisible to the user (401 → token-entry fallback page), and close
 // hides to tray (real quit via tray menu — the full running-task
 // confirmation drain is out of scope for this feature).
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, shell as electronShell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, safeStorage, session, shell as electronShell, Tray } from "electron";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -29,16 +29,19 @@ import { COLD_BACKEND_TIMEOUT_MS, killStackTree, spawnStack, startupBudgetMs, st
 import { shouldRetryUiLoad, UI_LOAD_RETRY_LIMIT, uiLoadRetryDelayMs, waitForUiOrigin } from "./ui-retry.ts";
 import { loadWindowState, saveWindowState } from "./window-state.ts";
 import { loadExportState, saveExportState } from "./export-state.ts";
+import { ExportSinks } from "./export-sink.ts";
 import { ExportDestinations } from "./export-tokens.ts";
 import { ExportHistoryStore } from "./export-history.ts";
 import {
   effectiveDataDir, loadWizardState, needsWizard, pidAlive, saveWizardState, type WizardState,
 } from "./wizard-state.ts";
-import { defaultDataDir, probeDataDir } from "./wizard-data-dir.ts";
+import { defaultDataDir, ensureWritableDir, probeDataDir } from "./wizard-data-dir.ts";
 import {
   runSelfCheck,
 } from "./wizard-api.ts";
-import { runSeatbeltProbe, seatbeltGateDecision, seatbeltErrorPageQuery, type SeatbeltVerdict } from "./sandbox-probe.ts";
+import { runSeatbeltProbe, type SeatbeltVerdict } from "./sandbox-probe.ts";
+import { readDirectExecution, writeDirectExecution } from "./direct-execution.ts";
+import { startSignInCallbackServer, type SignInCallbackServer } from "./signin-callback.ts";
 import { setupAutoUpdate, updateEnabled } from "./updater.ts";
 import { type AgentInfo } from "./agent-ready.ts";
 // electron-updater exports a PLATFORM SINGLETON (NsisUpdater on win /
@@ -58,6 +61,16 @@ const log = (line: string): void => {
   console.log(`[sd-shell] ${line}`);
   logToDisk(line);
 };
+
+// Account service the local API verifies account tokens against. The shell and
+// the UI bundle have to agree on it, so a packaged install with nothing set in
+// the user's environment still signs in: fall back to the public service that
+// docker-compose.yml and .env.example ship as their default. An explicit empty
+// value is preserved, which keeps sign-in disabled on purpose.
+const DEFAULT_ACCOUNTS_URL = "https://sciencediscovery.openjiuwen.com/accounts";
+const accountsEnv = (): NodeJS.ProcessEnv => ({
+  SCIENCE_AGENT_ACCOUNTS_URL: (process.env.SCIENCE_AGENT_ACCOUNTS_URL ?? DEFAULT_ACCOUNTS_URL).trim(),
+});
 // [SD-PERF instrumentation] 壳侧统一毫秒打点：`[perf]` 前缀沿用既有行格式，
 // 事件名对齐 start-stack/jiuwenswarm 侧的 [SD-PERF] 命名（shell-/jw-/stack-
 // 三域时间线靠 ISO 时间戳对齐）。移除打点时 git checkout 本文件即可。
@@ -177,6 +190,13 @@ let stackStopInFlight = false;
  *  running; stopping it goes through the stack's own stop path, not a
  *  handle we hold. Cleared when the reuse probe stops finding it. */
 let externalStackAlive = false;
+// [F26] True when this session ADOPTED an already-running backend instead of
+// spawning one (ensureBackend's health-probe hit). The settings row renders
+// sandbox mode from this shell's own inputs; for an adopted stack those
+// inputs are an inference, not the surviving process's actual env — the
+// payload then carries modeKnown:false so the row can hedge instead of
+// asserting (review round 14).
+let stackAdoptedThisSession = false;
 /** F8: the updater's drain-retry hook (re-enter stopStack → visible
  *  install for a gate-blocked update), captured so the drain-blocked
  *  dialog's "stop and install" button can call it. */
@@ -246,33 +266,77 @@ function persistToken(token: string, dataDir?: string | null): boolean {
   }
 }
 
-/** The SPA's locale choice, mirrored into the shell's world so the
- *  fail-closed page can follow it (review F13: that page is a file://
- *  origin while the SPA is http://127.0.0.1 — localStorage does NOT
- *  cross that boundary, so the page cannot read the SPA's own stored
- *  choice; the shell persists it here and passes it via the page query).
- *  Kept in userData (a shell-owned location), written best-effort. */
-let shellLocale: "zh-CN" | "en" | null = null;
-
-function readShellLocale(): "zh-CN" | "en" | null {
-  if (shellLocale) return shellLocale;
-  try {
-    const raw = readFileSync(join(app.getPath("userData"), "locale"), "utf8").trim();
-    shellLocale = raw === "en" ? "en" : raw === "zh-CN" ? "zh-CN" : null;
-  } catch {
-    shellLocale = null;
-  }
-  return shellLocale;
-}
-
+/** [F25-followup] History: this mirror was built for the retired fail-closed
+ *  error page (review F13 — a file:// page that could not read the SPA's
+ *  http origin localStorage, so the shell persisted the locale and passed
+ *  it via query). That page is gone; nothing in this process reads the
+ *  mirror back any more. The IPC handler (sd-shell:report-locale) still
+ *  accepts the renderer's report and writes it here best-effort, kept so
+ *  the bridge contract stays stable for any shell-owned surface that
+ *  wants the stored choice later. [Round-14 cleanup] The write-only module
+ *  variable went with its reader — this is now a pure best-effort write. */
 function writeShellLocale(locale: "zh-CN" | "en"): void {
-  shellLocale = locale;
   try {
     writeFileSync(join(app.getPath("userData"), "locale"), locale, "utf8");
   } catch {
-    // Best-effort mirror: the fail-closed page falls back to
-    // navigator.language when this is missing.
+    // Best-effort mirror: nothing reads it today; a miss is harmless.
   }
+}
+
+// --- [mac-direct] installation-level opt-in -----------------------------------
+//
+// The env pair every stack spawn carries when the darwin installation opted
+// into direct candidate execution. SCIENCE_AGENT_SANDBOX_PROVIDER=none puts
+// the runner itself in direct mode (start-stack whitelists "none" and the
+// runner's own provider whitelist accepts it), and SCIENCE_AGENT_EVOLVE_
+// UNISOLATED=1 answers the evolve API's opt-in question the same way the
+// Windows shell always does. The pair injects in two darwin cases: the
+// installation-level opt-in, AND a session whose Seatbelt probe FAILED —
+// [U5c, owner decision 2026-11-23] a probe failure must not keep the user
+// out and must not surface anywhere in the boot flow; the stack runs direct
+// and 设置 › 连接 › 沙箱网络's sandbox status row is the one place that says so. Both
+// stay absent on an install whose probe passed — Seatbelt answers there,
+// untouched. Read per spawn (not cached): the settings row can flip while a
+// stack is running, and the next spawn — not this one — is what the row's
+// "applies on restart" copy promises.
+let seatbeltProbeFailedThisSession = false;
+// [U5c] The full verdict of this session's one probe (null before it ran),
+// kept for the settings row's status IPC. Not the gate it once was — the
+// failure detail is display payload only.
+let seatbeltVerdictThisSession: SeatbeltVerdict | null = null;
+async function probeSeatbeltOnce(): Promise<void> {
+  seatbeltVerdictThisSession = await runSeatbeltProbe(process.platform, (cmd, args) => spawn(cmd, args));
+  seatbeltProbeFailedThisSession = seatbeltVerdictThisSession.kind === "failed";
+  if (seatbeltVerdictThisSession.kind === "failed") {
+    log(`[U5c] Seatbelt probe FAILED: ${seatbeltVerdictThisSession.reason} — continuing unsandboxed (status row in 设置 › 连接 › 沙箱网络); per-run confirmation stays armed.`);
+  }
+}
+// [F18] The mode the running stack was actually spawned with — set at the
+// spawn env construction, before any SPA loads. The settings status row
+// renders THIS (not the persisted switch) so a mid-session toggle cannot
+// make the row claim a mode the live stack has not entered: the switch
+// shows the desired state and its hint says a restart applies it; the row
+// states what is running now.
+let directActiveThisSession = false;
+/** [F20/F21] The session's direct-mode truth, from the two inputs the
+ *  spawn env pair itself uses: the shared opt-in file + this session's
+ *  probe verdict. Called at every darwin spawn AND at the attach-to-
+ *  external-stack path (ensureBackend's early return), so the flag
+ *  always reflects the newest known mode — a later sandboxed spawn
+ *  clears it instead of leaving a stale "direct" claim on the row. */
+function sessionRunsDirect(): boolean {
+  return IS_DARWIN && (readDirectExecution(app.getPath("userData")) || seatbeltProbeFailedThisSession);
+}
+function darwinDirectEnv(): NodeJS.ProcessEnv {
+  if (!IS_DARWIN) return {};
+  // [F20] Assign on EVERY call — this is the mode THIS spawn enters, not a
+  // one-way latch (a retry/restart that runs sandboxed must clear it).
+  directActiveThisSession = sessionRunsDirect();
+  if (!directActiveThisSession) return {};
+  return {
+    SCIENCE_AGENT_SANDBOX_PROVIDER: "none",
+    SCIENCE_AGENT_EVOLVE_UNISOLATED: "1",
+  };
 }
 
 async function loadUi(endpoints: Endpoints, token: string | null): Promise<void> {
@@ -700,7 +764,17 @@ async function ensureBackend(
     // over a healthy python tree is the corruption case. Record it so
     // stackFacts reports running (the gate blocks) and stopStack can ask
     // the shared stack to stop by pid instead of "no handle → gate open".
+    // [F21] darwinDirectEnv never runs on the attach path, so the row's
+    // spawn-time flag would stay false while the session it presents may
+    // be direct (probe failed / opt-in on). Derive it from the same inputs
+    // the env pair itself uses — the shared opt-in file + this session's
+    // probe verdict. [F26] An adopted stack's ACTUAL mode is not knowable
+    // from this shell — the payload marks modeKnown:false so the row says
+    // "attached, mode not verified" instead of asserting (review round 14);
+    // the inference still rides along for diagnostics.
     externalStackAlive = true;
+    stackAdoptedThisSession = true;
+    if (IS_DARWIN) directActiveThisSession = sessionRunsDirect();
     return true;
   }
   const repoRoot = resolveRepoRoot(process.env, shellDir, packagedRoot);
@@ -747,6 +821,13 @@ async function ensureBackend(
       ...loopbackGuard,
       ...(proxyEnv ?? {}),
       ...inplaceEnv,
+      ...accountsEnv(),
+      // [mac-direct] A darwin installation that opted in runs candidates with
+      // direct execution: the runner provider goes "none" and the evolve API
+      // reads the same opt-in through its own env flag. Every run still needs
+      // the per-run confirmation (pre-flight), so this env pair only ever
+      // opens the door the user must still knock on per run.
+      ...darwinDirectEnv(),
     };
     if (packaged && dataDir) {
       provisioningThisRun = needsUnpack(dataDir, packaged.resourcesPath);
@@ -763,6 +844,10 @@ async function ensureBackend(
     stackOwnedByShell = true;
     stackDir = dataDir;
     handle = stack;
+    // [F26-followup] This spawn makes the stack's mode KNOWN again (this
+    // shell chose its env pair) — clear the adopted latch, or a session
+    // that adopted, lost the backend and respawned would hedge forever.
+    stackAdoptedThisSession = false;
   } else {
     log("previous stack spawn is still running; waiting on it again");
     handle = prior;
@@ -923,27 +1008,13 @@ async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
   // The window shows the local loading page while we probe and (if needed)
   // cold-start the stack; loadUi replaces it once healthy.
   void showLoading();
-  // B2-2 / review F1: the fail-closed Seatbelt gate runs in the MAIN
-  // process before anything else. The SPA's wizard boot step never runs in
-  // the packaged flow (preload marks the shell wizard done, so the SPA
-  // opens at model config), so the SPA-side check alone could never stop a
-  // failed verdict from reaching the main UI. Here the verdict is
-  // load-bearing: "failed" replaces the whole session with the error page
-  // and never loads the SPA (upstream red line). Non-darwin hosts
-  // short-circuit to not-applicable inside the probe without spawning.
-  const gate = seatbeltGateDecision(
-    await runSeatbeltProbe(process.platform, (cmd, args) => spawn(cmd, args)),
-  );
-  if (gate.action === "block") {
-    log(`seatbelt gate FAILED: ${gate.reason}`);
-    // F13: the page is a file:// origin — it cannot read the SPA's
-    // localStorage (http://127.0.0.1), so the shell hands the persisted
-    // locale through the query; the page still falls back to
-    // navigator.language when we never got one.
-    await mainWindow?.loadFile(join(distDir, gate.page), { search: seatbeltErrorPageQuery(gate, readShellLocale()) });
-    return;
-  }
-  SD_PERF("seatbelt-gate-passed");
+  // [U5c] The Seatbelt probe no longer runs here — it moved to app.whenReady
+  // (probeSeatbeltOnce, before the wizard/startup fork) so the first-run
+  // wizard path probes too. A failure blocks nothing in either flow: the
+  // session flag above already carries it into darwinDirectEnv, and the
+  // settings row is where the user reads it. The per-run confirmation door
+  // stays armed regardless.
+  SD_PERF("seatbelt-probe-prewired");
   // Resolve the data dir first so the "connect" stage already reports the
   // correct step total (first run = 10 steps, daily = 8).
   const dataDir = effectiveDataDir(process.env, persistedWizard);
@@ -1091,6 +1162,9 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
       ...loopbackGuard,
       ...(proxyEnv ?? {}),
       ...inplaceEnv,
+      ...accountsEnv(),
+      // [mac-direct] same pair as the daily-start spawn site above.
+      ...darwinDirectEnv(),
     };
     if (packaged) {
       provisioningThisRun = needsUnpack(dataDir, packaged.resourcesPath);
@@ -1192,6 +1266,16 @@ function registerWizardIpc(proxyEnv: NodeJS.ProcessEnv | null): void {
     if (!clean) return { ok: false, message: "路径不能为空。" };
     const check = probeDataDir(clean, installRootForWizard());
     if (!check.ok) return { ok: false, message: check.reason ?? "目录不可用。" };
+    // Confirm-time creation: the input probe is deliberately mkdir-free
+    // (probeWritableWithoutMkdir — it runs on half-typed values every 400ms),
+    // so THIS is where the chosen dir first comes to exist on disk. Matches
+    // the page copy "确认后将在选定的目录准备运行环境". ensureWritableDir
+    // re-probes writability on the real dir (a file squatting on the target
+    // was invisible to the read-only probe and fails here with a truthful
+    // message instead of after the wizard state was already saved).
+    if (!ensureWritableDir(clean)) {
+      return { ok: false, message: "目录创建失败（请检查权限或杀毒软件）。" };
+    }
     // Wizard half-takeover: confirming the data dir is all the shell wizard
     // still owns — the SPA takes over model config and boot waiting from
     // here. Mark the wizard done and hand the window to the normal startup
@@ -1250,19 +1334,16 @@ function registerWizardIpc(proxyEnv: NodeJS.ProcessEnv | null): void {
     return { ok: true };
   });
 
-  // B2-2: the Seatbelt verdict is computed once per session and cached —
-  // retrying the self-check does not change whether the OS can compile a
-  // sandbox profile, and re-probing would only re-run a deterministic spawn.
-  // Windows short-circuits inside runSeatbeltProbe (not-applicable) without
-  // spawning anything.
-  let seatbeltVerdict: SeatbeltVerdict | null = null;
+  // [U5c] The wizard's self-check no longer carries the Seatbelt verdict:
+  // the check's one job now is the backend stack (api/runner/model), and
+  // sandbox health lives in 设置 › 连接 › 沙箱网络's status row alone (owner decision
+  // 2026-11-23: 初始化不拦截不提示，沙箱监测只在设置). The probe itself moved
+  // to app.whenReady (probeSeatbeltOnce), so both the wizard flow and the
+  // daily flow share the session's single answer.
   ipcMain.handle("sd-shell:wizard-self-check", async () => {
     const base = wizardApiBase();
     if (!base) throw new Error("后端尚未就绪，请稍候重试。");
-    if (seatbeltVerdict === null) {
-      seatbeltVerdict = await runSeatbeltProbe(process.platform, (cmd, args) => spawn(cmd, args));
-    }
-    return runSelfCheck(base, wizardToken(), wizardRunnerBase(), fetch, seatbeltVerdict);
+    return runSelfCheck(base, wizardToken(), wizardRunnerBase(), fetch);
   });
 
   // Optional model configuration after backend self-check passes.
@@ -1442,7 +1523,11 @@ function createWindow(): void {
   });
   mainWindow.webContents.on("render-process-gone", (_e, details) => {
     logToDisk(`[renderer:gone] reason=${details.reason} exitCode=${details.exitCode ?? ""}`);
+    // The renderer will never send its own streamAbort: close every open export and
+    // delete the partial archive (#1216 F5).
+    exportStreams.abortAll();
   });
+  mainWindow.webContents.on("destroyed", () => { exportStreams.abortAll(); });
   // First-run race: the health gate watches the control API (4410), but the
   // ui origin (4310 adapter) binds several seconds later on cold machines —
   // the first loadURL died with ERR_CONNECTION_REFUSED and the window sat
@@ -1570,12 +1655,211 @@ ipcMain.handle("sd-shell:save-token", async (_event, token: string) => {
   return true;
 });
 
-// F13: the SPA reports its locale choice so the fail-closed page (a
-// different origin) can follow it. The shell mirrors it into userData —
-// the page itself can never read the SPA's localStorage across origins.
+// F13: the SPA reports its locale choice so shell-owned surfaces could
+// follow it (the original consumer — the fail-closed page — is retired;
+// the handler keeps the bridge contract stable and mirrors best-effort).
 ipcMain.handle("sd-shell:report-locale", (_event, locale: unknown) => {
   if (locale === "zh-CN" || locale === "en") writeShellLocale(locale);
   return true;
+});
+
+// --- account session: OS-keychain-backed storage -----------------------------
+// The renderer's `localStorage` would hold the 30-day refresh token in clear
+// text, where any renderer script could read it. The session therefore lives in
+// one file under userData, encrypted with Electron's safeStorage (DPAPI /
+// Keychain / libsecret), and only the preload can ask for it.
+const ACCOUNT_SESSION_FILE = "account-session.bin";
+const ACCOUNT_SESSION_MAX_VALUE = 64 * 1024;
+const ACCOUNT_SESSION_MAX_KEY = 128;
+
+function accountSessionPath(): string {
+  return join(app.getPath("userData"), ACCOUNT_SESSION_FILE);
+}
+
+function readAccountSessionStore(): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(accountSessionPath(), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const store: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string") store[key] = value;
+    }
+    return store;
+  } catch {
+    // A missing, corrupt or unreadable file reads as "signed out".
+    return {};
+  }
+}
+
+function writeAccountSessionStore(store: Record<string, string>): void {
+  const path = accountSessionPath();
+  mkdirSync(dirname(path), { recursive: true });
+  // 0600: only this OS user may read the ciphertext, matching the secrets file.
+  writeFileSync(path, JSON.stringify(store), { encoding: "utf8", mode: 0o600 });
+}
+
+function accountSessionKey(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= ACCOUNT_SESSION_MAX_KEY ? value : null;
+}
+
+ipcMain.on("sd-shell:account-session-read", (event, key: unknown) => {
+  const name = accountSessionKey(key);
+  if (!name || !safeStorage.isEncryptionAvailable()) {
+    event.returnValue = null;
+    return;
+  }
+  const sealed = readAccountSessionStore()[name];
+  if (!sealed) {
+    event.returnValue = null;
+    return;
+  }
+  try {
+    event.returnValue = safeStorage.decryptString(Buffer.from(sealed, "base64"));
+  } catch {
+    event.returnValue = null;
+  }
+});
+
+ipcMain.on("sd-shell:account-session-write", (event, key: unknown, value: unknown) => {
+  event.returnValue = false;
+  const name = accountSessionKey(key);
+  if (!name || typeof value !== "string" || value.length > ACCOUNT_SESSION_MAX_VALUE) return;
+  if (!safeStorage.isEncryptionAvailable()) return;
+  try {
+    const store = readAccountSessionStore();
+    store[name] = safeStorage.encryptString(value).toString("base64");
+    writeAccountSessionStore(store);
+    event.returnValue = true;
+  } catch {
+    event.returnValue = false;
+  }
+});
+
+ipcMain.on("sd-shell:account-session-remove", (event, key: unknown) => {
+  event.returnValue = false;
+  const name = accountSessionKey(key);
+  if (!name) return;
+  try {
+    const store = readAccountSessionStore();
+    if (name in store) {
+      delete store[name];
+      writeAccountSessionStore(store);
+    }
+    event.returnValue = true;
+  } catch {
+    event.returnValue = false;
+  }
+});
+
+// --- HUAWEI sign-in in the system browser ------------------------------------
+// The renderer asks for a callback URL, builds the account-service sign-in URL
+// with it as `returnUrl`, and has the shell open that URL in the system
+// browser. The account service only redirects to an allowed http(s) origin; the
+// deployed service allows `http://127.0.0.1:*`, so the shell receives the
+// single-use ticket on its own one-shot server and forwards it to the renderer.
+let signInCallback: SignInCallbackServer | null = null;
+
+function stopSignInCallback(): void {
+  signInCallback?.stop();
+  signInCallback = null;
+}
+
+async function beginSignInCallback(): Promise<{ callbackUrl: string }> {
+  stopSignInCallback();
+  const server = await startSignInCallbackServer({
+    log,
+    onResult: (result) => {
+      signInCallback = null;
+      try {
+        mainWindow?.webContents.send("sd-shell:account-signin-result", result);
+      } catch {
+        // The window closed while the browser was still signing in; the next
+        // launch reads the stored session instead.
+      }
+    },
+  });
+  signInCallback = server;
+  return { callbackUrl: server.callbackUrl };
+}
+
+ipcMain.handle("sd-shell:account-signin-begin", () => beginSignInCallback());
+ipcMain.handle("sd-shell:account-signin-open", async (_event, url: unknown) => {
+  if (typeof url !== "string") throw new Error("account sign-in URL must be a string");
+  const target = new URL(url);
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    throw new Error("account sign-in URL must be http or https");
+  }
+  await electronShell.openExternal(target.toString());
+});
+ipcMain.handle("sd-shell:account-signin-cancel", () => { stopSignInCallback(); });
+
+// --- [mac-direct] installation-level opt-in for direct execution ---------------
+// The 设置 › 连接 › 沙箱网络 switch on darwin. Windows never reads or writes it (its
+// shell always sets the env flag — see packagedEnv), so the IPC pair stays
+// darwin-gated: a plain-browser SPA has no bridge anyway, and a win32 shell
+// answering "false" for a flag it hard-sets would only confuse the row out
+// of existence. The reply is the RE-READ persisted value, so a failed write
+// surfaces as "the toggle bounced back" instead of a silent stale switch.
+ipcMain.handle("sd-shell:direct-execution-get", () => ({
+  available: IS_DARWIN,
+  enabled: IS_DARWIN ? readDirectExecution(app.getPath("userData")) : false,
+}));
+ipcMain.handle("sd-shell:direct-execution-set", (_event, on: unknown) => {
+  if (!IS_DARWIN) return { available: false, enabled: false };
+  const enabled = writeDirectExecution(app.getPath("userData"), on === true);
+  log(`[mac-direct] opt-in ${enabled ? "enabled" : "disabled"} (applies on the next stack start)`);
+  return { available: true, enabled };
+});
+
+// [U5] The U4 error-page opt-in handler (sd-shell:seatbelt-opt-in-continue)
+// is retired with the gate: a failed probe no longer loads the error page
+// (the boot continues unsandboxed, owner decision 2026-11-23), so the page's
+// authorization action has no caller. The settings switch remains the one
+// installation-level entrance, and the per-run confirmation stays armed.
+
+// [U5c] The session's sandbox verdict for the settings row's status line —
+// the ONE surface where sandbox health is shown (owner decision 2026-11-23:
+// 初始化不拦截不提示，沙箱监测只在设置). Answers a normalized shape the
+// renderer can pin: { kind: "ok" | "failed", platform, detail } — "failed"
+// also carries reason/diagnostics. Non-darwin verdicts are normalized to
+// null (the row is darwin-only; review F14). Registered at top level: the
+// SPA reads it whenever 设置 opens, long after whenReady's single probe.
+ipcMain.handle("sd-shell:seatbelt-status-get", () => {
+  // [U5c] The settings row is the status IPC's only consumer, and the row's
+  // group only renders behind direct.available — a darwin-only answer. A
+  // non-darwin verdict can therefore never be displayed; answering it
+  // anyway would ship a payload state no UI can reach. Normalized here so
+  // the bridge type stays two-state (ok | failed) and the desktop copy
+  // carries no dead branch (review F14). [F18] directActive is the mode
+  // the running stack was spawned with (set inside darwinDirectEnv), so
+  // the row describes the live stack, not a mid-session switch toggle.
+  if (seatbeltVerdictThisSession?.kind === "failed") {
+    return {
+      kind: "failed" as const,
+      platform: seatbeltVerdictThisSession.platform,
+      reason: seatbeltVerdictThisSession.reason,
+      diagnostics: seatbeltVerdictThisSession.diagnostics,
+      detail: seatbeltVerdictThisSession.detail,
+      directActive: directActiveThisSession,
+      // [F26] A failed verdict is this session's OWN probe — the fact the
+      // row exists to show — so the amber state asserts as before even on
+      // an adopted stack (the probe's failure is true regardless of whose
+      // process runs).
+      modeKnown: true,
+    };
+  }
+  return seatbeltVerdictThisSession?.kind === "ok"
+    ? {
+        ...seatbeltVerdictThisSession,
+        directActive: directActiveThisSession,
+        // [F26] The ok/optedOut sentences assert the stack's mode; on an
+        // adopted stack that mode is an inference from this shell's inputs,
+        // not the survivor's actual env — the row hedges (renders the
+        // attached/unverified state) instead of asserting. A stack this
+        // shell spawned knows its own env, so modeKnown stays true there.
+        modeKnown: !stackAdoptedThisSession,
+      }
+    : null;
 });
 
 // --- study-package export: native save dialog + destination-bound save --------
@@ -1587,6 +1871,8 @@ ipcMain.handle("sd-shell:report-locale", (_event, locale: unknown) => {
 let lastExportDir: string | null = null;
 let lastExportDirLoaded = false;
 const exportDestinations = new ExportDestinations();
+/** Open streaming writers, keyed by the same destination token. */
+const exportStreams = new ExportSinks();
 /** The durable list of finished exports. Read lazily: a corrupt or unreadable
  *  history must not stop the shell from starting, and `loadExportHistory`
  *  already reads a broken file as empty. */
@@ -1635,16 +1921,47 @@ function defaultExportDir(): string {
 }
 
 ipcMain.handle("sd-shell:export-save-dialog", async (_event, args: unknown) => {
-  const { suggestedName } = (args ?? {}) as { suggestedName?: unknown };
+  const { options, suggestedName } = (args ?? {}) as {
+    options?: {
+      buttonLabel?: unknown;
+      filters?: unknown;
+      title?: unknown;
+    };
+    suggestedName?: unknown;
+  };
   const name = typeof suggestedName === "string" && suggestedName.trim()
     ? suggestedName.trim()
     : "research.sdresearch";
+  // A caller may name its own file kind (a Skill export saves a ZIP beside a
+  // research package's .sdresearch); without one the research defaults stay.
+  const title = typeof options?.title === "string" && options.title.trim()
+    ? options.title.trim()
+    : "导出研究包";
+  const buttonLabel = typeof options?.buttonLabel === "string" && options.buttonLabel.trim()
+    ? options.buttonLabel.trim()
+    : "保存";
+  const filters = Array.isArray(options?.filters)
+    ? (options.filters as unknown[]).flatMap((filter: unknown) => {
+      if (!filter || typeof filter !== "object") return [];
+      const value = filter as { extensions?: unknown; name?: unknown };
+      const extensions = Array.isArray(value.extensions)
+        ? value.extensions.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+        : [];
+      if (extensions.length === 0) return [];
+      return [{
+        name: typeof value.name === "string" && value.name.trim() ? value.name.trim() : extensions[0]!,
+        extensions,
+      }];
+    })
+    : [];
   if (!mainWindow) return { canceled: true, token: null };
   const result = await dialog.showSaveDialog(mainWindow, {
-    title: "导出研究包",
+    title,
     defaultPath: join(defaultExportDir(), name),
-    buttonLabel: "保存",
-    filters: [{ name: "ScienceDiscovery 研究包", extensions: ["sdresearch"] }],
+    buttonLabel,
+    filters: filters.length > 0
+      ? filters
+      : [{ name: "ScienceDiscovery 研究包", extensions: ["sdresearch"] }],
     properties: ["showOverwriteConfirmation", "createDirectory"],
   });
   if (result.canceled || !result.filePath) return { canceled: true, token: null };
@@ -1653,6 +1970,41 @@ ipcMain.handle("sd-shell:export-save-dialog", async (_event, args: unknown) => {
   const token = exportDestinations.issue(randomUUID(), result.filePath);
   return { canceled: false, token };
 });
+
+/** Record a finished export in the durable history. The package is already on
+ *  disk by then: a row that cannot be persisted must not turn a successful save
+ *  into 保存失败, so this only logs. */
+function recordExportRow(token: string, path: string, written: number, meta: unknown): void {
+  // Recorded only after the write succeeded: a canceled or failed save leaves
+  // no row, and a re-save of the same task keeps the same row (its id).
+  const details = (meta ?? {}) as {
+    level?: unknown; projectId?: unknown; recordId?: unknown;
+    sessionId?: unknown; sessionTitle?: unknown;
+  };
+  const recordId = typeof details.recordId === "string" && details.recordId.trim()
+    ? details.recordId.trim()
+    : token;
+  const level = details.level === "necessary" || details.level === "complete" ? details.level : undefined;
+  try {
+    exportHistory().record({
+      bytes: written,
+      filename: basename(path),
+      id: recordId,
+      ...(level ? { level } : {}),
+      path,
+      ...(typeof details.projectId === "string" ? { projectId: details.projectId } : {}),
+      savedAt: new Date().toISOString(),
+      ...(typeof details.sessionId === "string" ? { sessionId: details.sessionId } : {}),
+      ...(typeof details.sessionTitle === "string" ? { sessionTitle: details.sessionTitle } : {}),
+      token,
+    });
+  } catch (error) {
+    // The package is already on disk: a history row that cannot be persisted
+    // must not turn a successful save into 保存失败. The row is simply absent,
+    // and the shell log says why.
+    log(`[export] history row not recorded: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 ipcMain.handle("sd-shell:export-write", async (_event, args: unknown) => {
   const { token, data, meta } = (args ?? {}) as { token?: unknown; data?: unknown; meta?: unknown };
@@ -1666,35 +2018,47 @@ ipcMain.handle("sd-shell:export-write", async (_event, args: unknown) => {
   if (!bytes) throw new Error("导出数据无效。");
   writeFileSync(destination.path, bytes);
   exportDestinations.markWritten(token as string);
-  // Recorded only after the write succeeded: a canceled or failed save leaves
-  // no row, and a re-save of the same task keeps the same row (its id).
-  const details = (meta ?? {}) as {
-    level?: unknown; projectId?: unknown; recordId?: unknown;
-    sessionId?: unknown; sessionTitle?: unknown;
-  };
-  const recordId = typeof details.recordId === "string" && details.recordId.trim()
-    ? details.recordId.trim()
-    : token as string;
-  const level = details.level === "necessary" || details.level === "complete" ? details.level : undefined;
-  try {
-    exportHistory().record({
-      bytes: bytes.byteLength,
-      filename: basename(destination.path),
-      id: recordId,
-      ...(level ? { level } : {}),
-      path: destination.path,
-      ...(typeof details.projectId === "string" ? { projectId: details.projectId } : {}),
-      savedAt: new Date().toISOString(),
-      ...(typeof details.sessionId === "string" ? { sessionId: details.sessionId } : {}),
-      ...(typeof details.sessionTitle === "string" ? { sessionTitle: details.sessionTitle } : {}),
-      token: token as string,
-    });
-  } catch (error) {
-    // The package is already on disk: a history row that cannot be persisted
-    // must not turn a successful save into 保存失败. The row is simply absent,
-    // and the shell log says why.
-    log(`[export] history row not recorded: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  recordExportRow(token as string, destination.path, bytes.byteLength, meta);
+  return { ok: true };
+});
+
+// Streaming save: the renderer forwards the archive body chunk by chunk, so
+// neither side ever holds the whole package. The path still only comes from the
+// token this process issued with the native dialog.
+ipcMain.handle("sd-shell:export-stream-begin", async (_event, token: unknown) => {
+  const destination = typeof token === "string" ? exportDestinations.resolve(token) : undefined;
+  if (!destination) throw new Error("保存位置无效，请重新选择。");
+  exportStreams.begin(token as string, destination.path);
+  return { ok: true };
+});
+
+ipcMain.handle("sd-shell:export-stream-chunk", async (_event, args: unknown) => {
+  const { token, data } = (args ?? {}) as { token?: unknown; data?: unknown };
+  if (typeof token !== "string" || !exportDestinations.resolve(token)) throw new Error("保存位置无效，请重新选择。");
+  let bytes: Uint8Array | null = null;
+  if (data instanceof Uint8Array) bytes = data;
+  else if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+  if (!bytes || bytes.byteLength === 0) return { ok: true };
+  exportStreams.write(token, bytes);
+  return { ok: true };
+});
+
+ipcMain.handle("sd-shell:export-stream-end", async (_event, args: unknown) => {
+  const { token, meta } = (args ?? {}) as { token?: unknown; meta?: unknown };
+  const destination = typeof token === "string" ? exportDestinations.resolve(token) : undefined;
+  if (!destination) throw new Error("保存位置无效，请重新选择。");
+  const written = exportStreams.end(token as string);
+  // `end` refuses an empty stream itself; a zero here means the sink is gone (its
+  // token was aborted), and neither case may be filed as a completed export.
+  if (written === 0) throw new Error("导出数据为空，未保存。");
+  exportDestinations.markWritten(token as string);
+  recordExportRow(token as string, destination.path, written, meta);
+  return { ok: true };
+});
+
+ipcMain.handle("sd-shell:export-stream-abort", async (_event, token: unknown) => {
+  if (typeof token !== "string") return { ok: false };
+  exportStreams.abort(token);
   return { ok: true };
 });
 
@@ -2022,6 +2386,15 @@ void app.whenReady().then(async () => {
     });
   }
 
+  // [U5c] Probe Seatbelt ONCE per session, before the wizard/startup fork —
+  // both flows consume the result through darwinDirectEnv (the spawn env
+  // pair) and the settings row (the IPC pull below). The first-run wizard
+  // path previously never probed, so a broken-sandbox machine would spawn a
+  // Seatbelt stack and die mid-boot instead of running direct from the
+  // first spawn. A failure blocks nothing and surfaces nowhere in the boot:
+  // 设置 › 连接 › 沙箱网络 is the one place that shows it.
+  await probeSeatbeltOnce();
+
   if (wizardMode) {
     wizardData = wizardState ?? { step: "data-dir" };
     registerWizardIpc(proxyEnv);
@@ -2048,9 +2421,13 @@ app.on("window-all-closed", () => {
 });
 
 app.on("will-quit", event => {
+  // An export still streaming when the app quits leaves no one to finish it: drop the
+  // partial archives rather than keep a truncated file (#1216 F5).
+  exportStreams.abortAll();
   stopConsoleSweep();
   clearAgentWatch();
   stackDeathWatchSeq += 1; // quitting stops the owned stack on purpose, not a crash
+  stopSignInCallback();
   clearStackStableTimer();
   if (stack && stackOwnedByShell) {
     event.preventDefault();

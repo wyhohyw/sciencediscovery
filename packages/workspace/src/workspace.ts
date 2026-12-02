@@ -14,7 +14,7 @@
 
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { RunnerUnavailableError } from "./runner-readiness.js";
+import { RunnerUnavailableError, runnerBlockedModelText } from "./runner-readiness.js";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { AgentTool } from "@sciencediscovery/tools";
@@ -115,6 +115,27 @@ export function filterTools<T extends { name: string }>(tools: readonly T[], pol
 
 const MAX_DECLARE_ARTIFACT_PATHS = 50;
 const SUBAGENT_RESULT_TEXT_LIMIT = 20_000;
+
+const SANDBOX_NETWORK_PURPOSE_ERROR = /network purpose must be 1[–-]100 characters/i;
+const SANDBOX_NETWORK_AUTHORIZATION_ERROR = /(?:unknown|consumed|foreign).*sandbox network authorization|sandbox network authorization.*(?:unknown|consumed|foreign)/i;
+
+function sandboxNetworkArgumentRecovery(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (SANDBOX_NETWORK_PURPOSE_ERROR.test(message)) {
+    return invalidToolArguments(
+      "Invalid request_sandbox_network arguments: purpose must be a short reason from 1 to 100 characters. "
+      + "Shorten the purpose and issue a new request; do not reuse the failed call.",
+    );
+  }
+  if (SANDBOX_NETWORK_AUTHORIZATION_ERROR.test(message)) {
+    return invalidToolArguments(
+      "The network authorization is unknown, consumed, or belongs to another run. "
+      + "Discard the old network_authorization_id, call request_sandbox_network again for the complete host set, "
+      + "then use the new token in one new run_shell call.",
+    );
+  }
+  return undefined;
+}
 
 /** Keep the model-facing Shell result focused on facts it can act on.
  * The execution ledger and provenance store retain the complete record. */
@@ -428,9 +449,16 @@ export interface WorkspaceToolOptions {
   declareArtifact?: (input: {
     artifactId?: string; baseVersionId?: string; toolCallId?: string;
     description?: string;
+    forceNewArtifact?: boolean;
+    forceNewVersion?: boolean;
     name?: string;
     path: string;
-  }) => Promise<{ artifact: ScientificArtifact; version: ScientificArtifactVersion; instruction?: string }>;
+  }) => Promise<{
+    artifact: ScientificArtifact;
+    continuedFrom?: { sessionId: string; sessionTitle: string; version: number };
+    version: ScientificArtifactVersion;
+    instruction?: string;
+  }>;
   enabledConnectorIds: ConnectorId[];
   /** `machine` names one of `remoteRunners`; omitted or "local" runs on this machine. */
   executePython: (code: string, signal?: AbortSignal, toolCallId?: string, machine?: string) => Promise<PythonExecutionResult>;
@@ -1126,7 +1154,11 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       artifacts: Type.Optional(Type.Unknown({ description: 'Compatibility alias for paths: [{path, name?, description?}]. Only each path is used; prefer path or paths.' })),
       base_version_id: Type.Optional(Type.String({ minLength: 1 })),
       description: Type.Optional(Type.String({ maxLength: 2_000 })),
+      force_new_version: Type.Optional(Type.Boolean({ description: "Set true only to force a new version number when the file bytes are unchanged, for example an annotation-only republish. A normal republish of identical bytes returns the existing newest version." })),
       name: Type.Optional(Type.String({ maxLength: 2_000, minLength: 1 })),
+      new_artifact: Type.Optional(Type.Boolean({
+        description: "Publish this file as a new Artifact even when a same-named Artifact exists in the Project. Use this after an ARTIFACT_SESSION_CONFLICT when the work is not a revision of the other Session's product. It cannot create a name that differs from an existing Artifact only by letter case or Unicode spelling (ARTIFACT_NAME_COLLISION): use the existing name spelling instead.",
+      })),
       path: Type.Optional(Type.String({ maxLength: 2_000, minLength: 1 })),
       paths: Type.Optional(Type.Array(Type.String({ maxLength: 2_000, minLength: 1 }), {
         maxItems: MAX_DECLARE_ARTIFACT_PATHS,
@@ -1134,7 +1166,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       })),
     });
     const declareArtifact: AgentTool<typeof parameters> = {
-      description: "Declare existing files in your writable workspace as user-visible Project artifacts. To publish an edit of an existing Artifact, supply artifact_id and base_version_id together with one path (not paths/name). A stale base fails with ARTIFACT_VERSION_CONFLICT and preserves your local file. Use path for one file or paths for 1-50 files; paths takes priority when both are present. A single-file name defaults to its workspace-relative path. Batch items also use their full relative paths and ignore top-level name/description. Batch failures are returned per item while successful items remain declared. Call this for every useful output, including the final output files. ORDER: if declare_claim is available and a markdown/text artifact carries [alias] citation tokens, call declare_artifact(output) AFTER its declare_claim calls — the chip references accumulated by declare_claim are drained onto this version at call time, so declaring the output before declare_claim ships a version with no references and the [alias] chips will not render. Do NOT declare files produced by other subagents that you only read as inputs — query/list the existing Artifact id and cite it instead, to avoid creating a duplicate node and a false produces edge.",
+      description: "Declare existing files in your writable workspace as user-visible Project artifacts. To publish an edit of an existing Artifact, supply artifact_id and base_version_id together with one path (not paths/name). A stale base fails with ARTIFACT_VERSION_CONFLICT and preserves your local file. Republishing unchanged bytes returns the existing newest version instead of adding a duplicate; set force_new_version only when an annotation-only republish really needs a new number. A path-only call whose name already belongs to an Artifact created in another Session fails with ARTIFACT_SESSION_CONFLICT instead of silently appending to that Session's chain; the message names both the resolved artifact_id and its current version_id. Either retry with that artifact_id and base_version_id to continue the chain deliberately, or pass new_artifact=true to publish this file as a separate Artifact. A new Artifact whose name differs from an existing one only by letter case or Unicode spelling fails with ARTIFACT_NAME_COLLISION, because both names are one file on a case-insensitive desktop filesystem; the message names the existing Artifact id and spelling. Use that existing spelling, or continue the existing chain with artifact_id and base_version_id. new_artifact=true does not bypass this rule. A result may also carry continuedFrom {sessionId, sessionTitle, version} when it continued another Session's chain: state that provenance in your answer instead of describing the version as a new product. Use path for one file or paths for 1-50 files; paths takes priority when both are present. A single-file name defaults to its workspace-relative path. Batch items also use their full relative paths and ignore top-level name/description. Batch failures are returned per item while successful items remain declared. Call this for every useful output, including the final output files. ORDER: if declare_claim is available and a markdown/text artifact carries [alias] citation tokens, call declare_artifact(output) AFTER its declare_claim calls — the chip references accumulated by declare_claim are drained onto this version at call time, so declaring the output before declare_claim ships a version with no references and the [alias] chips will not render. Do NOT declare files produced by other subagents that you only read as inputs — query/list the existing Artifact id and cite it instead, to avoid creating a duplicate node and a false produces edge.",
       execute: async (_toolCallId, params) => {
         const pathGuidance = 'Use path for one file, paths for an array of file paths, or artifacts: [{path: "relative/file"}] with a nonempty artifacts[].path.';
         let paths = params.paths;
@@ -1148,6 +1180,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
           });
         }
         if (!!params.artifact_id !== !!params.base_version_id) throw new Error("artifact_id and base_version_id are required together");
+        if (params.new_artifact && params.artifact_id) throw new Error("new_artifact cannot be combined with artifact_id/base_version_id");
         if (params.artifact_id && (paths !== undefined || params.name !== undefined)) throw new Error("Artifact revision requires one path and cannot rename or batch");
         if (paths !== undefined) {
           if (paths.length === 0 || paths.some((path) => typeof path !== "string" || !path.trim())) throw new Error(`paths must contain at least one path and no empty paths. ${pathGuidance}`);
@@ -1155,14 +1188,21 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
             throw new Error(`paths must contain at most ${MAX_DECLARE_ARTIFACT_PATHS} paths. ${pathGuidance}`);
           }
           const artifacts: Array<
-            | { artifact_id: string; name: string; ok: true; origin: ScientificArtifact["origin"]; path: string; version: number; version_id: string }
+            | {
+              artifact_id: string; continuedFrom?: { sessionId: string; sessionTitle: string; version: number };
+              name: string; ok: true; origin: ScientificArtifact["origin"]; path: string; version: number; version_id: string;
+            }
             | { error: string; ok: false; path: string }
           > = [];
           for (const path of paths) {
             try {
-              const result = await options.declareArtifact!({ path });
+              const result = await options.declareArtifact!({
+                path,
+                ...(params.new_artifact ? { forceNewArtifact: true } : {}),
+              });
               artifacts.push({
                 artifact_id: result.artifact.id,
+                ...(result.continuedFrom ? { continuedFrom: result.continuedFrom } : {}),
                 name: result.artifact.name,
                 ok: true,
                 origin: result.artifact.origin,
@@ -1185,12 +1225,15 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
         const result = await options.declareArtifact!({
           ...(params.artifact_id ? { artifactId: params.artifact_id, baseVersionId: params.base_version_id, toolCallId: _toolCallId } : {}),
           ...(params.description ? { description: params.description } : {}),
+          ...(params.new_artifact ? { forceNewArtifact: true } : {}),
+          ...(params.force_new_version ? { forceNewVersion: true } : {}),
           ...(params.name ? { name: params.name } : {}),
           path: params.path,
         });
         return { content: [{ type: "text", text: JSON.stringify({
           artifact_id: result.artifact.id,
           content: result.version.content,
+          ...(result.continuedFrom ? { continuedFrom: result.continuedFrom } : {}),
           name: result.artifact.name,
           origin: result.artifact.origin,
           version: result.version.version,
@@ -1640,13 +1683,19 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
   }
   if (options.sandboxNetwork) {
     const parameters = Type.Object({ hosts: Type.Array(Type.String({ minLength: 1, maxLength: 253 }), { minItems: 1, maxItems: 16 }),
-      purpose: Type.String({ minLength: 1, maxLength: 100 }), ...machineParameter });
+      purpose: Type.String({ minLength: 1, maxLength: 100, description: "Short reason for access, 1-100 characters; do not include a long search plan." }), ...machineParameter });
     const request: AgentTool<typeof parameters> = {
       name: "request_sandbox_network", label: "Request sandbox network access", parameters,
-      description: "For additional sandbox HTTP access beyond the configured policy, explicitly declare exact hosts (optionally :port) and why. Pauses on an in-conversation permission card. Returns a one-use network authorization for run_shell on the same Runner, Agent and run; approval NEVER executes code. Do not batch with dependent execution. Deny/cancel keeps offline: report required retrieval as blocked, never silently replace it with web_search success. For a previously executed command, inspect files and remote outcomes before issuing a safe NEW call; never blindly replay side effects. Global Sandbox network settings remain separate. Opaque scripts in none mode cannot automatically disclose hosts.",
+      description: "For additional sandbox HTTP access beyond the configured policy, explicitly declare exact hosts (optionally :port) and a short reason of 1-100 characters. Pauses on an in-conversation permission card. Returns a one-use network authorization for run_shell on the same Runner, Agent and run; approval NEVER executes code. Do not batch with dependent execution. Deny/cancel keeps offline: report required retrieval as blocked, never silently replace it with web_search success. For a previously executed command, inspect files and remote outcomes before issuing a safe NEW call; never blindly replay side effects. Global Sandbox network settings remain separate. Opaque scripts in none mode cannot automatically disclose hosts.",
       execute: async (id, params, signal) => {
-        const value = await options.sandboxNetwork!.request({ hosts: params.hosts, purpose: params.purpose, runnerId: params.runner_id }, signal, id);
-        return { isError: value.state === "blocked", content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        try {
+          const value = await options.sandboxNetwork!.request({ hosts: params.hosts, purpose: params.purpose, runnerId: params.runner_id }, signal, id);
+          return { isError: value.state === "blocked", content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        } catch (error) {
+          const recovery = sandboxNetworkArgumentRecovery(error);
+          if (recovery) return recovery;
+          throw error;
+        }
       },
     };
     tools.push(request);
@@ -1701,7 +1750,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
         manifestDigest: Type.String({ pattern: "^sha256:[a-f0-9]{64}$" }),
         attemptToken: Type.String({ pattern: "^[A-Za-z0-9_:.-]{1,160}$" }),
       }, { description: "Explicit NEW continuation attempt from execution_status evidence. Same token/request returns the existing attempt, including unknown; change token only for an intentional new attempt. Runner rechecks all prerequisites; ordinary permissions still apply." })),
-      network_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_sandbox_network for this Runner, Agent and run. Adds only those hosts to existing configured access." })),
+      network_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_sandbox_network for this Runner, Agent and run. Use it exactly once in a new execution; never reuse a consumed, failed, or older-run token." })),
       background: Type.Optional(Type.Boolean({ description: "Return after acceptance without waiting for completion." })),
       wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30_000, description: "Foreground wait budget (default 10000 ms), not a process timeout." })),
       arguments: Type.Optional(Type.Array(Type.String({ maxLength: 512 }), { maxItems: 32, description: "Arguments passed to command or scriptPath, each quoted as one word." })),
@@ -1712,7 +1761,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       ...machineParameter,
     });
     const runShell: AgentTool<typeof shellParameters> = {
-      description: "Run a command (including python -m, Python files, or Rscript) in a fresh Runner execution Shell. Choose runner_id and environment_id from the catalogs; the environment's latest state is used and mounted read-only when isolation is available. cwd is relative to this Agent's workspace. The target's check_runner capability is authoritative for platform, sandbox, Shell and utilities. Windows direct-execution Runners use managed Bash without profiles and guarantee cat, grep, head, sed, tail and wc; do not assume other host tools. Provide exactly one of command or scriptPath; scripts may also come from the read-only $SCIENCEDISCOVERY_SKILLS_DIR mount. cd/export and interpreter variables do not persist between calls. Install/update/remove dependencies with environment management tools, not Shell. Network and filesystem access follow the authorized execution policy. Before sandbox egress beyond the configured policy, call request_sandbox_network with hosts and purpose, then pass network_authorization_id. If a script fails offline, report the blocker and explicitly request known hosts; never claim complete retrieval through silent web_search fallback. Large output is bounded; use read_tool_output for retained output."
+      description: "Run a command (including python -m, Python files, or Rscript) in a fresh Runner execution Shell. Choose runner_id and environment_id from the catalogs; the environment's latest state is used and mounted read-only when isolation is available. cwd is relative to this Agent's workspace. The target's check_runner capability is authoritative for platform, sandbox, Shell and utilities. Windows direct-execution Runners use managed Bash without profiles and guarantee cat, grep, head, sed, tail and wc; do not assume other host tools. Provide exactly one of command or scriptPath; scripts may also come from the read-only $SCIENCEDISCOVERY_SKILLS_DIR mount. cd/export and interpreter variables do not persist between calls. Install/update/remove dependencies with environment management tools, not Shell. Network and filesystem access follow the authorized execution policy. Before sandbox egress beyond the configured policy, call request_sandbox_network with exact hosts and a short purpose of 1-100 characters, then pass its one-use network_authorization_id to one new run_shell call. A token created for the execution an allowlist just blocked reuses that execution's shell approval only when command, cwd and Runner stay identical and that approval was not an Always Allow auto-approval, so the network card is the only new decision; a changed command or cwd, an explicit preflight token or an Always Allow-derived approval asks for shell approval again, a different Runner or a consumed/foreign token is rejected before any card, and a revoked grant asks for shell approval and is then rejected at token consumption. If authorization is rejected or consumed, discard the old token and request a new one; never replay the same token. If a script fails offline, report the blocker and explicitly request known hosts; never claim complete retrieval through silent web_search fallback. Large output is bounded; use read_tool_output for retained output."
         + (options.shellExecutions ? " Foreground execution waits up to wait_ms (default 10000); background=true returns after acceptance. A wait deadline does not stop the command. Retain the returned Execution ID and use execution_status/logs/cancel; do not resubmit a running or unknown command." : ""),
       execute: async (toolCallId, params, signal, onProgress) => {
         if (Boolean(params.command) === Boolean(params.scriptPath)) {
@@ -1747,12 +1796,17 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
             environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}),
           }, signal, toolCallId, params.runner_id);
           if (!params.background) {
-            const deadline = Date.now() + (params.wait_ms ?? 10_000);
+            const waitMs = Math.max(0, params.wait_ms ?? 10_000);
+            const deadline = Date.now() + waitMs;
+            let remainingMs = waitMs;
             let cursor = 0;
             do {
               signal?.throwIfAborted();
-              execution = await options.shellExecutions.wait(execution.id,
-                onProgress ? Math.min(250, Math.max(0, deadline - Date.now())) : Math.max(0, deadline - Date.now()), signal);
+              execution = await options.shellExecutions.wait(
+                execution.id,
+                onProgress ? Math.min(250, remainingMs) : remainingMs,
+                signal,
+              );
               if (onProgress) {
                 try {
                   const page = await options.shellExecutions.logs(execution.id, cursor);
@@ -1761,7 +1815,9 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
                   if (chunk) onProgress(chunk);
                 } catch { /* Log observation must not change the command outcome. */ }
               }
-            } while (onProgress && (execution.state === "queued" || execution.state === "running") && Date.now() < deadline);
+              if (!onProgress || (execution.state !== "queued" && execution.state !== "running")) break;
+              remainingMs = Math.max(0, deadline - Date.now());
+            } while (remainingMs > 0);
           }
           const modelView = shellExecutionModelView(execution);
           return {
@@ -1793,8 +1849,10 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
     runShell.execute = async (...args) => {
       try { return await execute(...args); }
       catch (error) {
+        const recovery = sandboxNetworkArgumentRecovery(error);
+        if (recovery) return recovery;
         if (!(error instanceof RunnerUnavailableError)) throw error;
-        return { isError: true, content: [{ type: "text", text: JSON.stringify(error.result) }], details: error.result };
+        return { isError: true, content: [{ type: "text", text: runnerBlockedModelText(error.result) }], details: error.result };
       }
     };
     tools.push(runShell);
@@ -2142,7 +2200,7 @@ export function createSkillTools(options: Pick<WorkspaceToolOptions, "skills" | 
       proposalIds: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 50 }),
     });
     const publishSkillLibraryUpdate: AgentTool<typeof publishSkillLibraryUpdateParameters> = {
-      description: "Publish one or more pending Skill Library self-evolution proposals after user permission is granted. Multiple proposals must belong to the same writable library and are merged into one new library version.",
+      description: "Publish one or more Skill Library self-evolution proposals after user permission is granted. Multiple proposals must belong to the same writable library; every still-pending proposal is merged into one new immutable library version. Proposals that are already published are satisfied and report the version that already contains them, so retrying a lost response is safe; when every proposal is already published no new version is created. Rejected or unknown proposal ids are errors that name the id and its status. Returns the library version id for each proposal.",
       execute: async (toolCallId, params, signal) => {
         const result = await options.publishSkillLibraryUpdate!({ proposalIds: params.proposalIds }, signal, toolCallId);
         return {
@@ -2151,6 +2209,11 @@ export function createSkillTools(options: Pick<WorkspaceToolOptions, "skills" | 
             diagnostics: result.result.diagnostics,
             diff: result.result.diff,
             proposalIds: result.proposals.map((proposal) => proposal.id),
+            proposals: result.proposals.map((proposal) => ({
+              id: proposal.id,
+              publishedVersionId: proposal.publishedVersionId,
+              status: proposal.status,
+            })),
             publishedVersionId: result.result.version?.id,
           }, null, 2) }],
           details: result,

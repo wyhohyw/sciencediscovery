@@ -40,26 +40,28 @@ removal cost, and nothing has replaced, is the externally registered code-check
 child (SCA, anti-poison, static analysis, blacklist); nothing runs those on a
 change today.
 
-One workflow defines the gate. `nightly.yml` and `release.yml` are not a second
-and third definition: both call `ci.yml` through `workflow_call`, so what they
-run is defined by the profiles below.
+`ci.yml` defines the gates. `nightly.yml`, `release.yml`, and `package.yml`
+reuse it through `workflow_call` with the profiles below.
 
 | Tier / profile | Trigger | Cumulative coverage and gate |
 | --- | --- | --- |
 | L1 / `l1` | Every CI run, including draft PRs; required before L2 | Lightweight architecture, docs, catalog and E2E metadata checks, without starting services or browsers; required before L2 |
-| L2 / `pr` | Non-draft PR opened, synchronized, reopened or marked ready for review; push to `main` or `master`; default manual dispatch | L1 + hermetic UT/ST and mocked browser E2E; no model credentials or distribution jobs |
-| L3 / `merge` | `merge_group: checks_requested`, after maintainer review and enqueue | Rerun L1/L2 on the group SHA + basic real API journeys, x86_64/aarch64 binary smoke and Docker deployment checks; required before automatic merge |
-| L4 / `daily` | `nightly.yml`, 16:00 UTC daily or manual | L3 + all eligible nightly research journeys and their declared judging; records the nightly outcome and artifacts |
-| L5 / `release` | `release.yml`, version tag push | Currently the same eligible cases and evaluation modes as L4; retains its own extension tier. Failure blocks creating the draft Release and its assets, not creation of the already-pushed tag. A person publishes the draft from the Releases page before it becomes public |
+| L2 / `pr` | Non-draft PR opened, synchronized, reopened or marked ready for review; default manual dispatch | L1 + hermetic UT/ST, x86_64/aarch64 binary smoke and Docker deployment checks; no model credentials |
+| L3 / `merge` | `merge_group: checks_requested`, after maintainer review and enqueue | Rerun L1/UT/ST on the group SHA plus mocked browser E2E and basic real API journeys; distribution jobs are skipped; required before automatic merge |
+| L4 / `daily` | `nightly.yml`, 16:00 UTC daily or manual | L3 + all eligible nightly research journeys and their declared judging, Linux binary smoke, Windows installer, macOS ARM64 DMG/ZIP, and Docker deployment checks |
+| L5 / `release` | Version tag push or manual **Release** dispatch, or manual **CI** dispatch with `profile=release` | L4 gates plus the active public BiomniBench-DA cases. A successful version tag run creates a draft Release for a maintainer to publish |
+| `package` | Actions → Package → Run workflow | L1 and builds for `linux-windows`, `macos`, or `all`; `package-gate` covers the selected builds; Actions retains their artifacts for seven days |
 
-`ci.yml` also accepts `workflow_dispatch` and `workflow_call` profiles
-`pr`, `merge`, `daily`, and `release`. [.ci/tier-policy.mjs](../../../.ci/tier-policy.mjs)
+`ci.yml` accepts `pr`, `merge`, `daily`, and `release` for direct dispatch.
+Reusable callers can also select `package`, which selects workflow jobs
+without defining a new local test profile. [.ci/tier-policy.mjs](../../../.ci/tier-policy.mjs)
 forces PR events to `pr` and merge-group events to `merge`, including a queue
-with one PR. Default-branch push does not repeat the paid suite. UT and ST
-record coverage outside Release runs; Coverage merges those records and runs
-no tests.
+with one PR. Post-merge pushes to `main` do not trigger `ci.yml`; Nightly and
+Release invoke it via `workflow_call`. UT and ST record coverage for both
+manual L5 entries. Version tag pushes skip recording and reporting. The
+Coverage job merges recorded data and runs no tests.
 
-The binary and Docker jobs are distribution gates and sit outside the plan: the
+The binary, desktop and Docker jobs are distribution gates and sit outside the plan. The
 four-entry smoke that proves a built binary boots is a job's exit code, not a
 planned identity, so `planned == executed == passed` says nothing about it.
 
@@ -137,14 +139,16 @@ and exactly-once supplemental checks. Missing, duplicated, skipped or failed
 results fail the gate. It produces combined `e2e-results`, preserving worker
 HTML/image links; no separate mocked accounting job is added.
 
-L3 real work waits for UT, ST and all mocked workers; its `real-plan`
-reconciles mocked results before freezing the real matrix. L4/L5 start after
+L3 real work starts once `policy` and L1 pass and runs beside UT, ST, the
+mocked workers and Desktop; `real-plan` freezes the real matrix without reading
+mocked results, and `merge-gate` alone reconciles them. A candidate whose
+UT/ST/L2 fails therefore still spends its L3 model calls. L4/L5 start after
 policy selection independently of L1/L2. The real matrix has one serialized
 basic worker and one worker per research case, with at most two concurrent
-workers by default. Manual **CI** dispatch accepts `max-parallel` choices
-1, 2 or 4; select `profile=release` and `max-parallel=4` for a full L5 run
-with four workers. Merge queue, nightly and release-tag runs keep the default
-of two. Invalid reusable-workflow inputs fail planning before workers start.
+workers by default. Both manual **CI** and **Release** dispatch accept
+`max-parallel` choices of 1, 2 or 4. Select `profile=release` when using
+**CI** for L5. Merge queue, scheduled nightly and release-tag runs use two
+workers. Invalid reusable-workflow inputs fail planning before workers start.
 `real-report` (displayed as **Account for real cases**)
 reconciles their identities and results; it does not run another journey or
 call a model. `merge-gate` requires the jobs selected by `.ci/tier-policy.mjs`;
@@ -228,4 +232,4 @@ acting.
 | API test expects `runner_exec`, gets `undefined` | An execution never ran; check sandbox availability first. |
 | `BLOCKED: isolated E2E stack did not become healthy` | The Runner refused to serve; inspect the sandbox probe before application logs. |
 | `ERR_PNPM_OUTDATED_LOCKFILE` | `pnpm-lock.yaml` is behind a `package.json`; regenerate it with `pnpm install --lockfile-only`. |
-| The E2E job spends its first minute downloading conda packages | Expected. `E2E_SCIENTIFIC_ENVS=1` provisions the managed Python base so the environment journey runs instead of reporting a skip; it is about 330 MB on a runner with no cache. |
+| The E2E job spends its first minute downloading conda packages | Expected for the J3-bearing mocked lane. That lane runs with `E2E_SCIENTIFIC_ENVS=1`, so the environment journey runs instead of reporting a skip; it is about 330 MB on a runner with no cache. Other mocked lanes use `E2E_SCIENTIFIC_ENVS=0`. |

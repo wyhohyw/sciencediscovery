@@ -29,6 +29,12 @@ import { changedFiles } from "./file-changes.js";
 import { changesPanel, createPanelRefresh, type PanelRefresh } from "./panel-refresh.js";
 import { fileName } from "./paths.js";
 import { byRecency, reusableDraft, resumeOnBoot, withConversation } from "./session-order.js";
+import { searchWorkbench } from "../api/workbench.js";
+import { forgetProject, membershipAfterRead } from "./session-filter.js";
+import {
+  artifactHitPlan, isSearchable, pendingArtifactHit, SEARCH_DEBOUNCE_MS, withoutArchivedHits, type PendingArtifact,
+} from "./session-search.js";
+
 import { sessionTitle } from "./session-title.js";
 import { formatByteLimit, splitBySize } from "./upload.js";
 import {
@@ -47,6 +53,7 @@ import {
   createProject as createProjectRequest,
   createSession,
   deleteProject as deleteProjectRequest,
+  archiveSession as archiveSessionRequest,
   deleteSession,
   ensureInbox,
   getSession,
@@ -56,20 +63,35 @@ import {
   listRuns,
   listSessions,
   listWorkspaceFiles,
+  publishWorkspaceArtifact as publishWorkspaceArtifactRequest,
   readArtifactVersion,
   readWorkspaceFile,
+  restoreSession as restoreSessionRequest,
   type DocumentBytes,
   renameProject as renameProjectRequest,
   updateSession,
   uploadWorkspaceFiles,
 } from "../api/sessions.js";
 import { decidePermissionRequest, listPermissionRequests } from "../api/permissions.js";
+import {
+  cancelReview,
+  getReviewerSettings,
+  getSessionReviewerSettings,
+  listArtifactReviews,
+  listReviewerAuditTasks,
+  requestReview,
+  updateSessionReviewerSettings,
+} from "../api/reviewer.js";
 import { listRunEvents, streamMessage, subscribeRunEvents, type RunEventHandler } from "../api/stream.js";
 import type {
   ApprovalMode,
+  ArtifactReviewRun,
+  ChatMessage,
   ModelProfile,
   ModelProvider,
   ModelProviderPreset,
+  ReviewerAuditTask,
+  ReviewerSpecialistLevel,
   RuntimeSettingsDetails,
   PermissionDecision,
   Project,
@@ -78,13 +100,19 @@ import type {
   SessionDetail,
   SessionRun,
   SessionRunStatus,
+  SessionReviewerSpecialistSettings,
+  WorkbenchSearchResponse,
+  WorkbenchSearchResult,
   WorkspaceFile,
 } from "../api/types.js";
 import { closeRunStream, reduceRunStream } from "../run-stream/reducer.js";
 import { emptyRunStream, isTerminalRunStatus, type RunStreamState } from "../run-stream/model.js";
+import { modelForNewConversation, readRememberedModel, writeRememberedModel } from "./session-model-memory.js";
+import type { ReadableStorage } from "../state/storage.js";
 import { pendingPermissions, reconcilePermissions } from "../run-stream/permission.js";
 import { foldRunRecords, replayRun, type RunReplay } from "../run-stream/replay.js";
 import { TEXT } from "../text.js";
+import { inheritForSession, newSessionRequest } from "./approval-mode-preference.js";
 
 /** A run in one of these states has not finished. `blocked` counts: the model
  *  is waiting on a permission decision, so the turn is still open. */
@@ -103,10 +131,13 @@ export interface Toast {
 export interface ConfirmRequest {
   accept: string;
   body: string;
-  modelReplacement?: { label: string; emptyLabel: string; models: ModelProfile[] };
+  /** Pass "" to omit the context chip above the title. */
   eyebrow?: string;
+  modelReplacement?: { label: string; emptyLabel: string; models: ModelProfile[] };
   onAccept: (replacementModelId?: string) => void | Promise<void>;
   title: string;
+  /** Leads the body with a warning triangle instead of a bare sentence. */
+  warning?: boolean;
 }
 
 /** The composer's optimistic echo of the message being sent. It is replaced by
@@ -133,6 +164,8 @@ export interface WorkspaceState {
   connection: Connection;
   confirm: ConfirmRequest | undefined;
   defaultModelId?: string;
+  /** The mode a conversation created now would run under (project/global default). */
+  defaultApprovalMode?: ApprovalMode;
   detail?: SessionDetail;
   /** Counts the drafts started since the app opened. Two consecutive drafts
    *  share no Session id, so this is what tells them apart. */
@@ -160,6 +193,17 @@ export interface WorkspaceState {
   providers: ModelProvider[];
   /** The inbox's Sessions, newest first — the sidebar's 会话 section. */
   recent: Session[];
+  /** Every review of the open session's report-shaped versions, oldest first.
+   *  The conversation joins these to checkpoint messages by `toolCallId`. */
+  reviews: ArtifactReviewRun[];
+  /** The open session's Reviewer preferences, once read. */
+  reviewerSettings?: SessionReviewerSpecialistSettings;
+  /** The durable review queue. It is what says a review is running at all:
+   *  an automatic review never writes into the session's run stream. */
+  reviewerTasks: ReviewerAuditTask[];
+  /** The system-wide Reviewer switch. `false` means no Session can review,
+   *  whatever its own preference says; `undefined` means it has not been read. */
+  reviewerEnabled?: boolean;
   /** The run that is streaming right now, or the one that was still going when
    *  the session was opened. Finished runs are not here — they are in
    *  `replays`, which is what puts each of them back in its own place. */
@@ -167,6 +211,10 @@ export interface WorkspaceState {
   running: boolean;
   selectedModelId?: string;
   sessionId?: string;
+  /** The query the search field holds, and what `GET /api/search` answered. */
+  searchQuery: string;
+  searchResults?: WorkbenchSearchResponse;
+  searchError?: string;
   /** Every Project's Sessions, keyed by Project id and including the inbox.
    *  The sidebar reads a Project's list from here; `recent` is the inbox's
    *  slice of it. */
@@ -191,8 +239,18 @@ export interface WorkspaceActions {
   clearAttachments: () => void;
   /** Answer one authorization request raised by the running turn. */
   decidePermission: (requestId: string, decision: PermissionDecision) => Promise<void>;
-  /** Opens the confirmation dialog; the deletion itself happens on accept. */
-  deleteSession: (session: Session) => void;
+  /** Reversible: moves the Session to 设置 → 会话管理 and makes it read-only
+   *  there, so it does not ask first. */
+  archiveSession: (session: Session) => Promise<void>;
+  /** `onSettled` runs after the delete and the list refresh it causes, so a
+   *  pane that opened its own listing can redraw without guessing when. */
+  deleteSession: (session: Session, onSettled?: () => void) => void;
+  /** The inverse; nothing is destroyed, so it does not ask. */
+  restoreSession: (session: Session) => Promise<void>;
+  /** The sidebar's search field: debounced `GET /api/search`. */
+  search: (query: string) => void;
+  /** Open what a result names. */
+  openSearchResult: (result: WorkbenchSearchResult) => void;
   /** The same gate for a Project: accepting removes it with every Session it
    *  holds, and the open conversation if it was one of them. */
   deleteProject: (project: Project) => void;
@@ -218,10 +276,16 @@ export interface WorkspaceActions {
   /** `projectId` is the Project the row came from: naming it lets the app file
    *  later writes under it before the Session read comes back. */
   openSession: (sessionId: string, projectId?: string) => Promise<void>;
+  /** Publish one workspace file a stopped run's notice listed as an Artifact.
+   *  `runId` is that notice's run; the service records the version under the
+   *  file's recorded producer when it names a Session run. */
+  publishWorkspaceArtifact: (path: string, runId: string) => Promise<void>;
   renameProject: (project: Project, name: string) => Promise<void>;
   renameSession: (session: Session, title: string) => Promise<void>;
   /** Re-read the model catalog after the wizard or settings changed it. */
   refreshCatalog: () => Promise<void>;
+  /** Keep upload preflight in step with the quota response confirmed by the service. */
+  applyQuotaSettings: (settings: import("../api/types.js").SystemQuotaSettings) => void;
   /** Reconcile a saved card and follow its server-created continuation. */
   refreshConfiguration: (request: DesktopConfigurationRequest) => void;
   /** Re-read session rows after research import, continuation or branching. */
@@ -237,6 +301,19 @@ export interface WorkspaceActions {
    *  it interrupted back through `openSession` when it ends. */
   startDraft: () => void;
   retryBoot: () => void;
+  /** Turn the open session's automatic review on or off. The server accepts
+   *  this on its own, like the approval mode. */
+  setAutomaticReview: (enabled: boolean) => Promise<void>;
+  /** Choose how much the open session's reviews check. */
+  setReviewLevel: (level: ReviewerSpecialistLevel) => Promise<void>;
+  /** Ask for the session's artifacts to be reviewed again. The review itself
+   *  lands later, through the queue, on a new checkpoint card. */
+  reviewCheckpoint: () => Promise<void>;
+  /** Review the open session's current artifacts now, without waiting for a
+   *  new version to arrive. */
+  runReview: () => Promise<void>;
+  /** Ask the coordinator to stop whatever it is running for this session. */
+  stopReview: () => Promise<void>;
   selectModel: (modelId: string) => Promise<void>;
   send: (content: string) => Promise<void>;
   /** Set how the open session handles approvals. The server accepts this on its
@@ -298,6 +375,11 @@ interface ReplayBatch {
   replays: RunReplay[];
 }
 
+/** The browser storage when this app runs with one; a test or a restricted host may not. */
+function modelStorage(): ReadableStorage | undefined {
+  return (globalThis as { localStorage?: ReadableStorage }).localStorage;
+}
+
 /**
  * All of this app's state, in one place.
  *
@@ -321,6 +403,38 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
   const [projects, setProjects] = useState<Project[]>([]);
   const [inboxProject, setInboxProject] = useState<Project>();
   const [sessionsByProject, setSessionsByProject] = useState<Record<string, Session[]>>({});
+  // The listing is unfiltered now — archived Sessions are read for membership
+  // and the sidebar draws the active subset — so there is no three-way state to
+  // keep here any more.
+
+  /** The query the field holds, the answer it produced and why it failed. */
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchAnswer, setSearchResults] = useState<WorkbenchSearchResponse>();
+  const [searchError, setSearchError] = useState<string>();
+  /** Ids of the Sessions the last listing read as archived, for the search
+   *  rules. Kept as state rather than a ref: a listing that lands after the
+   *  answer has to re-run the filter, not leave archived hits on screen. */
+  const [archivedIds, setArchivedIds] = useState<ReadonlySet<string>>(new Set());
+  const searchTicket = useRef(0);
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** A search hit for an artifact, waiting for the panel to list it. */
+  const pendingArtifact = useRef<PendingArtifact | undefined>(undefined);
+  /**
+   * Bumped by every artifact hit.
+   *
+   * A hit for the Session that is already open changes neither `sessionId` nor
+   * `outputs`, so an effect keyed on those alone would never run for it and the
+   * click would close the results and open nothing. The pending ref carries the
+   * what; this counter is what makes the effect re-read it.
+   */
+  const [artifactTicket, setArtifactTicket] = useState(0);
+  /** The newest list read, so a superseded one cannot paint over it. */
+  const refreshTicket = useRef(0);
+  /** Every Session a read has seen, archived ones included. Pruning runs against
+   *  this: the sidebar shows the active set, but a Session that was archived —
+   *  or deleted elsewhere — has to be judged on whether the server still has it,
+   *  not on whether the sidebar draws it. */
+  const membershipRef = useRef<Set<string> | undefined>(undefined);
   const [sessionId, setSessionId] = useState<string>();
   // A draft has no Session to be named by, and the welcome page has to be able
   // to tell one draft from the next — see `landingKey`.
@@ -328,9 +442,18 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
   const [detail, setDetail] = useState<SessionDetail>();
   const [loadingSession, setLoadingSession] = useState(false);
   const [models, setModels] = useState<ModelProfile[]>([]);
+  /** The catalog as the latest render sees it. The 5 s catalog refresh installs a
+   *  fresh array even when nothing changed, and a callback that closed over that
+   *  array would land in `actions` — which is memoized and read by consumers
+   *  that must not rerun (the account page reloads on its identity). */
+  const modelsRef = useRef<ModelProfile[]>([]);
+  modelsRef.current = models;
   const [presets, setPresets] = useState<ModelProviderPreset[]>([]);
   const [providers, setProviders] = useState<ModelProvider[]>([]);
   const [defaultModelId, setDefaultModelId] = useState<string>();
+  /** The mode a conversation created right now would run under: the project or
+   *  global default the service applies (#1204). */
+  const [defaultApprovalMode, setDefaultApprovalMode] = useState<ApprovalMode>();
   const [selectedModelId, setSelectedModelId] = useState<string>();
   const [run, setRun] = useState<RunStreamState>(emptyRunStream);
   const [running, setRunning] = useState(false);
@@ -342,6 +465,14 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
   const [replays, setReplays] = useState<RunReplay[]>([]);
   const [outputs, setOutputs] = useState<SessionArtifactOutput[]>([]);
   const [panelFiles, setPanelFiles] = useState<WorkspaceFile[]>([]);
+  const [reviews, setReviews] = useState<ArtifactReviewRun[]>([]);
+  const [reviewerTasks, setReviewerTasks] = useState<ReviewerAuditTask[]>([]);
+  const [reviewerSettings, setReviewerSettings] = useState<SessionReviewerSpecialistSettings>();
+  const [reviewerEnabled, setReviewerEnabled] = useState<boolean>();
+  /** The settings the two Reviewer writers read, for the same reason every
+   *  other write here keeps a ref: the callback must not close over a render. */
+  const reviewerSettingsRef = useRef(reviewerSettings);
+  reviewerSettingsRef.current = reviewerSettings;
   const [tabs, setTabs] = useState<TabState>(initialTabState);
   /** The documents on screen, for the refresh that runs outside a render. */
   const tabsRef = useRef(tabs);
@@ -376,9 +507,25 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
    *  them one. `refreshSessionLists` is the only reader that may not fail. */
   const inboxRef = useRef<Project | undefined>(undefined);
   const draftModelOverride = useRef<string | undefined>(undefined);
+  /**
+   * The last model the user picked themselves, for conversations created later.
+   *
+   * Only an explicit pick writes it: opening a conversation reads that conversation's
+   * own model and must not become the default for the next one (#1205). It is restored
+   * from desktop storage at mount, so a conversation created after a restart still starts
+   * from it.
+   */
+  const rememberedModelId = useRef<string | undefined>(readRememberedModel(modelStorage()));
   const modelSelectionEpoch = useRef(0);
+  /** Which provider-catalog read is the newest. The registry is global, so a
+   *  read that merely raced the next view still describes the truth; only an
+   *  older read landing after a newer one is stale. */
+  const catalogSeq = useRef(0);
   const modelSelectionQueue = useRef(Promise.resolve());
   const runningRef = useRef(false);
+  /** Checkpoint messages this window drew for a manual review, until the
+   *  coordinator's own copy of one has been read back. */
+  const optimisticCheckpoints = useRef(new Set<string>());
   const abortRef = useRef<AbortController | undefined>(undefined);
   const runRef = useRef<RunStreamState>(emptyRunStream());
   /** Rebuilt runs, per Session. A finished run's events never change, and
@@ -573,6 +720,8 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
         // a model. A failure there must not block a workspace that would
         // otherwise work, so it degrades to an empty list instead of an offline
         // screen.
+        const catalogRead = catalogSeq.current + 1;
+        catalogSeq.current = catalogRead;
         const [profiles, settings, catalog] = await Promise.all([
           listModels(client),
           getSettings(client),
@@ -580,8 +729,10 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
         ]);
         if (cancelled) return;
         setModels(profiles);
-        setPresets(catalog.presets);
-        setProviders(catalog.providers);
+        if (catalogRead === catalogSeq.current) {
+          setPresets(catalog.presets);
+          setProviders(catalog.providers);
+        }
         const decision = resolveCatalog(profiles, settings.overrides);
         if (decision.boot === "setup") {
           setBoot("setup");
@@ -615,6 +766,8 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       const projectId = projectRef.current;
       const epoch = modelSelectionEpoch.current;
       const view = viewEpoch.current;
+      const catalogRead = catalogSeq.current + 1;
+      catalogSeq.current = catalogRead;
       try {
         const [profiles, settings, catalog, fresh, projectSettings] = await Promise.all([
           listModels(client), getSettings(client), listProviders(client).catch(() => undefined),
@@ -623,20 +776,35 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
             ? client.request<RuntimeSettingsDetails>(`/api/projects/${encodeURIComponent(projectId)}/settings`)
             : Promise.resolve(undefined),
         ]);
-        if (viewEpoch.current !== view || modelSelectionEpoch.current !== epoch) return;
-        setModels(profiles);
-        if (catalog) {
+        // The provider registry is global rather than view-scoped, so the newest
+        // read applies even when the view moved on while it was in flight: the
+        // credits provider is created right after sign-in, which is also when
+        // the first Session may be opening. An older read landing later is
+        // still discarded, so it cannot put an empty registry back.
+        if (catalog && catalogRead === catalogSeq.current) {
           setPresets(catalog.presets);
           setProviders(catalog.providers);
         }
+        if (viewEpoch.current !== view || modelSelectionEpoch.current !== epoch) return;
+        setModels(profiles);
         if (!profiles.length) {
           draftModelOverride.current = undefined;
+          rememberedModelId.current = undefined;
+          writeRememberedModel(modelStorage(), undefined);
           setDefaultModelId(undefined);
           setSelectedModelId(undefined);
           setBoot("setup");
           return;
         }
+        // A remembered pick that left the catalog would point new conversations at a
+        // model this instance cannot run, so drop it and fall back below (#1205).
+        if (rememberedModelId.current && modelForNewConversation(rememberedModelId.current, profiles) === undefined) {
+          rememberedModelId.current = undefined;
+          writeRememberedModel(modelStorage(), undefined);
+        }
         setDefaultModelId(settings.overrides.modelId);
+        setDefaultApprovalMode((target ? undefined : projectSettings?.effective.defaultApprovalMode)
+          ?? settings.effective.defaultApprovalMode ?? "ask_for_dangerous");
         if (fresh && target) {
           setDetail(current => {
             if (!current || current.id !== target) return current;
@@ -648,7 +816,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
           setSelectedModelId(fresh.effective.modelId);
         } else {
           const inherited = projectSettings ? projectSettings.effective.modelId : settings.overrides.modelId;
-          setSelectedModelId(draftModelOverride.current ?? inherited ?? profiles[0]?.id);
+          setSelectedModelId(draftModelOverride.current ?? modelForNewConversation(rememberedModelId.current, profiles) ?? inherited ?? profiles[0]?.id);
         }
       } catch (reason) {
         // Background reads retry on the next tick; rejected credentials still
@@ -698,8 +866,8 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
    *  also wrote survives under the Session that made it — only the deleted
    *  Session's versions leave. */
   const pruneArtifacts = useCallback(
-    (sessions: readonly Session[]) => {
-      const live = new Set(sessions.map((session) => session.id));
+    (sessionIds: readonly string[]) => {
+      const live = new Set(sessionIds);
       let dropped = false;
       for (const id of Object.keys(artifactsBySession.current)) {
         if (live.has(id)) continue;
@@ -711,15 +879,20 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     [publishArtifacts],
   );
 
-  /** Re-read the sidebar's list. Returns every Session it now holds, so the
-   *  caller can act on the same snapshot the list was built from — `undefined`
-   *  when the listing failed, which is not the same as an empty workspace.
+  /** Re-read the sidebar's list. Returns the Sessions the sidebar now draws —
+   *  its active subset, not the unfiltered read behind it — so a caller acts on
+   *  what the reader can see; `undefined` when the listing failed, which is not
+   *  the same as an empty workspace.
    *
    * The inbox is read alongside the user's Projects even though the server
    * leaves it out of `GET /api/projects`: this map is replaced whole on every
    * refresh (after each create, rename and delete), so a listing that skipped
    * it would empty 会话 the first time the user did anything. */
   const refreshSessionLists = useCallback(async (): Promise<Session[] | undefined> => {
+    // Two filter clicks in a row each start a read. The older answer must not
+    // paint the list under the newer pill, so every read takes a ticket and only
+    // the newest one is allowed to write.
+    const ticket = ++refreshTicket.current;
     try {
       const inbox = inboxRef.current ?? (await ensureInbox(client));
       if (inboxRef.current === undefined) {
@@ -728,21 +901,76 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       }
       const known = await listProjects(client);
       const entries = await Promise.all(
-        [...known, inbox].map(async (project) => [project.id, await listSessions(client, project.id)] as const),
+        [...known, inbox].map(async (project) =>
+          // Every Session the Project holds, archived included. The sidebar draws
+          // the active set only, but membership — what the artifact catalog is
+          // pruned against — is every Session that still exists: reading the
+          // active set alone would keep a Session deleted from another client in
+          // the snapshot forever, and its 产物 group would survive it.
+          [project.id, await listSessions(client, project.id, "all")] as const),
       );
+      if (ticket !== refreshTicket.current) return undefined;
       setProjects(known);
       const sessions = entries.flatMap(([, list]) => list);
-      setSessionsByProject(Object.fromEntries(entries));
-      // The artifact list spans Sessions; read the ones this app has not seen,
-      // and forget the ones the listing no longer has.
-      pruneArtifacts(sessions);
+      // Archived Sessions are read for membership, not for the list — and for the
+      // search, which has to answer "is this hit archived?" for artifacts too.
+      setArchivedIds(new Set(
+        sessions.filter((session) => session.archivedAt !== undefined).map((session) => session.id),
+      ));
+      const drawn = sessions.filter((session) => session.archivedAt === undefined);
+      setSessionsByProject(Object.fromEntries(
+        entries.map(([id, list]) => [id, list.filter((session) => session.archivedAt === undefined)]),
+      ));
+      // The artifact list spans Sessions, so it can only be pruned against whole
+      // membership — which is exactly what the read above is.
+      const membership = membershipAfterRead(
+        "all",
+        sessions.map((session) => session.id),
+        membershipRef.current,
+      );
+      if (membership.snapshot !== undefined) membershipRef.current = membership.snapshot;
+      if (membership.pruneAgainst !== undefined) pruneArtifacts(membership.pruneAgainst);
       for (const session of sessions) readSessionArtifacts(session.id);
-      return sessions;
+      // What the sidebar draws, not what the read returned: a caller that picks
+      // a Session to open — the boot resume, a reused draft — must not land on
+      // one the reader cannot see.
+      return drawn;
     } catch (reason) {
       report(reason);
       return undefined;
     }
   }, [client, pruneArtifacts, readSessionArtifacts, report]);
+
+  /** Ask the route for a query, once it settles.
+   *
+   *  The route matches names, titles and — for a non-empty query — message
+   *  bodies; the field's copy says so. Each request takes a ticket so an answer
+   *  for an older query cannot paint over a newer one, and the timer is cleared
+   *  on every keystroke. */
+  const search = useCallback((query: string) => {
+    setSearchQuery(query);
+    setSearchError(undefined);
+    searchTicket.current += 1;
+    const ticket = searchTicket.current;
+    if (searchTimer.current !== undefined) clearTimeout(searchTimer.current);
+    if (!isSearchable(query)) {
+      setSearchResults(undefined);
+      return;
+    }
+    searchTimer.current = setTimeout(() => {
+      void searchWorkbench(client, query.trim())
+        .then((response) => {
+          if (ticket !== searchTicket.current) return;
+          setSearchResults(response);
+        })
+        .catch((reason: unknown) => {
+          if (ticket !== searchTicket.current) return;
+          // The route's own sentence, not a rewrite of it.
+          setSearchError(reason instanceof Error ? reason.message : TEXT.sidebar.searchFailed);
+        });
+    }, SEARCH_DEBOUNCE_MS);
+  }, [client]);
+
 
   /**
    * Create a Session in the current Project and make it the open one.
@@ -770,11 +998,19 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     const inFlight = sessionCreation.current;
     if (inFlight !== undefined && inFlight.projectId === projectId) return inFlight.promise;
     const epoch = viewEpoch.current;
-    const explicitModelId = draftModelOverride.current;
+    // The pick the user made for the previous conversation is the default for this one,
+    // as long as this instance still has that model (#1205).
+    const explicitModelId = draftModelOverride.current ?? modelForNewConversation(rememberedModelId.current, models);
     const token = {};
     const creation = (async () => {
       try {
-        const created = await createSession(client, projectId, explicitModelId ? { modelId: explicitModelId } : {});
+        // #1206 remembers the approval mode for the new conversation; #1207 keeps the
+        // remembered model out of the top-level `modelId` shortcut, which the service
+        // expands into the session's review model as well.
+        const created = await createSession(client, projectId, {
+          ...newSessionRequest(),
+          ...(explicitModelId ? { settingsOverrides: { modelId: explicitModelId } } : {}),
+        });
         if (viewEpoch.current === epoch) {
           setSessionId(created.id);
           sessionRef.current = created.id;
@@ -797,7 +1033,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     })();
     sessionCreation.current = { projectId, promise: creation, token };
     return creation;
-  }, [client, refreshSessionLists, report, toast]);
+  }, [client, models, refreshSessionLists, report, toast]);
 
   /**
    * The session a write should land in, created if the app has none open.
@@ -873,6 +1109,55 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       reloadOpenFiles(target, changedFiles(previous, files.value));
     },
     [client, publishArtifacts, reloadOpenFiles],
+  );
+
+  /**
+   * Publish one workspace file a stopped run's notice listed.
+   *
+   * A cancelled or failed run never reaches the model's `declare_artifact`
+   * call, so the reader chooses a file here. `runId` is the notice's run; the
+   * service resolves the version's `turnId` from the file's newest recorded
+   * producer (the notice's run is only the fallback), and `artifact-outputs`
+   * lists the result. Re-reading the panel afterwards is what makes the new
+   * version appear without waiting for anything else.
+   */
+  const publishWorkspaceArtifact = useCallback(
+    async (path: string, runId: string) => {
+      const target = sessionRef.current;
+      if (!target) return;
+      await publishWorkspaceArtifactRequest(client, target, { path, runId });
+      await refreshPanel(target);
+    },
+    [client, refreshPanel],
+  );
+
+  /**
+   * Re-read what the Reviewer has done for one session.
+   *
+   * Two reads, because the two answer different questions: the reviews are
+   * what the conversation draws, and the queue is what says whether one is
+   * still coming. An automatic review runs in the coordinator, not in the
+   * session's own stream, so nothing pushes it at this window — the queue is
+   * the only place "it is running" is visible before the review exists.
+   *
+   * A failure is swallowed: a session with the Reviewer off answers with an
+   * empty list, and a transport blip is not worth a toast in the corner of a
+   * conversation that is otherwise fine.
+   */
+  const refreshReviewer = useCallback(
+    async (target: string) => {
+      const [listed, tasks, master] = await Promise.allSettled([
+        listArtifactReviews(client, target),
+        listReviewerAuditTasks(client, target),
+        // The master switch can be turned off while this window is open.
+        getReviewerSettings(client),
+      ]);
+      if (sessionRef.current !== target) return;
+      if (listed.status === "fulfilled") setReviews(listed.value);
+      if (tasks.status === "fulfilled") setReviewerTasks(tasks.value);
+      if (master.status === "fulfilled") setReviewerEnabled(master.value.enabled);
+    },
+    [client],
   );
 
   // A run publishes artifacts and writes workspace files while it streams, and
@@ -1072,8 +1357,27 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
           panelRefreshTarget.current = target;
           panelRefresh.current?.request();
         }
+        // A manual or in-run checkpoint publishes its own progress and, when
+        // it finishes, each review. Both are folded here so the card moves
+        // while the run is still going; an automatic review writes neither,
+        // which is why the queue is polled as well.
+        if (event?.type === "reviewer_checkpoint.updated") {
+          const incoming = event.message;
+          setDetail((current) => {
+            if (current === undefined || current.id !== target) return current;
+            const index = current.messages.findIndex((message) => message.id === incoming.id);
+            if (index < 0) return { ...current, messages: [...current.messages, incoming] };
+            const messages = current.messages.map((message, position) => position === index ? incoming : message);
+            return { ...current, messages };
+          });
+        }
+        if (event?.type === "artifact_review.completed") {
+          const review = event.review;
+          setReviews((current) => [...current.filter((item) => item.id !== review.id), review]);
+          void refreshReviewer(target);
+        }
       },
-    [refreshSessionLists, updateRun],
+    [refreshReviewer, refreshSessionLists, updateRun],
   );
 
   /**
@@ -1129,10 +1433,12 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       // already on its way. A newer settle clears its own.
       if (newest() && sessionRef.current === target && sendEpoch.current === epoch) setPendingMessage(undefined);
       // The list and the panel are shared by every Session; a stale settle's
-      // refresh is still a refresh, so it stays unconditional.
-      await Promise.all([refreshSessionLists(), refreshPanel(target)]);
+      // refresh is still a refresh, so it stays unconditional. The Reviewer is
+      // read here too: a checkpoint is written by the run that just ended, and
+      // the queue it leaves behind is what tells the poll below to keep going.
+      await Promise.all([refreshSessionLists(), refreshPanel(target), refreshReviewer(target)]);
     },
-    [buildReplays, client, commitReplays, refreshPanel, refreshSessionLists, report, resetRun],
+    [buildReplays, client, commitReplays, refreshPanel, refreshReviewer, refreshSessionLists, report, resetRun],
   );
 
   /** Follow an already-existing run. `live` marks it as unfinished, which is
@@ -1398,6 +1704,11 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     // that Session's group — the others keep their rows without a re-read.
     publishArtifacts();
     setPanelFiles([]);
+    // Reviews and the queue belong to the Session being left; its checkpoints
+    // are in its own transcript, so nothing here can be drawn for the next one.
+    setReviews([]);
+    setReviewerTasks([]);
+    setReviewerSettings(undefined);
     // Attachments belong to the Session that received them; the next one has
     // its own workspace, and a card for a file that is not in it would be a
     // receipt for something the user cannot find.
@@ -1490,7 +1801,17 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       }
       setLoadingSession(true);
       try {
-        const [fresh, runs] = await Promise.all([getSession(client, id), listRuns(client, id)]);
+        const [fresh, runs, reviewer, reviewerMaster] = await Promise.all([
+          getSession(client, id),
+          listRuns(client, id),
+          // The preferences are a small read of their own, and a session that
+          // predates the Reviewer has a default rather than a failure.
+          getSessionReviewerSettings(client, id).catch(() => undefined),
+          // The master switch decides whether the session layer means
+          // anything; the menu has to say so instead of offering a switch the
+          // server is going to ignore.
+          getReviewerSettings(client).catch(() => undefined),
+        ]);
         // The user may have opened another Session — or started a new one —
         // while these were in flight. The reads are then wasted, and writing
         // them would show one Session's transcript under another's name.
@@ -1503,7 +1824,10 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
         setActiveProjectId(fresh.projectId);
         draftModelOverride.current = undefined;
         setSelectedModelId(fresh.modelId);
+        setReviewerSettings(reviewer);
+        setReviewerEnabled(reviewerMaster?.enabled);
         void refreshPanel(id);
+        void refreshReviewer(id);
         setLoadingSession(false);
         // Replaying a run is the only way its thinking block comes back — the
         // persisted transcript has no thinking field at all — so every finished
@@ -1525,7 +1849,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
         report(reason);
       }
     },
-    [buildReplays, clearSession, client, commitReplays, follow, refreshPanel, report],
+    [buildReplays, clearSession, client, commitReplays, follow, refreshPanel, refreshReviewer, report],
   );
 
   /**
@@ -1561,7 +1885,13 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
         // The listing is a mirror, so the row may be the one already open; the
         // open costs one read, and `openSession` returns before doing even that
         // when the ids match.
-        void openSession(reusable.id, target);
+        // An untouched draft is a new conversation too: give it the remembered
+        // mode before its read lands, and open it even if that write fails.
+        void (async () => {
+          try { await inheritForSession(reusable.id, (id, body) => updateSession(client, id, body)); }
+          catch { /* the draft keeps the service default */ }
+          await openSession(reusable.id, target);
+        })();
         return;
       }
 
@@ -1584,7 +1914,24 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     async (name: string) => {
       try {
         const created = await createProjectRequest(client, name);
+        // The service creates a project's first conversation with its own default; a
+        // new conversation inherits the remembered mode here too, or this supported
+        // path would be the one place the rule does not hold.
+        try {
+          await inheritForSession(created.firstSession.id, (target, body) => updateSession(client, target, body));
+        } catch {
+          // The project already exists server-side; a failed inheritance write must
+          // not hide it. The conversation keeps the service default.
+        }
         setProjects((current) => [...current, created.project]);
+        // A Project arrives with one untitled conversation. Give it the model the user
+        // last picked, so "new conversation" means the same thing on this path too
+        // (#1205). A failure here is not fatal: opening the Session reads its real model.
+        const remembered = modelForNewConversation(rememberedModelId.current, modelsRef.current);
+        if (remembered && created.firstSession.modelId !== remembered) {
+          try { await updateSession(client, created.firstSession.id, { modelId: remembered }); }
+          catch { /* the stored selection still applies to the next conversation */ }
+        }
         await openSession(created.firstSession.id, created.project.id);
         await refreshSessionLists();
       } catch (reason) {
@@ -1596,6 +1943,10 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
 
   const selectModel = useCallback(
     async (modelId: string) => {
+      // Written before the session update: a conversation created while that write is in
+      // flight must already start from the pick the user just made, and a restart keeps it.
+      rememberedModelId.current = modelId;
+      writeRememberedModel(modelStorage(), modelId);
       modelSelectionEpoch.current += 1;
       const epoch = modelSelectionEpoch.current;
       const target = sessionRef.current;
@@ -1630,7 +1981,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
    * Change the open session's approval mode.
    *
    * With no session open there is nothing to write: the choice applies to the
-   * session that exists, and a draft inherits the server's default. The reply
+   * session that exists, and a new one inherits the remembered preference. The reply
    * is read back rather than assumed — the detail is what the composer's
    * picker shows, and a failed write must not leave it claiming a mode the
    * session does not have.
@@ -1653,6 +2004,211 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     },
     [client, report],
   );
+
+  /**
+   * Write one half of the open session's Reviewer preferences.
+   *
+   * The route replaces the record, so both fields travel on every write and
+   * the other one comes from what was last read. The new value is drawn at
+   * once — a switch that waits for a round trip reads as broken — and the
+   * server's answer replaces it a beat later; a failure puts the old one back
+   * and says why.
+   */
+  const writeReviewerSettings = useCallback(
+    async (patch: Partial<SessionReviewerSpecialistSettings>) => {
+      const target = sessionRef.current;
+      if (!target) return;
+      const previous = reviewerSettingsRef.current;
+      const next: SessionReviewerSpecialistSettings = {
+        automaticReviewEnabled: patch.automaticReviewEnabled ?? previous?.automaticReviewEnabled ?? true,
+        level: patch.level ?? previous?.level ?? "quick",
+      };
+      setReviewerSettings(next);
+      try {
+        setReviewerSettings(await updateSessionReviewerSettings(client, target, next));
+      } catch (reason) {
+        if (sessionRef.current === target) setReviewerSettings(previous);
+        report(reason);
+      }
+    },
+    [client, report],
+  );
+
+  const setAutomaticReview = useCallback(
+    (enabled: boolean) => writeReviewerSettings({ automaticReviewEnabled: enabled }),
+    [writeReviewerSettings],
+  );
+
+  const setReviewLevel = useCallback(
+    (level: ReviewerSpecialistLevel) => writeReviewerSettings({ level }),
+    [writeReviewerSettings],
+  );
+
+  /**
+   * Start a manual review and draw its checkpoint card.
+   *
+   * The route takes the id of the checkpoint message it will append, so this
+   * mints one — and draws that message itself. Without it the click would be a
+   * toast and nothing else: the review runs in the coordinator, nothing pushes
+   * a new transcript at this window, and the verdict's place in the
+   * conversation would appear only after reopening the session.
+   *
+   * A re-run must not reuse the checkpoint it was pressed on. The store
+   * refuses an existing id whose tool call id differs, and every existing
+   * checkpoint has a different one (`automatic-review:` for an audit, the
+   * agent's own call id for an in-run check), so the re-run mints a new id and
+   * its verdict lands on a new card rather than rewriting the old one.
+   */
+  const startReview = useCallback(
+    async (kind: "run" | "rerun") => {
+      const target = sessionRef.current;
+      if (!target) return;
+      const messageId = crypto.randomUUID();
+      // The tool call id is the coordinator's own for a manual run, so the
+      // reviews it produces join this message rather than a second card.
+      const checkpoint: ChatMessage = {
+        content: "",
+        createdAt: new Date().toISOString(),
+        id: messageId,
+        kind: "reviewer_checkpoint",
+        reviewerCheckpoint: { status: "running", toolCallId: `manual-review:${messageId}` },
+        role: "assistant",
+      };
+      try {
+        const { task } = await requestReview(client, target, messageId);
+        // The user may have opened another Session while the request was in
+        // flight; the review still runs, and that Session's own read finds it.
+        if (sessionRef.current !== target) return;
+        // Task and card are written together: the task is what makes the
+        // card's running line true, and the poll it starts is what carries
+        // the card to a verdict.
+        setReviewerTasks((current) => [...current.filter((row) => row.id !== task.id), task]);
+        optimisticCheckpoints.current.add(messageId);
+        setDetail((current) => {
+          if (current?.id !== target) return current;
+          const next = { ...current, messages: [...current.messages, checkpoint] };
+          rememberBounded(detailsBySession.current, target, next);
+          return next;
+        });
+        // A confirmation, not a failure: the toast's default tone is the one
+        // failures use, and it would put an alert icon on a working request.
+        toast(kind === "run" ? TEXT.reviewer.runStarted : TEXT.reviewer.rerunQueued, "info");
+      } catch (reason) {
+        report(reason);
+      }
+    },
+    [client, report, toast],
+  );
+
+  /** Review the session's current artifacts now, without a new version. */
+  const runReview = useCallback(() => startReview("run"), [startReview]);
+
+  /** Review them again after a verdict was superseded or failed. */
+  const reviewCheckpoint = useCallback(() => startReview("rerun"), [startReview]);
+
+  /**
+   * Stop whatever the coordinator is running for this session.
+   *
+   * The toast reports the request, not the outcome: the run may have finished
+   * on its own between the click and the cancel, and the queue read back below
+   * is what says which of the two happened.
+   */
+  const stopReview = useCallback(
+    async () => {
+      const target = sessionRef.current;
+      if (!target) return;
+      try {
+        await cancelReview(client, target);
+        toast(TEXT.reviewer.runStopped, "info");
+      } catch (reason) {
+        report(reason);
+      } finally {
+        // Read even after a refusal: a 409 usually means the run ended on its
+        // own, and the row must show that rather than keep offering a stop.
+        void refreshReviewer(target);
+      }
+    },
+    [client, refreshReviewer, report, toast],
+  );
+
+  /** True while the coordinator still owes this session a review. */
+  const reviewerBusy = reviewerTasks.some(
+    (task) => task.status === "queued" || task.status === "running",
+  );
+
+  /**
+   * Follow a review that is still coming.
+   *
+   * An automatic review starts on a quiet window and finishes in the audit
+   * coordinator, outside the session's run stream — no event reaches this
+   * window when it lands. Polling while the queue says work is outstanding is
+   * how the card changes from "审查中" to a verdict without a reload; the
+   * moment nothing is outstanding the timer stops.
+   */
+  useEffect(() => {
+    const target = sessionId;
+    if (target === undefined || !reviewerBusy) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      if (alive) void refreshReviewer(target);
+    }, 6000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [refreshReviewer, reviewerBusy, sessionId]);
+
+  /**
+   * The Session a review has been outstanding in since this window last read
+   * its transcript.
+   *
+   * An automatic review writes its checkpoint message in the coordinator, and
+   * nothing pushes that message at this window: no `reviewer_checkpoint.updated`
+   * event reaches a quiet-window audit, and `refreshReviewer` reads the queue
+   * and the verdicts but not the transcript. Without this marker the card for
+   * an automatic review would surface only on the next unrelated read of the
+   * Session — after a manual review, say — and then look like a duplicate.
+   */
+  const reviewSettling = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (reviewerBusy && sessionId !== undefined) reviewSettling.current = sessionId;
+  }, [reviewerBusy, sessionId]);
+
+  /**
+   * Read the transcript once the reviewer queue empties.
+   *
+   * For a review started here, the card this window drew says "running" and
+   * nothing more; the server's copy carries the phase, the progress, and — for
+   * a run that produced no review — whether it failed or was skipped. For an
+   * automatic review that copy is the only one there is, so the read is what
+   * makes its card appear at all. The queue being empty is the moment either
+   * copy has settled.
+   */
+  useEffect(() => {
+    const target = sessionId;
+    if (target === undefined || reviewerBusy) return;
+    if (optimisticCheckpoints.current.size === 0 && reviewSettling.current !== target) return;
+    // A turn in flight owns the transcript; its settle reads the Session again
+    // and brings the server's copy with it.
+    if (runningRef.current) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const fresh = await getSession(client, target);
+        if (!alive || sessionRef.current !== target || runningRef.current) return;
+        rememberBounded(detailsBySession.current, target, fresh);
+        setDetail(fresh);
+        optimisticCheckpoints.current.clear();
+        reviewSettling.current = undefined;
+      } catch {
+        // The card stays as this window drew it; nothing here is worth a
+        // toast, and reopening the Session reads the server's copy.
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, reviewerBusy, sessionId]);
 
   /**
    * Bind an expert to the open session, or unbind it.
@@ -1706,18 +2262,59 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
 
   /** Run one mutation and, when it succeeds, bring the lists back in step.
    *  `dropIfCurrent` is for the operations that remove the open session. */
+  /** Put the Session the service just returned into the view and the cache, the
+   *  way a rename does: otherwise the bar and the composer keep describing the
+   *  state the row had before the call. */
+  const adoptSessionReply = useCallback((updated: Session) => {
+    setDetail((current) => {
+      if (current?.id !== updated.id) return current;
+      // A spread cannot remove a key: a restore answers without `archivedAt`, and
+      // merging would keep the old timestamp, so the banner and the gated composer
+      // would survive the restore.
+      const merged: SessionDetail = { ...current, ...updated };
+      if (updated.archivedAt === undefined) delete (merged as { archivedAt?: string }).archivedAt;
+      rememberBounded(detailsBySession.current, merged.id, merged);
+      return merged;
+    });
+  }, []);
+
+  /** Forget one Session's cached outputs. The delete path knows exactly which
+   *  Session went; a filtered listing cannot prove it, so it cannot do this. */
+  const forgetSessionArtifacts = useCallback((id: string) => {
+    if (artifactsBySession.current[id] === undefined) return;
+    delete artifactsBySession.current[id];
+    publishArtifacts();
+  }, [publishArtifacts]);
+
+  /** The same for a Project, which reaches Sessions the current filter hides: the
+   *  cached outputs carry the Project, the listing does not. */
+  const forgetProjectArtifacts = useCallback((projectId: string) => {
+    const sweep = forgetProject(artifactsBySession.current, membershipRef.current, projectId);
+    for (const sessionId of sweep.removed) delete artifactsBySession.current[sessionId];
+    if (sweep.membership !== undefined) membershipRef.current = sweep.membership;
+    publishArtifacts();
+  }, [publishArtifacts]);
+
   const mutate = useCallback(
-    async (options: { dropIfCurrent?: boolean; id: string; operation: () => Promise<unknown> }) => {
+    async (options: { after?: () => void; dropIfCurrent?: boolean; forgetArtifacts?: boolean; id: string; operation: () => Promise<unknown> }) => {
       try {
         await options.operation();
       } catch (reason) {
         report(reason);
         return;
       }
+      if (options.forgetArtifacts) {
+        forgetSessionArtifacts(options.id);
+        membershipRef.current?.delete(options.id);
+      }
       if (options.dropIfCurrent && sessionRef.current === options.id) startDraft();
       await refreshSessionLists();
+      // After the refresh, never before: the settings page redraws the listing
+      // it loaded itself, and it has to see the server's answer, not the one
+      // that was in flight.
+      options.after?.();
     },
-    [refreshSessionLists, report, startDraft],
+    [forgetSessionArtifacts, refreshSessionLists, report, startDraft],
   );
 
   /** The same write, gated on the version the read was made for: a pick that
@@ -1797,6 +2394,26 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       ),
     [client, openPreview],
   );
+
+  /**
+   * Finish an artifact search hit: the panel lists a Session's artifacts after
+   * `openSession` reads it, so the document opens when its output turns up.
+   *
+   * The wait is dropped as soon as the reader is on another Session — opening a
+   * document they have already left would put it over the wrong conversation.
+   */
+  useEffect(() => {
+    const pending = pendingArtifact.current;
+    if (pending === undefined) return;
+    if (sessionId !== pending.sessionId) {
+      pendingArtifact.current = undefined;
+      return;
+    }
+    const hit = pendingArtifactHit(outputs, pending);
+    if (hit === undefined) return;
+    pendingArtifact.current = undefined;
+    void openArtifact(hit);
+  }, [artifactTicket, openArtifact, outputs, sessionId]);
 
   /**
    * Show another version of the artifact a tab already holds.
@@ -1964,11 +2581,25 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
   // Session nobody has written in is not a row the reader asked for.
   const listedByProject = useMemo(() => {
     const listed: Record<string, Session[]> = {};
+    // The column lists every active Session: the narrowings belong to the search
+    // results, not to which Sessions exist. A draft nobody has written in is not
+    // a row the reader asked for, which `withConversation` already settles.
     for (const [projectId, sessions] of Object.entries(sessionsByProject)) {
       listed[projectId] = withConversation(sessions);
     }
     return listed;
   }, [sessionsByProject]);
+
+  /**
+   * The route's answer with the one rule a search keeps: an archived Session is
+   * not searchable — and neither are its artifacts — while an imported read-only
+   * snapshot is, because 活跃 is archived versus live rather than writable versus
+   * read-only. A hit whose Session this page never read is kept.
+   */
+  const searchResults = useMemo(
+    () => (searchAnswer === undefined ? undefined : withoutArchivedHits(searchAnswer, archivedIds).answer),
+    [archivedIds, searchAnswer],
+  );
 
   // 会话 is the inbox's own list, not every Session in the workspace: the
   // user's Projects show their Sessions under their own fold.
@@ -1992,11 +2623,46 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       ? TEXT.sidebar.recent
       : activeProject.name;
 
+  /** Open what a result names: a Session, a Project, or an artifact's Session —
+   *  and, for an artifact, the document itself once the panel lists it. */
+  const openSearchResult = useCallback((result: WorkbenchSearchResult) => {
+    setSearchQuery("");
+    setSearchResults(undefined);
+    if (result.kind === "project") {
+      // `result.id` is `project:<id>`; the Project actions take the bare id the
+      // rest of the API uses, which is why the hit carries `projectId`.
+      selectProject(result.projectId);
+      return;
+    }
+    if (result.sessionId === undefined) return;
+    if (result.kind === "artifact") {
+      // The id has to be the bare one — the route composes `artifact:<id>`, and
+      // `pendingArtifactHit` compares it with `output.artifact.id`. A hit for the
+      // Session already open has its outputs in hand, so it opens at once; any
+      // other is held until the read `openSession` starts lists them — which is
+      // why that read is started below, not assumed.
+      const plan = artifactHitPlan(outputs, { id: result.id, sessionId: result.sessionId }, sessionId);
+      if ("open" in plan) {
+        void openArtifact(plan.open);
+        return;
+      }
+      pendingArtifact.current = plan.pending;
+      setArtifactTicket((ticket) => ticket + 1);
+      void openSession(result.sessionId);
+      return;
+    }
+    pendingArtifact.current = undefined;
+    void openSession(result.sessionId);
+  }, [openArtifact, openSession, outputs, selectProject, sessionId]);
+
+
   const actions: WorkspaceActions = useMemo(
     () => ({
       clearAttachments,
       closeTab,
       confirmAction,
+      search,
+      openSearchResult,
       createProject: createProjectAndOpen,
       deleteProject: (project) =>
         confirmAction({
@@ -2019,6 +2685,9 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
             // away. It cannot stay: its Session no longer exists, and the next
             // send has to land in the inbox rather than in a Project that is
             // gone.
+            // Its Sessions went with it, and under a filter the listing cannot
+            // name them; the cached outputs can.
+            forgetProjectArtifacts(project.id);
             if (projectRef.current === project.id) {
               projectRef.current = inboxRef.current?.id;
               setActiveProjectId(inboxRef.current?.id);
@@ -2028,7 +2697,28 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
           },
           title: project.name,
         }),
-      deleteSession: (session) =>
+      // No confirmation dialog: archiving is not destruction. The Session moves
+      // to 设置 → 会话管理, is read-only there, and comes back with 恢复, so a
+      // dialog would only slow down an action two clicks can undo. A run still
+      // going is the server's 409, reported verbatim by `mutate`.
+      archiveSession: (session) =>
+        mutate({
+          id: session.id,
+          operation: async () => {
+            const updated = await archiveSessionRequest(client, session.id);
+            adoptSessionReply(updated);
+            // The sidebar holds active Sessions only, so archiving the open one
+            // closes the conversation. The archive did that, not a filter.
+            if (sessionRef.current === updated.id) startDraft();
+            return updated;
+          },
+        }),
+      restoreSession: (session) =>
+        mutate({
+          id: session.id,
+          operation: async () => adoptSessionReply(await restoreSessionRequest(client, session.id)),
+        }),
+      deleteSession: (session, onSettled) =>
         confirmAction({
           accept: TEXT.menu.delete,
           // The name the user is looking at, not the one the service stored:
@@ -2037,7 +2727,13 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
           body: TEXT.errors.deleteWarning(sessionTitle(session.title)),
           eyebrow: TEXT.menu.delete,
           onAccept: () =>
-            mutate({ dropIfCurrent: true, id: session.id, operation: () => deleteSession(client, session.id) }),
+            mutate({
+              dropIfCurrent: true,
+              forgetArtifacts: true,
+              id: session.id,
+              operation: () => deleteSession(client, session.id),
+              ...(onSettled ? { after: onSettled } : {}),
+            }),
           title: sessionTitle(session.title),
         }),
       decidePermission,
@@ -2048,6 +2744,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       openArtifact,
       openFile,
       openSession,
+      publishWorkspaceArtifact,
       renameProject: async (project, name) => {
         try {
           const updated = await renameProjectRequest(client, project.id, name);
@@ -2078,9 +2775,12 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
           },
         }),
       refreshCatalog,
+      applyQuotaSettings: (settings) => setUploadLimit(settings.uploadMaxFileBytes),
       refreshConfiguration,
       refreshSessions: async () => { await refreshSessionLists(); },
       removeAttachment,
+      reviewCheckpoint,
+      runReview,
       retryAttachment,
       retryBoot,
       selectArtifactVersion,
@@ -2090,9 +2790,12 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       selectSpecialist,
       send,
       setApprovalMode,
+      setAutomaticReview,
       setDefaultModel,
+      setReviewLevel,
       startDraft,
       stop,
+      stopReview,
       toast,
       uploadFiles,
     }),
@@ -2110,11 +2813,14 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       openArtifact,
       openFile,
       openSession,
+      publishWorkspaceArtifact,
       refreshCatalog,
       refreshConfiguration,
       refreshSessionLists,
       removeAttachment,
       report,
+      reviewCheckpoint,
+      runReview,
       retryAttachment,
       retryBoot,
       selectArtifactVersion,
@@ -2124,9 +2830,12 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
       selectSpecialist,
       send,
       setApprovalMode,
+      setAutomaticReview,
       setDefaultModel,
+      setReviewLevel,
       startDraft,
       stop,
+      stopReview,
       toast,
       uploadFiles,
     ],
@@ -2140,6 +2849,7 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     connection,
     confirm,
     defaultModelId,
+    defaultApprovalMode,
     detail,
     draftEpoch,
     inboxProject,
@@ -2153,9 +2863,16 @@ export function useWorkspace(client: ApiClient, onAuthRejected: () => void): Wor
     providers,
     recent,
     replays,
+    reviews,
+    reviewerEnabled,
+    reviewerSettings,
+    reviewerTasks,
     run,
     running,
     selectedModelId,
+    searchQuery,
+    searchResults,
+    searchError,
     sessionId,
     sessionsByProject: listedByProject,
     tabs,

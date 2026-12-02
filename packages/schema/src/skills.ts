@@ -87,6 +87,14 @@ export interface SkillDescriptor {
   };
   /** Normalized metadata from SKILL.md frontmatter; values may be nested objects, arrays, or strings (relaxed in https://gitcode.com/openJiuwen/sciencediscovery/pull/127 to admit SAS skill openclaw declarations). */
   metadata?: Record<string, unknown>;
+  /** Set only on a bundled package the loader skipped because it failed
+   *  validation: the entry reports the failure instead of disappearing. Such a
+   *  descriptor carries no package (`hash` is empty, no resources) and cannot
+   *  be selected, edited or exported. */
+  loadFailure?: {
+    code: string;
+    message: string;
+  };
   name: string;
   readOnly: boolean;
   resourceSummary: SkillResourceSummary;
@@ -126,7 +134,9 @@ export interface SkillDetail extends SkillDescriptor {
 }
 
 export interface CreateSkillRequest {
-  allowedTools?: string;
+  /** A declaration the runtime preserves: either the comma-string form or the
+   *  YAML sequence some Skills use. */
+  allowedTools?: string | string[];
   compatibility?: string;
   description: string;
   instructions: string;
@@ -198,6 +208,31 @@ export interface UpdateSkillFileRequest {
   sourceSessionId?: string;
 }
 
+/** The raw text of SKILL.md, for the editor that shows the whole document. */
+export interface SkillMarkdownContent {
+  content: string;
+  revision: number;
+  skillId: string;
+}
+
+/** Replace SKILL.md with the text the user edited, frontmatter included.
+ *  The server validates the package after writing it, so a broken name or an
+ *  empty description is refused rather than stored. */
+export interface UpdateSkillMarkdownRequest {
+  content: string;
+  expectedRevision: number;
+}
+
+export interface DeleteSkillFileRequest {
+  expectedRevision: number;
+}
+
+/** A file or a whole folder moved in place: `to` is the new path. */
+export interface RenameSkillFileRequest {
+  expectedRevision: number;
+  to: string;
+}
+
 export interface ConfirmSkillReviewDraftRequest {
   expectedUpdatedAt: string;
   files: Array<{
@@ -243,13 +278,76 @@ export interface DistillSessionSkillRequest {
   name?: string;
 }
 
+/** One package in a background Git import. The selection came from an
+ *  inspection, so `overwrite`/`expectedRevision` are the same choice a single
+ *  import would carry. */
+export interface GitSkillImportJobItem {
+  expectedRevision?: number;
+  overwrite?: boolean;
+  subdirectory: string;
+}
+
+/** Start a background import for a selection at the commit that was inspected.
+ *  The request returns as soon as the job is queued; progress is read from the
+ *  job resource. */
+export interface StartGitSkillImportJobRequest {
+  commit?: string;
+  items: GitSkillImportJobItem[];
+  ref?: string;
+  repositoryUrl: string;
+}
+
+export type GitSkillImportJobStatus = "queued" | "running" | "done" | "cancelled" | "failed";
+
+/** The observable state of one background Git import. `imported` names the
+ *  packages that arrived; `created` is false for an update of an installation
+ *  that already existed. */
+export interface GitSkillImportJob {
+  commit?: string;
+  done: number;
+  failures: Array<{ message: string; subdirectory: string }>;
+  finishedAt?: string;
+  id: string;
+  imported: Array<{ created: boolean; id: string }>;
+  startedAt: string;
+  status: GitSkillImportJobStatus;
+  total: number;
+}
+
 export interface ImportSkillFromGitRequest {
+  /**
+   * Commit returned by inspection. When present, the import is rejected if the
+   * ref has moved, so what the user reviewed is what gets installed.
+   */
+  commit?: string;
+  /**
+   * Allow replacing an already installed managed Skill. Omitted keeps the
+   * historical conflict for callers that never inspected the repository.
+   */
+  overwrite?: boolean;
+  /**
+   * Required with `overwrite`: the revision the user saw. A mismatch is a
+   * conflict rather than a silent replacement of an edit made meanwhile.
+   */
+  expectedRevision?: number;
   ref?: string;
   repositoryUrl: string;
   subdirectory?: string;
 }
 
 export interface InspectGitSkillRepositoryRequest {
+  /**
+   * The commit a previous inspection returned. Required with `cursor`, so the
+   * next page is read from the same tree instead of whatever the ref points
+   * at now.
+   */
+  commit?: string;
+  /**
+   * Where the previous page ended: pass back the `nextCursor` it returned.
+   * Discovery walks the whole checkout on every page, so a page costs the
+   * `SKILL.md` files it returns, not the ones before it.
+   */
+  cursor?: string;
   ref?: string;
   repositoryUrl: string;
   /** Restrict discovery to a package root or marketplace subtree when it is already known. */
@@ -267,10 +365,19 @@ export interface GitSkillImportCandidate {
 }
 
 export interface GitSkillRepositoryInspection {
+  /** One page of the packages the repository carries, in subdirectory order. */
   candidates: GitSkillImportCandidate[];
   commit: string;
+  /**
+   * Where the next page starts. Absent when this page is the last one. Pass
+   * it back with `commit` (and the same repository, ref and subdirectory) to
+   * read on.
+   */
+  nextCursor?: string;
   ref?: string;
   repositoryUrl: string;
+  /** How many packages the repository carries, across every page. */
+  total?: number;
 }
 
 export interface CreateGitSkillReviewDraftsRequest {
@@ -347,6 +454,31 @@ export interface SkillLibraryVersionSkill {
   hash: string;
   id: string;
   version: string;
+}
+
+/** One immutable file in a published library version's skill package. */
+export interface SkillLibraryVersionSkillFile {
+  hash: string;
+  path: string;
+  size: number;
+}
+
+/** A published version's skill package, resolved from the hash recorded in that version. */
+export interface SkillLibraryVersionSkillPackage {
+  files: SkillLibraryVersionSkillFile[];
+  libraryId: string;
+  skill: SkillLibraryVersionSkill;
+  versionContentHash: string;
+  versionId: string;
+}
+
+/** One readable file from a published version's skill package. */
+export interface SkillLibraryVersionSkillFileContent {
+  content: string;
+  encoding: "base64" | "utf8";
+  hash: string;
+  path: string;
+  size: number;
 }
 
 export interface SkillLibraryVersion {
@@ -514,3 +646,64 @@ export interface JiuwenSwarmSkillsResponse {
   backend: "jiuwenswarm" | "native";
   skills: JiuwenSwarmSkill[];
 }
+
+/**
+ * One row of a bulk switch (`PUT /api/jiuwenswarm/skills-batch`).
+ *
+ * `name` is JiuwenSwarm's own name for a skill the page already lists, so the
+ * common case needs no lookup; `skillId` is ScienceDiscovery's id, used to
+ * resolve (and, for an enable, import) a skill JiuwenSwarm does not have yet.
+ */
+export interface JiuwenSwarmSkillSwitchTarget {
+  name?: string;
+  skillId?: string;
+}
+
+/** What became of one bulk target: one result per target, in request order. */
+export interface JiuwenSwarmSkillSwitchResult extends JiuwenSwarmSkillSwitchTarget {
+  /** Why this target was not switched; absent when `ok` is true. */
+  error?: string;
+  ok: boolean;
+}
+
+/** `PUT /api/jiuwenswarm/skills-batch`: one state applied to many skills. */
+export interface JiuwenSwarmSkillsStateResponse {
+  enabled: boolean;
+  results: JiuwenSwarmSkillSwitchResult[];
+}
+
+/** The cap a Skill import refused to cross. */
+export type SkillPackageLimit =
+  | "entries"
+  | "files"
+  | "archive-bytes"
+  | "entry-bytes"
+  | "extracted-bytes"
+  | "markdown-bytes"
+  | "resource-bytes"
+  | "runtime-text-bytes";
+
+/**
+ * Why `POST /api/skills/import` refused an archive, as facts rather than
+ * prose (`code: "SKILL_PACKAGE_REFUSED"`, `details.refusal`).
+ *
+ * The server's `error` sentence stays English and names the cap without the
+ * count that was over it; a localized surface writes its own sentence from
+ * this record. `missing-root` is the case the importer's one-package rule was
+ * built for: a repository-wide ZIP has no SKILL.md at the archive root, and
+ * the Git import is the route that accepts a whole repository.
+ */
+export type SkillPackageRefusal =
+  | {
+      reason: "too-large";
+      limit: SkillPackageLimit;
+      /** What the caller's package carried. */
+      actual: number;
+      /** The cap it exceeded. */
+      cap: number;
+      /** The offending entry, when the refusal knows it. */
+      path?: string;
+    }
+  | { reason: "missing-root" }
+  | { reason: "several-roots" }
+  | { reason: "outside-root" };

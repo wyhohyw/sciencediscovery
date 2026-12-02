@@ -17,18 +17,96 @@ const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux",
 import assert from "node:assert/strict";
 
 
-import type { RemoteHostTarget, RemoteJob, RegisterRemoteHostRequest } from "@sciencediscovery/schema";
+import type { Project, Session, UpdateSessionRequest, UpdateProjectRequest, RemoteHostTarget, RemoteJob, RegisterRemoteHostRequest } from "@sciencediscovery/schema";
+import { DEFAULT_REVIEWER_SPECIALIST_LEVEL } from "@sciencediscovery/schema";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
-import type { ApiClient } from "../src/api.js";
+import { ApiClient } from "../src/api.js";
 import { ApiRequestError } from "../src/api/auth.js";
 import { hostKeyFromError } from "../src/api/settings.js";
-import { ConnectLogPanel, NpuDeviceSelector, RemoteHostManager, RemoteJobsPanel, RunnerResourceSummary } from "../src/RemoteCompute.js";
+import { LocaleProvider, setActiveLocale } from "../src/i18n/index.js";
+import { ConnectLogPanel, NpuDeviceSelector, ProjectRemoteSettings, SessionRemoteSettings, RemoteHostManager, RemoteJobsPanel, RunnerResourceSummary } from "../src/RemoteCompute.js";
 import { activityCardId } from "../src/session/run-activity.js";
 
 const timestamp = "2026-07-15T00:00:00.000Z";
+
+test("a default Project uses the usable Runner catalog and toggling one preserves other usable Runners", async () => {
+  const project: Project = { id: "project", name: "Default", remoteRunnerHostIds: [], createdAt: timestamp };
+  const hosts = [buildHost({ id: "local" }), buildHost({ id: "gpu-a", capabilities: { platform: "Linux" } }), buildHost({ id: "gpu-b", capabilities: { platform: "Linux" } }),
+    buildHost({ id: "offline", status: "error", runnerStatus: { hostId: "offline", state: "disconnected" } })];
+  const client = new ApiClient("");
+  client.listRunners = async () => hosts;
+  const updates: UpdateProjectRequest[] = [];
+  client.updateProject = async (_id, body) => { updates.push(body); return { ...project, ...body }; };
+  let view: ReactTestRenderer | undefined;
+  await act(async () => { view = create(createElement(ProjectRemoteSettings, { client, project, onError: error => { throw error; }, onProjectChange() {} })); });
+  assert.ok(view); const renderer = view;
+  try {
+    const boxes = renderer.root.findAllByType("input");
+    assert.equal(boxes.length, 3);
+    assert.ok(boxes.every(box => box.props.checked));
+    const gpuA = boxes[1]; assert.ok(gpuA);
+    await act(async () => { gpuA.props.onChange(); });
+    assert.deepEqual(updates, [{ runnerIds: ["local", "gpu-b"] }]);
+  } finally { await act(async () => renderer.unmount()); }
+});
+
+test("a ready direct Runner on a non-Linux platform is excluded from seeded selections", async () => {
+  const project: Project = { id: "project", name: "Default", remoteRunnerHostIds: [], createdAt: timestamp };
+  const hosts = [
+    buildHost({ id: "local" }),
+    buildHost({ id: "gpu-a", capabilities: { platform: "Linux" } }),
+    buildHost({ id: "mac-runner", connectionKind: "direct", endpoint: { host: "::1", port: 4311, protocol: "http" }, hasToken: true, capabilities: { platform: "Darwin" } }),
+  ];
+  const client = new ApiClient("");
+  client.listRunners = async () => hosts;
+  const updates: UpdateProjectRequest[] = [];
+  client.updateProject = async (_id, body) => { updates.push(body); return { ...project, ...body }; };
+  let view: ReactTestRenderer | undefined;
+  await act(async () => { view = create(createElement(ProjectRemoteSettings, { client, project, onError: error => { throw error; }, onProjectChange() {} })); });
+  assert.ok(view); const renderer = view;
+  try {
+    const boxes = renderer.root.findAllByType("input");
+    assert.equal(boxes.length, 2);
+    const gpuA = boxes[1]; assert.ok(gpuA);
+    await act(async () => { gpuA.props.onChange(); });
+    assert.deepEqual(updates, [{ runnerIds: ["local"] }]);
+  } finally { await act(async () => renderer.unmount()); }
+});
+
+test("inherit to override waits for the catalog and preserves default or explicit Runner selections", async () => {
+  const base: Project = { id: "project", name: "Default", remoteRunnerHostIds: [], createdAt: timestamp };
+  const hosts = [buildHost({ id: "local" }), buildHost({ id: "gpu-a", capabilities: { platform: "Linux" } }), buildHost({ id: "gpu-b", capabilities: { platform: "Linux" } }),
+    buildHost({ id: "offline", status: "error", runnerStatus: { hostId: "offline", state: "disconnected" } })];
+  for (const selection of [undefined, [], ["gpu-a"]]) {
+    const project: Project = { ...base, ...(selection === undefined ? {} : { runnerIds: selection }) };
+    const session: Session = { id: "session", projectId: project.id, title: "Session", createdAt: timestamp, updatedAt: timestamp,
+      approvalMode: "ask_for_dangerous", permissionEpochId: "epoch", enabledConnectorIds: [], enabledSkillIds: [],
+      reviewerAutomaticReviewEnabled: true, reviewerSpecialistLevel: DEFAULT_REVIEWER_SPECIALIST_LEVEL,
+      reviewCriteria: [], reviewMode: "auto", semanticReviewEnabled: true, settingsOverrides: {} };
+    let complete: ((value: RemoteHostTarget[]) => void) | undefined;
+    const client = new ApiClient("");
+    client.listRunners = () => new Promise(resolve => { complete = resolve; });
+    const updates: UpdateSessionRequest[] = [];
+    client.updateSession = async (_id, body) => { updates.push(body); return session; };
+    let view: ReactTestRenderer | undefined;
+    await act(async () => { view = create(createElement(SessionRemoteSettings, { client, project, session, onError: error => { throw error; }, onSessionChange() {} })); });
+    assert.ok(view); const renderer = view;
+    try {
+      assert.equal(renderer.root.findByType("select").props.disabled, true);
+      await act(async () => { complete?.(hosts); });
+      const select = renderer.root.findByType("select");
+      assert.equal(select.props.disabled, false);
+      const expected = selection ?? ["local", "gpu-a", "gpu-b"];
+      const inherited = renderer.root.findAllByType("option").find(option => option.props.value === "inherit");
+      assert.ok(inherited); assert.ok(inherited.children.join("").includes(String(expected.length)));
+      await act(async () => { select.props.onChange({ target: { value: "override" } }); });
+      assert.deepEqual(updates, [{ runnerIds: expected }]);
+    } finally { await act(async () => renderer.unmount()); }
+  }
+});
 test("resource cards distinguish available workspace disk, low space, and unavailable readings", () => {
   const host = buildHost({ runnerStatus: { hostId: "host-1", state: "ready", resources: {
     capturedAt: timestamp, cpuCores: 4, loadAverage1m: 0.25,
@@ -149,6 +227,49 @@ async function renderHost(
     }));
   });
   return { output: JSON.stringify(renderer!.toJSON()), renderer: renderer! };
+}
+
+const sshAliasPlaceholder = "institution-hpc or 192.168.1.20";
+
+interface SshFormHarness {
+  renderer: ReactTestRenderer;
+  errors: (string | Error)[];
+  registered: RegisterRemoteHostRequest[];
+  typeAlias: (value: string) => Promise<void>;
+  submit: () => Promise<void>;
+  unmount: () => Promise<void>;
+}
+
+/** The SSH add form with recording API doubles, optionally pinned to a locale. */
+async function openSshForm(locale?: "en" | "zh-CN"): Promise<SshFormHarness> {
+  const errors: (string | Error)[] = [];
+  const registered: RegisterRemoteHostRequest[] = [];
+  const client = {
+    listRunners: async () => [],
+    listRunnerNpuDevices: noNpu,
+    registerRemoteHost: async (body: RegisterRemoteHostRequest) => {
+      registered.push(body);
+      return buildHost({ alias: body.alias });
+    },
+  } as unknown as ApiClient;
+  const manager = createElement(RemoteHostManager, { client, addMode: true, onError: (error) => errors.push(error) });
+  let renderer: ReactTestRenderer | undefined;
+  await act(async () => {
+    renderer = create(locale ? createElement(LocaleProvider, { initialLocale: locale }, manager) : manager);
+  });
+  const mounted = renderer!;
+  return {
+    renderer: mounted,
+    errors,
+    registered,
+    typeAlias: async (value) => {
+      const field = mounted.root.findAllByType("input").find((node) => node.props.placeholder === sshAliasPlaceholder);
+      assert.ok(field, "SSH alias field");
+      await act(async () => field.props.onChange({ target: { value } }));
+    },
+    submit: async () => { await act(async () => mounted.root.findByType("form").props.onSubmit({ preventDefault() {} })); },
+    unmount: async () => { await act(async () => mounted.unmount()); },
+  };
 }
 
 test("SSH add form groups connection login and runner details without hiding username", async () => {
@@ -340,13 +461,79 @@ test("generated-key registration resumes trust by host id without resubmitting t
   await click("SSH key (optional)");
   await click("Generate a key pair");
   assert.match(JSON.stringify(renderer!.toJSON()), /public-fixture/);
+  const aliasField = renderer!.root.findAllByType("input").find((node) => node.props.placeholder === sshAliasPlaceholder);
+  assert.ok(aliasField);
+  await act(async () => aliasField.props.onChange({ target: { value: "generated-key-host" } }));
   await act(async () => renderer!.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+  assert.equal(registered[0]?.alias, "generated-key-host");
   assert.equal(registered[0]?.privateKeyPath, "generated-once.key");
+  // The trust card leaves the alias field editable, and resuming trust works
+  // from the host id the 409 carried rather than from the name typed since:
+  // an invalid name entered while the card is open must neither block the
+  // trust call nor post a second registration. Pinned because the retry runs
+  // on the name the failed attempt submitted, which this form already checked.
+  const aliasWhileTrusting = renderer!.root.findAllByType("input").find((node) => node.props.placeholder === sshAliasPlaceholder);
+  assert.ok(aliasWhileTrusting);
+  await act(async () => aliasWhileTrusting.props.onChange({ target: { value: "bad host !!" } }));
+  assert.equal(renderer!.root.findAllByType("input").find((node) => node.props.placeholder === sshAliasPlaceholder)?.props.value, "bad host !!");
   await click("Trust and continue");
   assert.deepEqual(trusted, ["saved-host"]);
   assert.equal(registered.length, 1);
   assert.deepEqual(errors, []);
   await act(async () => renderer!.unmount());
+});
+
+test("a rejected SSH alias is explained in Chinese and registers nothing", async () => {
+  const harness = await openSshForm("zh-CN");
+  try {
+    await harness.typeAlias("bad host !!");
+    await harness.submit();
+    // The defect this pins: the form used to post the name and echo the
+    // server's English sentence, so nothing was localized and a request went out.
+    assert.deepEqual(harness.registered, []);
+    assert.equal(harness.errors.length, 1);
+    const message = String(harness.errors[0]);
+    assert.match(message, /只能包含字母、数字、点、下划线和连字符/);
+    assert.match(message, /不能包含空格/);
+    assert.doesNotMatch(message, /A machine name must be an alias/);
+  } finally {
+    await harness.unmount();
+    setActiveLocale("en");
+  }
+});
+
+test("the same SSH alias rejection reads as English in the English UI", async () => {
+  const harness = await openSshForm();
+  try {
+    await harness.typeAlias("bad host !!");
+    await harness.submit();
+    assert.deepEqual(harness.registered, []);
+    assert.equal(harness.errors.length, 1);
+    const message = String(harness.errors[0]);
+    assert.match(message, /only letters, numbers, dots, underscores, and hyphens/);
+    assert.match(message, /Spaces are not allowed/);
+    assert.doesNotMatch(message, /[\u4e00-\u9fff]/);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test("valid SSH aliases still reach the registration request in both locales", async () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    for (const alias of ["institution-hpc", "192.168.1.20", "lab_runner.node-1"]) {
+      // Surrounding whitespace is trimmed, exactly like the API's own check.
+      const harness = await openSshForm(locale);
+      try {
+        await harness.typeAlias(`  ${alias}  `);
+        await harness.submit();
+        assert.deepEqual(harness.registered.map((body) => body.alias), [alias], `${locale} ${alias}`);
+        assert.deepEqual(harness.errors, [], `${locale} ${alias}`);
+      } finally {
+        await harness.unmount();
+      }
+    }
+  }
+  setActiveLocale("en");
 });
 
 test("connect runner presents a changed host key and resumes from the settings trust action", async () => {

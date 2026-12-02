@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # build-mac.sh — local Mac build gate (macOS adaptation, D3 §4 / D5 §2).
 #
-# No CI in this repo (2026-11-10 decision): this script IS the pre-release
-# gate, run manually in a TERMINAL on the local arm64 Mac (not from inside
-# sandboxed agent environments — the brokered-fs shim denies electron-
-# builder's staging writes there; problems W11). When CI arrives, this moves
-# to a macos-14+ runner unchanged (lessons L1).
+# Used by the CI package profile and for local pre-release validation on
+# arm64 macOS. Run local builds from a terminal with access to the file tree.
 #
 # Steps (each gates the next; any failure aborts with exit 1):
 #   0. environment preflight  — uv present, python provisioned, mirrors set
@@ -25,11 +22,17 @@
 #      sd-notary; this script then notarizes + staples the DMG itself
 #      (notarizing a DMG does not notarize the app inside — both need their
 #      own ticket, Apple TN3125), and gates on spctl -a -vv.
+#   6. perf smoke (opt-in) — launch the packed .app, wait for AGENT-READY,
+#      judge shell.log against perf-budget.json (P3-1). SD_PERF_SMOKE=1
+#      enables; SD_PERF_SMOKE_ARGS passes gate flags (CI machines pass
+#      --hang-only: no local baseline — see perf-smoke-mac.sh header).
 #
 # Usage:
 #   ./build-mac.sh             # full gate, ad-hoc smoke packaging
 #   SD_MAC_SIGN=1 ./build-mac.sh   # full gate, signed + notarized release
 #   SKIP_EB=1 ./build-mac.sh    # everything except electron-builder (step 5)
+#   SD_PERF_SMOKE=1 ./build-mac.sh    # + step 6: perf smoke after packaging
+#   SD_PERF_SMOKE=1 SD_PERF_SMOKE_ARGS="--hang-only" ./build-mac.sh   # CI
 #
 # Signing-mode credentials (kept out of git; naming per the account doc §4):
 #   SD_MAC_SIGN=1 requires all of the signing material below; the default
@@ -313,7 +316,7 @@ else
     EB_ARGS=(--mac --config.mac.identity=-)
   fi
 
-  ( cd "$SHELL_ROOT" && npx electron-builder "${EB_ARGS[@]}" ) \
+  ( cd "$SHELL_ROOT" && npx electron-builder "${EB_ARGS[@]}" --publish never ) \
     || die "electron-builder --mac failed"
 
   # --- 5b-bis. version-pinned artifact discovery (review F11) ----------------
@@ -337,6 +340,7 @@ $DMG_LIST"
     || die "expected exactly 1 zip matching *-${APP_VERSION}-mac-*.zip, found ${ZIP_COUNT}:
 $ZIP_LIST"
   ZIP="$(printf '%s\n' "$ZIP_LIST" | sed -n '1p')"
+  [ -s "$DMG" ] && [ -s "$ZIP" ] || die "expected a non-empty DMG and ZIP"
   APP="$SHELL_ROOT/release/mac-arm64/ScienceDiscovery.app"
   [ -d "$APP" ] || die "no packed .app at $APP"
   echo "artifacts: $(basename "$DMG"), $(basename "$ZIP")"
@@ -419,12 +423,30 @@ these bytes, do NOT hand-fix; rerun this gate after checking the notary log
     # The zip target emits latest-mac.yml + .blockmap alongside the carrier
     # zip (ArchiveTarget isWriteUpdateInfo=true — requires the publish
     # section to exist, which is why electron-builder.yml carries it).
-    # Gate: all four assets must exist; upload itself is MANUAL (gh CLI or
+    # Gate: all five assets must exist; upload itself is MANUAL (gh CLI or
     # the GitHub web UI) — commands printed below, run after review.
     LATEST_YML="$SHELL_ROOT/release/latest-mac.yml"
     [ -f "$LATEST_YML" ] || die "5f: missing latest-mac.yml (zip target did not write update info — is the publish section present in electron-builder.yml?)"
-    BLOCKMAP="${ZIP%.zip}.blockmap"
-    [ -f "$BLOCKMAP" ] || die "5f: missing ${BLOCKMAP##*/} (differential update data)"
+    # electron-builder 26.x appends .blockmap to the FULL carrier name
+    # (ScienceDiscovery-…-mac-arm64.zip.blockmap); 25.x replaced the .zip
+    # suffix (…-mac-arm64.blockmap). The 26.x name is not just the current
+    # toolchain's output — it is the UPDATER CONTRACT: electron-updater's
+    # Provider.getBlockMapFiles() fetches `${zipUrl.pathname}.blockmap`, so
+    # a 25.x-named file is unreachable at update time regardless of what we
+    # publish (verified in electron-updater@6.8.12 out/providers/Provider.js).
+    # Gate accordingly: only ${ZIP}.blockmap (the name the updater requests)
+    # is accepted; a legacy-named file beside this carrier is stale by
+    # definition and must fail the gate (review round 2 on #1217).
+    BLOCKMAP="${ZIP}.blockmap"
+    if [ -f "$BLOCKMAP" ]; then
+      if [ -f "${ZIP%.zip}.blockmap" ]; then
+        die "5f: found BOTH ${ZIP}.blockmap (26.x name) and ${ZIP%.zip}.blockmap (25.x name) in $(dirname "$ZIP") — a stale same-version blockmap from a previous build/naming is present; clean release/ and rerun the gate"
+      fi
+    elif [ -f "${ZIP%.zip}.blockmap" ]; then
+      die "5f: only the legacy ${ZIP%.zip}.blockmap (25.x name) exists, no ${ZIP}.blockmap — the 26.x build did not write its blockmap AND the updater can never fetch the legacy name (electron-updater requests \${zipUrl}.blockmap); clean release/ and rerun electron-builder (zip target) then the gate"
+    else
+      die "5f: missing ${ZIP}.blockmap (26.x name) / ${ZIP%.zip}.blockmap (25.x name) — the differential-update data was not written; rerun electron-builder (zip target) then the gate"
+    fi
     # F11: the update feed must describe THIS build. A stale yml from an
     # earlier run (or a mismatched version) would push the wrong update to
     # every user — gate the version and the exact carrier filename.
@@ -434,16 +456,21 @@ these bytes, do NOT hand-fix; rerun this gate after checking the notary log
       || die "5f: latest-mac.yml version '$YML_VERSION' != this build's $APP_VERSION — stale update info, rerun the gate"
     grep -q "url: $(basename "$ZIP")" "$LATEST_YML" \
       || die "5f: latest-mac.yml does not list this build's zip '$(basename "$ZIP")' — stale update info, rerun the gate"
+    # F4: the uninstaller must ship WITH the release — a macOS user who
+    # wants out (or hits a broken install) has no other supported removal
+    # path. Gate it here so a release cannot go out without it.
+    UNINSTALLER="$SHELL_ROOT/scripts/uninstall-mac.command"
+    [ -f "$UNINSTALLER" ] || die "5f: missing scripts/uninstall-mac.command (the supported macOS removal path — a release must ship it)"
     echo ""
     echo "=== release asset manifest (upload manually, D4 §1) ==================="
-    for asset in "$DMG" "$ZIP" "$LATEST_YML" "$BLOCKMAP"; do
+    for asset in "$DMG" "$ZIP" "$LATEST_YML" "$BLOCKMAP" "$UNINSTALLER"; do
       printf '  %s  (%s bytes)\n' "$(basename "$asset")" "$(stat -f%z "$asset")"
     done
     echo "======================================================================="
-    echo "Create a draft release (v${SD_RELEASE_TAG:-<version>}), upload all four assets,"
+    echo "Create a draft release (v${SD_RELEASE_TAG:-<version>}), upload all five assets,"
     echo "verify Gatekeeper on a clean machine, then publish. gh CLI:"
     echo "  gh release create v<version> \\"
-    echo "    '$DMG' '$ZIP' '$LATEST_YML' '$BLOCKMAP' --draft --title 'v<version>'"
+    echo "    '$DMG' '$ZIP' '$LATEST_YML' '$BLOCKMAP' '$UNINSTALLER' --draft --title 'v<version>'"
     echo "or with the API token electron-builder knows:"
     if [ "${SD_MAC_SIGN:-0}" = "1" ]; then
       echo "  GH_TOKEN=<token> npx electron-builder --mac --publish always \\"
@@ -455,6 +482,28 @@ these bytes, do NOT hand-fix; rerun this gate after checking the notary log
     echo "(update-source URL is frozen from first public release — D4 §5 iron rule;"
     echo " the publish block in electron-builder.yml IS that source of truth)"
   fi
+fi
+
+# --- 6. perf smoke (opt-in): launch the packed .app, judge its first run ------
+# P3-1: the timing gate's build-side wiring. OFF by default (the packaging
+# gate's exit behavior is unchanged for existing callers); CI's macos-desktop
+# job turns it on with SD_PERF_SMOKE=1 + --hang-only (no baseline measured
+# on the runner yet — the regression layer is machine-relative). Local
+# release runs run it WITHOUT --hang-only once baselines exist (P3-2).
+if [ "${SD_PERF_SMOKE:-0}" = "1" ]; then
+  step "6. perf smoke (first launch, judged against perf-budget.json)"
+  if [ "${SKIP_EB:-0}" = "1" ]; then
+    die "SD_PERF_SMOKE=1 needs the packed .app — unset SKIP_EB (a smoke that measures nothing must not report green)"
+  fi
+  # APP was set by step 5's artifact discovery; re-assert its shape so a
+  # half-cleaned release/ dir fails HERE with the smoke's name, not later.
+  [ -d "$APP" ] || die "perf smoke: no packed .app at $APP — step 5 must run first"
+  SMOKE_RC=0
+  # shellcheck disable=SC2086 — SD_PERF_SMOKE_ARGS is word-split on purpose
+  bash "$SCRIPT_DIR/perf-smoke-mac.sh" "$APP" ${SD_PERF_SMOKE_ARGS:-} || SMOKE_RC=$?
+  [ "$SMOKE_RC" = "0" ] \
+    || die "perf smoke FAILED (rc=$SMOKE_RC) — the gate report above names the component; smoke-shell.log kept via SD_SMOKE_KEEP=1"
+  echo "perf smoke OK"
 fi
 
 step "gate passed — payload at $OUT_DIR"

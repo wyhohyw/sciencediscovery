@@ -1,9 +1,10 @@
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 // Licensed under the Apache License, Version 2.0 (the "License");
 import { expect, test } from "@playwright/test";
-import { CREATED_AT, TOKEN, TOKEN_STORAGE_KEY, installMockApi, makeSession } from "./fixtures.js";
+import { CREATED_AT, TOKEN, TOKEN_STORAGE_KEY, installMockApi, makeSession, revealAndClick } from "./fixtures.js";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { createJourneyReporter } from "../../../test/helpers/journey-report.ts";
 
 /**
  * E2E-META
@@ -20,7 +21,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 for (const kind of ["continuation", "branch"] as const) {
-  test(`${kind} recovers from a durable failure with a fresh request and a visible sidebar row`, async ({ page }, info) => {
+  test(`${kind} recovers from a durable failure with a fresh request and a visible sidebar row`, { tag: "@ui-st" }, async ({ page }, info) => {
     const source = Object.assign(makeSession({ messages }), kind === "continuation" ? { researchSnapshot: { role: "imported_snapshot", state: "ready", continuationAvailable: true } } : {});
     const mock = await installMockApi(page, { sessions: [source] });
     const keys: string[] = [];
@@ -93,10 +94,10 @@ test("a missing project reports a recoverable export error and stacked Escape on
   await test.step("1. Export after the project disappeared", async () => {
     await page.goto("/");
     await expect(page.locator(".task-head-title")).toHaveText("晶体结构分析");
-    await page.getByRole("button", { name: "会话菜单", exact: true }).click();
+    await revealAndClick(page, page.getByRole("button", { name: "会话菜单", exact: true }));
     await page.getByRole("menuitem", { name: "导出会话" }).click();
     await expect(page.getByRole("dialog").getByRole("alert")).toContainText("会话或所属项目已不存在");
-    await expect(page.getByRole("button", { name: "开始后台导出" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "开始导出" })).toBeDisabled();
   });
   await test.step("2. Close a stacked dialog without dismissing export", async () => {
     await page.evaluate(() => {
@@ -135,17 +136,71 @@ for (const locale of ["zh-CN", "en"]) {
       await capture("10-imported-read-only");
     });
     await test.step("2. Inspect export preparation and failure without losing the conversation", async () => {
-      await page.getByRole("button", { name: en ? "Session menu" : "会话菜单", exact: true }).click();
+      await revealAndClick(page, page.getByRole("button", { name: en ? "Session menu" : "会话菜单", exact: true }));
       await page.getByRole("menuitem", { name: en ? "Export conversation" : "导出会话" }).click();
-      await page.getByRole("button", { name: en ? "Start background export" : "开始后台导出" }).click();
-      await expect(page.locator(".research-package-status")).toContainText(en ? "export in progress" : "个导出进行中");
+      await page.getByRole("button", { name: en ? "Start export" : "开始导出" }).click();
+      await expect(page.locator(".research-export-progress")).toContainText(en ? "export in progress" : "个导出进行中");
       await capture("11-export-preparing");
       fail = true;
-      await expect(page.locator(".research-package-flash")).toContainText(en ? "Export failed" : "导出失败");
+      await expect(page.locator(".research-toast.is-error")).toContainText(en ? "Operation failed" : "操作失败");
       await expect(page.getByRole("button", { name: en ? "Download" : "下载", exact: true })).toHaveCount(0);
       await capture("12-export-failed");
     });
     await info.attach("journey-report", { body: "Read-only UI, export preparing and explicit simulated failure verified. Screenshot data uses the desktop fixture control plane, not a real export failure.", contentType: "text/plain" });
+  });
+}
+
+for (const { locale, phase, expected } of [
+  { locale: "zh-CN", phase: "body", expected: "证据包下载长时间没有收到数据。请检查网络连接后重试。" },
+  { locale: "en", phase: "body", expected: "The evidence package download stalled. Check your connection and try again." },
+  { locale: "zh-CN", phase: "headers", expected: "等待证据包开始下载超时。请检查网络连接后重试。" },
+  { locale: "en", phase: "headers", expected: "Timed out waiting for the evidence package download to start. Check your connection and try again." },
+] as const) {
+  test(`a stalled evidence package download explains how to retry (${phase}, ${locale})`, async ({ page }, info) => {
+    const en = locale === "en";
+    await page.addInitScript(({ language, phase }) => {
+      localStorage.setItem("sciencediscovery-desktop:locale", language);
+      const timeout = phase === "headers" ? 30 * 1000 : 30 * 60 * 1000;
+      const schedule = window.setTimeout.bind(window);
+      window.setTimeout = (callback, delay, ...args) => schedule(callback, delay === timeout ? 900 : delay, ...args);
+      const fetchRequest = window.fetch.bind(window);
+      window.fetch = (resource, init) => {
+        const url = new URL(resource instanceof Request ? resource.url : resource, location.href);
+        if (!url.pathname.endsWith("/exports/stalled-export/download")) return fetchRequest(resource, init);
+        if (phase === "headers") {
+          return new Promise((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(new Response(new ReadableStream({
+          start(controller) { controller.enqueue(Uint8Array.of(1)); },
+        })));
+      };
+    }, { language: locale, phase });
+    await installMockApi(page, { sessions: [makeSession({ messages })] });
+    await page.route("**/idea-tree/research", route => route.fulfill({ json: { items: [] } }));
+    await page.route("**/research-package/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/preview")) return route.fulfill({ json: { revision: "r", estimatedBytes: 2048, files: [], omissions: [] } });
+      return route.fulfill({ json: { id: "stalled-export", status: "completed", filename: "research.sdresearch" } });
+    });
+    const journey = createJourneyReporter(page, info);
+    try {
+      await journey.step("1. Start exporting a conversation", "The export dialog opens and the export starts.", async () => {
+        await page.goto("/");
+        await expect(page.locator(".conversation")).toContainText("下文结论");
+        await revealAndClick(page, page.getByRole("button", { name: en ? "Session menu" : "会话菜单", exact: true }));
+        await page.getByRole("menuitem", { name: en ? "Export conversation" : "导出会话" }).click();
+        await page.getByRole("button", { name: en ? "Start export" : "开始导出" }).click();
+      });
+      await journey.step("2. Read the download timeout", "The error toast explains how to retry in the selected language.", async () => {
+        await expect(page.locator(".research-toast.is-error .research-toast-text")).toHaveText(expected);
+        const dir = process.env.REVIEW_SCREENSHOTS_DIR;
+        if (dir && phase === "body") await page.screenshot({ path: join(dir, `desktop-timeout-${en ? "en" : "zh"}.png`), animations: "disabled" });
+      });
+    } finally {
+      await journey.finalize();
+    }
   });
 }
 
@@ -168,30 +223,34 @@ test("session menu exports research with two scope cards", async ({ page }, info
       await route.fulfill({ json: { id: "export-1", status: "completed", filename: "conversation.sdresearch" } });
     } else await route.fulfill({ body: "local package bytes" });
   });
-  await test.step("1. Find export between rename and delete, without a top toolbar", async () => {
+  await test.step("1. Find export between archive and delete, without a top toolbar", async () => {
     await page.goto("/");
     await expect(page.locator(".task-head-title")).toHaveText("晶体结构分析");
     await expect(page.locator(".research-package-bar")).toHaveCount(0);
-    await page.getByRole("button", { name: "会话菜单", exact: true }).click();
-    await expect(page.getByRole("menuitem")).toHaveText(["✎重命名", "导出会话", "🗑删除"]);
+    await revealAndClick(page, page.getByRole("button", { name: "会话菜单", exact: true }));
+    // 归档 sits between 重命名 and 导出会话: it is a Session action like the other
+    // three, so it belongs on this menu rather than in a toolbar of its own.
+    await expect(page.getByRole("menuitem")).toHaveText(["✎重命名", "归档", "导出会话", "🗑删除"]);
     await page.getByRole("menuitem", { name: "导出会话" }).click();
   });
   await test.step("2. Inspect both real UI cards and save the selected scope automatically", async () => {
     const dialog = page.getByRole("dialog", { name: "导出会话" });
-    await expect(dialog.getByRole("button", { name: /^必要导出/ })).toContainText("2.0 KiB");
-    await expect(dialog.getByRole("button", { name: /^完整导出/ })).toContainText("8.0 KiB");
-    await expect(dialog).toContainText("整个会话及其研究材料");
+    await expect(dialog.getByRole("button", { name: /^必要导出/ })).toContainText("2.0 KB");
+    await expect(dialog.getByRole("button", { name: /^完整导出/ })).toContainText("8.0 KB");
+    // The dialog says what a package is for; the per-artifact scope is the
+    // two cards themselves.
+    await expect(dialog).toContainText("证据包用于检查和继续研究");
     await dialog.getByRole("button", { name: /^完整导出/ }).click();
-    await expect(dialog.getByText("工作区文件 · 1")).toBeVisible();
+    await expect(dialog.getByText("工作区文件（1）")).toBeVisible();
     const downloaded = page.waitForEvent("download");
-    await dialog.getByRole("button", { name: "开始后台导出" }).click();
+    await dialog.getByRole("button", { name: "开始导出" }).click();
     expect((await downloaded).suggestedFilename()).toBe("conversation.sdresearch");
-    await expect(page.locator(".research-package-flash")).toContainText("证据包已保存");
+    await expect(page.locator(".research-toast.is-success")).toContainText("证据包已保存");
   });
   await info.attach("journey-report", { body: "1. Session-menu placement verified.\n2. Both size cards, full research scope and automatic save with completion feedback verified.\n", contentType: "text/plain" });
 });
 
-test("hover import defaults to no project and allows an existing project", async ({ page }, info) => {
+test("the import action defaults to no project and allows an existing project", async ({ page }, info) => {
   const mock = await installMockApi(page, { sessions: [makeSession({ messages })] });
   const targets: string[] = [];
   await page.route("**/research-package/**", async route => {
@@ -214,36 +273,36 @@ test("hover import defaults to no project and allows an existing project", async
   await page.goto("/");
   await expect(page.locator(".task-head-title")).toHaveText("晶体结构分析");
   await expect(page.locator(".conversation")).toContainText("下文结论");
-  await test.step("The import option only appears over the arrow; original create actions remain unchanged", async () => {
-    await expect(page.getByRole("menuitem", { name: "导入会话" })).toBeHidden();
-    await page.getByRole("button", { name: "新建会话选项", exact: true }).hover();
-    await expect(page.getByRole("menuitem", { name: "导入会话" })).toBeVisible();
-    await page.locator(".task-head-title").hover();
-    await expect(page.getByRole("menuitem", { name: "导入会话" })).toBeHidden();
+  await test.step("Import sits beside New chat and creates nothing by itself", async () => {
+    // The import action is a button of its own now, not an option that appears
+    // over the new-session arrow; it is always visible and does nothing until
+    // the dialog is confirmed.
+    await expect(page.getByRole("button", { name: "导入会话", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "在「默认项目」中导入会话" })).toHaveCount(0);
     await page.getByRole("button", { name: "新建会话", exact: true }).click();
-    await expect(page.locator(".landing")).toBeVisible();
+    await expect(page.locator(".task-head-title")).toHaveText("未命名会话");
+    await expect(page.locator("#composer-textarea")).toBeVisible();
     expect(targets).toEqual([]);
   });
   for (const project of ["inbox-1", "project-1"]) {
     await test.step(`Import and continue in ${project}`, async () => {
-      await page.getByRole("button", { name: "新建会话选项", exact: true }).hover();
-      await page.getByRole("menuitem", { name: "导入会话" }).click();
+      await page.getByRole("button", { name: "导入会话", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "导入会话" });
-      await expect(dialog.getByLabel("项目归属")).toHaveValue("");
-      if (project === "project-1") await dialog.getByLabel("项目归属").selectOption(project);
+      const destination = dialog.locator(".research-import-select");
+      await expect(destination).toHaveValue("");
+      if (project === "project-1") await destination.selectOption(project);
       // Open the picker the way a user does, so the hand-drawn trigger this PR
       // added is actually exercised instead of being bypassed by setInputFiles.
       const chooser = page.waitForEvent("filechooser");
-      await dialog.locator(".research-package-upload-trigger").click();
+      await dialog.locator(".research-package-upload").click();
       await (await chooser).setFiles({ name: "study.sdresearch", mimeType: "application/octet-stream", buffer: Buffer.from("fixture") });
       // The review pane describes the package, not where it came from: the
       // filename, the object count and the read-only hint. The source session's
       // title is deliberately not rendered any more.
-      await expect(dialog.locator(".research-import-meta")).toContainText("study.sdresearch");
+      await expect(dialog.locator(".research-file-card")).toContainText("study.sdresearch");
       await expect(dialog.locator(".research-import-meta")).toContainText("2 个内容对象");
-      await expect(dialog.locator(".research-import-review")).not.toContainText("恢复的研究");
-      await dialog.getByRole("button", { name: "确认导入" }).click();
+      await expect(dialog.locator(".research-import-meta")).toContainText("恢复的研究");
+      await dialog.getByRole("button", { name: "导入", exact: true }).click();
       // Import opens the read-only snapshot; it does not auto-create a writable copy.
       await expect(page.locator(".task-head-title")).toHaveText("恢复的研究");
       await expect(page.locator(".side-sub.is-active .side-session-name")).toHaveText("恢复的研究");
@@ -258,7 +317,7 @@ test("hover import defaults to no project and allows an existing project", async
     });
   }
   expect(targets).toEqual(["inbox-1", "project-1"]);
-  await info.attach("journey-report", { body: "Hover-only import, unchanged create actions, no-project default and optional project assignment verified; import opens the read-only snapshot and the explicit continue action creates the writable research copy.", contentType: "text/plain" });
+  await info.attach("journey-report", { body: "Sidebar import, independent create action, no-project default and optional project assignment verified; import opens the read-only snapshot and the explicit continue action creates the writable research copy.", contentType: "text/plain" });
 });
 
 test("reply menu branches at the selected reply without its later conversation", async ({ page }, info) => {
@@ -274,7 +333,10 @@ test("reply menu branches at the selected reply without its later conversation",
     await page.getByRole("button", { name: "回复菜单" }).first().click();
     await page.getByRole("menuitem", { name: "创建新分支聊天" }).click();
     const dialog = page.getByRole("dialog", { name: "创建新分支聊天" });
-    await expect(dialog.locator("blockquote")).toHaveText("中间回复");
+    // The dialog states the scope of a branch instead of echoing the reply:
+    // the selection already sits in the transcript behind it, and the full
+    // excerpt was removed as one of the trimmed surfaces.
+    await expect(dialog).toContainText("原会话保持不变");
     await dialog.getByRole("button", { name: "创建新分支聊天" }).click();
   });
   await test.step("2. Verify the prefix, writable composer and unchanged source", async () => {

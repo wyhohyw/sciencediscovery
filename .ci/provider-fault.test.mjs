@@ -10,7 +10,8 @@ import { createTest } from '../test/support/tagged/compat.mjs';
 import { createPlan, fileDigest, subplan, verifyResults } from '../test/support/tagged/plan.mjs';
 import { hostPlatform, hostArch } from '../test/support/tagged/environment.mjs';
 import { realShards } from '../test/support/tagged/execution.mjs';
-import { PROVIDER_FAULT, detectProviderFault, detectProviderFaultFromErrors, retryableProviderFaults, providerFaultRepeatFailed, providerFaultRepeatReportMissing } from '../test/support/tagged/provider-fault.mjs';
+import { PROVIDER_FAULT, detectProviderFault, detectProviderFaultFromErrors, isProviderFaultOnlyWorkerFailure } from '../test/support/tagged/provider-fault.mjs';
+import { retryableCaseFailures, retryFailed, retryReportMissing, shouldRetryFailedCases } from '../test/support/tagged/retry.mjs';
 import TaggedReporter from '../test/support/tagged/playwright-reporter.mjs';
 import { reconcile } from './real-report.mjs';
 
@@ -24,6 +25,11 @@ const GATEWAY_503 = "[181001] model call failed, reason: openAI API async stream
 const UNAUTHORIZED = "[181001] model call failed, reason: openAI API async stream error: AuthenticationError: Error code: 401 - {'error': {'message': 'scripted http401'}}";
 const RATE_LIMITED = "[181001] model call failed, reason: openAI API async stream error: RateLimitError: Error code: 429 - {'error': {'message': 'scripted http429'}}";
 const DELIVERY_MISS = 'Main run must complete with readable, nonempty declared final artifacts; delivery_status=failed; run_status=failed; delivered_artifacts=0; run_error=none';
+
+// The text Nightly 45212568993 recorded for research-11, twice, unchanged.
+const IDEA_TREE_502 = 'research settled as "interrupted": Model HTTP 502: {"error":"Model stream failed after response headers: read ECONNRESET"}';
+// The same failure as Playwright reports it, with the failed expect() appended.
+const IDEA_TREE_502_WRAPPED = `${IDEA_TREE_502}\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: "completed"\nReceived: "interrupted"`;
 
 const directory = t => {
   const path = mkdtempSync(join(tmpdir(), 'provider-fault-'));
@@ -215,6 +221,75 @@ test('a product failure that quotes a provider status is never soft-classified',
   assert.equal(detectProviderFault('Error: Main run failed: ' + GATEWAY_500).code, 'provider-server-error');
 });
 
+test('Idea Tree relaying the provider 502 is a provider fault, not a product failure', t => {
+  // Idea Tree's transport raises `Model HTTP <status>: <body>` for the answer
+  // the model endpoint gave (research.py), so the 502 that carried a broken
+  // stream is the gateway's outage (#1340). It must classify without the
+  // gateway's own 181001/model-call vocabulary and reach the accounting as a
+  // fault instead of `FAIL`.
+  assert.deepEqual(detectProviderFault(IDEA_TREE_502), { code: 'provider-transport', status: null });
+  assert.deepEqual(detectProviderFaultFromErrors([IDEA_TREE_502_WRAPPED]),
+    { code: 'provider-transport', status: null });
+  const { plan, written } = report(t, {
+    title: 'research-11', tags: realCaseTags, status: 'failed', errors: [IDEA_TREE_502_WRAPPED], duration: 174_000,
+  });
+  assert.equal(written.results[0].outcome, PROVIDER_FAULT);
+  assert.deepEqual(written.results[0].providerFault, { code: 'provider-transport', status: null });
+  assert.deepEqual(written.results[0].errors, [IDEA_TREE_502_WRAPPED]);
+  const verdict = verifyResults(plan, written.results);
+  assert.equal(verdict.providerFaults, 1);
+  assert.equal(verdict.failed, 0);
+  assert.ok(!verdict.problems.some(problem => problem.startsWith('FAIL:')));
+  // A relayed 5xx without a transport break keeps the status it reports.
+  assert.deepEqual(detectProviderFault('research settled as "interrupted": Model HTTP 500: {"error":"upstream database error"}'),
+    { code: 'provider-server-error', status: 500 });
+});
+
+test('Idea Tree relaying a 5xx the local proxy wrote itself stays the product failure', () => {
+  // /internal/evolve-llm does not only forward the provider's status: it also
+  // answers 5xx from its own code (`services/api/src/evolution/llm-proxy.ts`).
+  // A 502 covers every error `completeChatRequest` threw — its request
+  // validation (`packages/model/src/completion.ts:67-78`), its own aborts for a
+  // closed response, a revoked token or the 20-minute call ceiling — and the
+  // catch-all 500 is `services/api/src/http/index.ts:5044-5051`. Those are the
+  // product's failures, so the relayed 5xx must not excuse them (#1341 review).
+  const relayed = body => `research settled as "interrupted": Model HTTP ${body}`;
+  const localFailures = [
+    relayed('502: {"error":"Unsupported model parameters: stream"}'),
+    relayed('502: {"error":"Invalid model message history"}'),
+    relayed('502: {"error":"Use the shared model gateway for streaming Chat requests"}'),
+    relayed('502: {"error":"max_tokens must be a positive integer"}'),
+    relayed('502: {"error":"aborted"}'),
+    relayed('502: {"error":"The operation was aborted due to timeout"}'),
+    relayed('502: {"error":"The model provider could not be reached"}'),
+    relayed('500: {"error":"Internal server error"}'),
+  ];
+  for (const text of localFailures) assert.equal(detectProviderFault(text), null, text);
+  // The same verdict keeps a sibling gateway outage out of the case, exactly as
+  // the proxy's "no API token" refusal does.
+  assert.equal(detectProviderFaultFromErrors([localFailures[4], GATEWAY_503]), null);
+  // Playwright's appended assertion block does not change either answer.
+  assert.equal(detectProviderFault(`${localFailures[0]}\nExpected: "completed"\nReceived: "interrupted"`), null);
+  // The provider's own relayed 5xx is still provider evidence: the broken
+  // stream keeps its transport class and a provider body keeps its status.
+  assert.deepEqual(detectProviderFault(IDEA_TREE_502), { code: 'provider-transport', status: null });
+  assert.deepEqual(detectProviderFault(relayed('500: {"error":"upstream database error"}')),
+    { code: 'provider-server-error', status: 500 });
+});
+
+test('Idea Tree relaying a decision or the local proxy refusal stays the product failure', () => {
+  // A 429 is the provider's decision and a 422 is the proxy rejecting the
+  // shape, so neither is an outage.
+  assert.equal(detectProviderFault('research settled as "interrupted": Model HTTP 429: retry budget exhausted after 2 attempts: quota'), null);
+  assert.equal(detectProviderFault('research settled as "interrupted": Model HTTP 422: {"error":"Invalid Chat completion response"}'), null);
+  // A 503 "no API token" is the local /internal/evolve-llm proxy refusing the
+  // call before it reaches the provider: the product misconfigured, not an
+  // outage. The refusal also vetoes a sibling outage in the same case.
+  const refusal = 'research settled as "interrupted": Model HTTP 503: {"error":"The model this run was created with has no API token"}';
+  assert.equal(detectProviderFault(refusal), null);
+  assert.equal(detectProviderFaultFromErrors([refusal, GATEWAY_503]), null);
+});
+
 test('the reporter records a live-model gateway fault apart from a product failure', t => {
   const { plan, written } = report(t, {
     title: 'DRB-75', tags: realCaseTags, status: 'failed', errors: [GATEWAY_500], duration: 9_300,
@@ -310,6 +385,13 @@ test('a job whose cases all faulted stays a provider fault and still fails', () 
   }
 });
 
+test('a provider-fault-only worker exit stays out of product accounting', () => {
+  const providerFault = { outcome: PROVIDER_FAULT };
+  assert.equal(isProviderFaultOnlyWorkerFailure(1, [providerFault]), true);
+  assert.equal(isProviderFaultOnlyWorkerFailure(2, [providerFault]), false);
+  assert.equal(isProviderFaultOnlyWorkerFailure(1, [{ outcome: 'FAIL' }, providerFault]), false);
+});
+
 test('a mixed job keeps its passes as passes and still fails on a product failure', () => {
   const plan = createPlan([identity('case-a', realTags), identity('case-b', realTags)], {
     revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
@@ -349,7 +431,7 @@ test('the reconcile keeps a provider fault visible and does not pass the suite',
   const root = directory(t);
   const [first, second] = plan.entries;
   for (const shard of realShards(plan)) {
-    const directory = join(root, `real-e2e-results-${shard.name}`, 'e2e-real/tagged');
+    const directory = join(root, 'real-e2e-results-' + shard.name, 'e2e-real/tagged');
     mkdirSync(directory, { recursive: true });
     const worker = subplan(plan, plan.entries.filter(entry => shard.keys.includes(entry.key)));
     writeFileSync(join(directory, 'plan.json'), JSON.stringify(worker));
@@ -399,6 +481,32 @@ test('the reconcile fails a suite whose cases all faulted, and keeps their rows'
   assert.ok(!verdict.problems.some(problem => problem.includes('SHARD_FAILED')));
 });
 
+test('reconcile keeps retry audit codes as provider faults', t => {
+  const plan = createPlan([identity('case-a', realTags)], {
+    revision: 'candidate', profile: 'daily', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
+  });
+  const root = directory(t);
+  for (const shard of realShards(plan)) {
+    const directory = join(root, 'real-e2e-results-' + shard.name, 'e2e-real/tagged');
+    mkdirSync(directory, { recursive: true });
+    const worker = subplan(plan, plan.entries.filter(entry => shard.keys.includes(entry.key)));
+    writeFileSync(join(directory, 'plan.json'), JSON.stringify(worker));
+    const results = worker.entries.map(entry => ({
+      key: entry.key, outcome: 'PASS', actualTarget: entry.target, actualBackend: entry.backend,
+    }));
+    writeFileSync(join(directory, 'summary.json'), JSON.stringify(verifyResults(worker, results, [retryReportMissing, retryFailed(1)])));
+  }
+  const verdict = reconcile(plan, root);
+  assert.equal(verdict.status, 'PROVIDER_FAULT');
+  assert.equal(verdict.exitCode, 1);
+  assert.equal(verdict.passed, 1);
+  assert.equal(verdict.providerFaults, 0);
+  assert.deepEqual(verdict.problems, realShards(plan).flatMap(shard => [
+    `PROVIDER_FAULT: ${shard.name}: ${retryReportMissing}`,
+    `PROVIDER_FAULT: ${shard.name}: ${retryFailed(1)}`,
+  ]));
+});
+
 test('the reconcile passes a suite whose cases all passed', t => {
   const plan = createPlan([identity('case-a', realTags), identity('case-b', realTags)], {
     revision: 'candidate', profile: 'daily', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
@@ -440,38 +548,11 @@ test('the daily reconcile still fails the suite on a product failure', t => {
   assert.equal(verdict.exitCode, 1);
 });
 
-test('only an early gateway fault is worth repeating', () => {
-  const early = { outcome: PROVIDER_FAULT, durationMs: 9_300 };
-  const late = { outcome: PROVIDER_FAULT, durationMs: 2_400_000 };
-  const product = { outcome: 'FAIL', durationMs: 9_300 };
-  assert.deepEqual(retryableProviderFaults([early]), [early]);
-  assert.deepEqual(retryableProviderFaults([late]), []);
-  assert.deepEqual(retryableProviderFaults([product]), []);
-  assert.deepEqual(retryableProviderFaults([early, late, product]), [early]);
-});
-
-test('a status-less transport break is not re-run by the harness repeat', () => {
-  // A break after a 200 is a provider fault for the accounting, but the early
-  // repeat must not deliver the retry the issue's in-client change will own.
-  const transport = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-transport', status: null }, durationMs: 9_300 };
-  const serverError = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-server-error', status: 503 }, durationMs: 9_300 };
-  assert.deepEqual(retryableProviderFaults([transport]), []);
-  assert.deepEqual(retryableProviderFaults([serverError]), [serverError]);
-});
-
-test('a failed repeat is audited and stays a provider fault, not a product failure', () => {
-  const plan = createPlan([identity('case-a', realTags)], {
-    revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
-  });
-  const entry = plan.entries[0];
-  const passed = { key: entry.key, outcome: 'PASS', actualTarget: entry.target, actualBackend: entry.backend };
-  for (const problem of [providerFaultRepeatFailed(1), providerFaultRepeatReportMissing]) {
-    const verdict = verifyResults(plan, [passed], [problem]);
-    assert.equal(verdict.status, 'PROVIDER_FAULT');
-    assert.equal(verdict.exitCode, 1);
-    assert.ok(verdict.problems.includes(problem));
-    assert.ok(!verdict.problems.some(item => item.startsWith('FAIL:')));
-  }
+test('only daily and release profiles enable failed-case retries', () => {
+  assert.equal(shouldRetryFailedCases('daily'), true);
+  assert.equal(shouldRetryFailedCases('release'), true);
+  assert.equal(shouldRetryFailedCases('merge'), false);
+  assert.equal(shouldRetryFailedCases('pr'), false);
 });
 
 test('the shared-plan summary does not report a faulted layer as green', t => {
@@ -494,7 +575,74 @@ test('the shared-plan summary does not report a faulted layer as green', t => {
   assert.equal(faulted.status, 1);
   assert.match(faulted.stdout, /provider fault/);
   assert.match(faulted.stdout, /\| 1 \|/);
-  // A layer whose cases all passed is still green.
-  const clean = report({ ...summary, status: 'PASS', exitCode: 0, passed: 2, providerFaults: 0 });
-  assert.equal(clean.status, 0);
+  // A recovered case is visible in the summary while the final layer remains green.
+  const recovered = report({ ...summary, status: 'PASS', exitCode: 0, passed: 2, providerFaults: 0,
+    retriedCases: 1, recoveredAfterRetry: 1, passed_after_retry: 1 });
+  assert.equal(recovered.status, 0);
+  assert.match(recovered.stdout, /passed after retry/);
+  assert.match(recovered.stdout, /\| 1 \| 0 \| 0 \|/);
+});
+test('every executed failure is eligible for one complete retry', () => {
+  const transport = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-transport', status: null } };
+  const serverError = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-server-error', status: 503 } };
+  const product = { outcome: 'FAIL' };
+  const skipped = { outcome: 'SKIPPED' };
+  const passed = { outcome: 'PASS' };
+  assert.deepEqual(retryableCaseFailures([transport, serverError, product, skipped, passed]), [transport, serverError, product]);
+});
+
+test('a retry pass gates green while retaining the first failure record', () => {
+  const plan = createPlan([identity('case-a', realTags)], {
+    revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
+  });
+  const entry = plan.entries[0];
+  const verdict = verifyResults(plan, [{
+    key: entry.key,
+    outcome: 'PASS',
+    actualTarget: entry.target,
+    actualBackend: entry.backend,
+    retriedAfterRetry: true,
+    passed_after_retry: true,
+    firstAttempt: { outcome: 'FAIL' },
+  }]);
+  assert.equal(verdict.status, 'PASS');
+  assert.equal(verdict.exitCode, 0);
+  assert.equal(verdict.passed, 1);
+  assert.equal(verdict.failed, 0);
+  assert.equal(verdict.recoveredAfterRetry, 1);
+  assert.equal(verdict.passed_after_retry, 1);
+});
+
+test('a failed retry remains a failed gate result', () => {
+  const plan = createPlan([identity('case-a', realTags)], {
+    revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
+  });
+  const entry = plan.entries[0];
+  const verdict = verifyResults(plan, [{
+    key: entry.key,
+    outcome: 'FAIL',
+    actualTarget: entry.target,
+    actualBackend: entry.backend,
+    retriedAfterRetry: true,
+    firstAttempt: { outcome: 'FAIL' },
+  }]);
+  assert.equal(verdict.status, 'FAIL');
+  assert.equal(verdict.exitCode, 1);
+  assert.equal(verdict.passed, 0);
+  assert.equal(verdict.failed, 1);
+});
+
+test('retry audit codes remain provider faults', () => {
+  const plan = createPlan([identity('case-a', realTags)], {
+    revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
+  });
+  const entry = plan.entries[0];
+  const passed = { key: entry.key, outcome: 'PASS', actualTarget: entry.target, actualBackend: entry.backend };
+  for (const problem of [retryReportMissing, retryFailed(1)]) {
+    const verdict = verifyResults(plan, [passed], [problem]);
+    assert.equal(verdict.status, 'PROVIDER_FAULT');
+    assert.equal(verdict.exitCode, 1);
+    assert.ok(verdict.problems.includes(problem));
+    assert.ok(!verdict.problems.some(item => item.startsWith('FAIL:')));
+  }
 });

@@ -68,6 +68,7 @@ Runner fields come from its health response. If the runner is unavailable, the A
 | `GET /api/sessions/:sessionId/thinking-controls` | none | `200`, `SessionThinkingControls`: the `modes` and `efforts` the Session's effective model accepts, the same choices the composer offers |
 | `GET /api/sessions/:sessionId/files` | none | `200`, workspace-file array |
 | `POST /api/sessions/:sessionId/workspace/upload?conflict=reject|overwrite|rename` | multipart `file` field | `201`, `WorkspaceUploadResult` |
+| `POST /api/sessions/:sessionId/workspace/artifacts` | `{"path":"stats.csv","runId":"<run whose notice lists it>"}` | `201`, `ScientificArtifact` plus the new `ScientificArtifactVersion`; `turnId` is the run recorded on the file's newest revision, falling back to `runId` when that revision does not name a Session run (an aborted write, or a producer such as a paper-analysis job id or a `system` transfer), so the version appears in `artifact-outputs` under its real producer when one is known. An imported file (upload, MCP download, remote compute) answers `409 WORKSPACE_FILE_NOT_RUN_OUTPUT` |
 
 Minimal Project request:
 
@@ -105,9 +106,9 @@ A minimal Run requires only `content`:
 
 ## Evolution searches
 
-Read-only views of `/evolve-design` runs, plus stopping one. Searches are started by the agent through
-the `create_evolve_run` tool, not by this API. See
-[Program evolution](../core/evolve.md).
+Read-only views of `/evolve-design` runs, plus stopping one and retrying a failed one from its own
+persisted goal. New searches are normally started by the agent through the `create_evolve_run`
+tool, not by this API. See [Program evolution](../core/evolve.md).
 
 | Method and path | Request/query | Success |
 |---|---|---|
@@ -115,6 +116,7 @@ the `create_evolve_run` tool, not by this API. See
 | `GET /api/evolve/runs/:runId/events?after=0` | `after` is a non-negative cursor | `200`, event array or SSE; resume with the last cursor seen |
 | `GET /api/evolve/runs/:runId/candidates/:codeHash` | none | `200`, candidate source and its scores |
 | `POST /api/evolve/runs/:runId/stop` | none | `200`, stop result |
+| `POST /api/evolve/runs/:runId/retry` | none; only a `failed` run in a writable Session | `201`, new run reusing the stored goal; `409` when the run did not fail, the Session is read-only, or a search is already live |
 
 ## Custom MCP servers and Inspector
 

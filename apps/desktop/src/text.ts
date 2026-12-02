@@ -55,12 +55,14 @@ let language: Language = initialLanguage();
 const listeners = new Set<() => void>();
 
 /**
- * Hand the current language to the Electron shell when one is hosting us:
- * the fail-closed error page lives on a file:// origin and cannot read
- * this origin's localStorage, so the shell persists the locale on our
- * behalf and passes it to that page via its query (review F13; F16: the
- * report must also happen at BOOT, not only on change — the shell has no
- * other way to learn the stored choice until the user flips the setting).
+ * Hand the current language to the Electron shell when one is hosting us.
+ * [F25] History: this mirror was built for the retired fail-closed error
+ * page (review F13/F16 — a file:// page that could not read this origin's
+ * localStorage, so the shell persisted the locale on its behalf and passed
+ * it via query). That page is gone; the shell-side handler still accepts
+ * the report and mirrors it best-effort, but nothing reads the mirror
+ * anymore. Kept (not deleted) because removing the bridge call is a wider
+ * cleanup than this PR's text-comment fix warrants.
  * In a plain browser there is no sdShell and this is a no-op.
  */
 function reportLocaleToShell(l: Language): void {
@@ -122,5 +124,35 @@ export const TEXT: Text = new Proxy({} as Text, {
     return DICTIONARIES[language][key as keyof Text];
   },
 });
+
+/**
+ * A user-facing date and time, in the interface language.
+ *
+ * `toLocaleString()` with no argument formats for the host, so a Chinese
+ * interface on an English-locale machine printed `11/25/2026, 10:31:05 PM`
+ * inside otherwise Chinese text. These two helpers are what the six call
+ * sites that had no locale use; callers that already pass `TEXT.languageTag`
+ * keep their own option set. The locale is read at call time, so rendering
+ * code that calls the helper again after a language switch formats in the
+ * new language.
+ */
+const STAMP_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+};
+
+export function formatStamp(value: string | number | Date): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return date.toLocaleString(TEXT.languageTag, STAMP_OPTIONS);
+}
+
+/** The clock half of `formatStamp`, for a `saved at` line: `09:05`. */
+export function formatClock(value: string | number | Date = new Date()): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return date.toLocaleTimeString(TEXT.languageTag, { hour: "2-digit", minute: "2-digit" });
+}
 
 export type { Text };

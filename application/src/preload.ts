@@ -80,10 +80,21 @@ const wizard = {
  *  `write` also carries the export's own metadata (which task, which session,
  *  which profile): the main process records the finished export in the durable
  *  history, so the row keeps the token that can still reveal it after a
- *  restart. */
+ *  restart.
+ *
+ *  The stream* channels write the same archive chunk by chunk, so a multi-GiB
+ *  package is never held as one ArrayBuffer; `streamEnd` carries the same
+ *  metadata and records the same history row. */
 const exportFile = {
-  saveDialog: (suggestedName: string): Promise<{ canceled: boolean; token: string | null }> =>
-    ipcRenderer.invoke("sd-shell:export-save-dialog", { suggestedName }),
+  saveDialog: (
+    suggestedName: string,
+    options?: {
+      buttonLabel?: string;
+      filters?: Array<{ extensions: string[]; name: string }>;
+      title?: string;
+    },
+  ): Promise<{ canceled: boolean; token: string | null }> =>
+    ipcRenderer.invoke("sd-shell:export-save-dialog", { options, suggestedName }),
   write: (token: string, data: ArrayBuffer, meta?: {
     recordId?: string;
     projectId?: string;
@@ -92,9 +103,55 @@ const exportFile = {
     level?: "necessary" | "complete";
   }): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke("sd-shell:export-write", { token, data, meta }),
+  streamBegin: (token: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("sd-shell:export-stream-begin", token),
+  streamChunk: (token: string, data: ArrayBuffer): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("sd-shell:export-stream-chunk", { token, data }),
+  streamEnd: (token: string, meta?: {
+    recordId?: string;
+    projectId?: string;
+    sessionId?: string;
+    sessionTitle?: string;
+    level?: "necessary" | "complete";
+  }): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("sd-shell:export-stream-end", { token, meta }),
+  streamAbort: (token: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("sd-shell:export-stream-abort", token),
   showInFolder: (token: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke("sd-shell:export-show-in-folder", token),
   downloadsDir: (): Promise<string> => ipcRenderer.invoke("sd-shell:export-downloads-dir"),
+};
+
+/** The account session's storage, kept by the main process behind safeStorage.
+ *  Synchronous to match the Storage interface `packages/account-session` uses;
+ *  a read/write only happens on sign-in and rotation. */
+const accountSessionStorage = {
+  getItem: (key: string): string | null => {
+    const value: unknown = ipcRenderer.sendSync("sd-shell:account-session-read", key);
+    return typeof value === "string" ? value : null;
+  },
+  setItem: (key: string, value: string): void => {
+    ipcRenderer.sendSync("sd-shell:account-session-write", key, value);
+  },
+  removeItem: (key: string): void => {
+    ipcRenderer.sendSync("sd-shell:account-session-remove", key);
+  },
+};
+
+/** HUAWEI sign-in through the system browser. The main process starts a
+ *  one-shot loopback server and returns its callback URL; the renderer builds
+ *  the account-service sign-in URL with it as `returnUrl` and asks the shell to
+ *  open it in the default browser. The ticket comes back as an IPC event.
+ *  A plain browser has no bridge: the SPA keeps its in-page navigation. */
+const accountSignIn = {
+  begin: (): Promise<{ callbackUrl: string }> => ipcRenderer.invoke("sd-shell:account-signin-begin"),
+  open: (url: string): Promise<void> => ipcRenderer.invoke("sd-shell:account-signin-open", url),
+  cancel: (): Promise<void> => ipcRenderer.invoke("sd-shell:account-signin-cancel"),
+  onResult: (callback: (result: { ticket?: string; error?: string }) => void): (() => void) => {
+    const listener = (_event: unknown, value: { ticket?: string; error?: string }) => callback(value);
+    ipcRenderer.on("sd-shell:account-signin-result", listener);
+    return () => ipcRenderer.removeListener("sd-shell:account-signin-result", listener);
+  },
 };
 
 /** The durable list of finished exports (#1154). Rows carry no filesystem path
@@ -185,10 +242,52 @@ contextBridge.exposeInMainWorld("sdShell", {
     attempt?: number;
     message?: string;
   } | null> => ipcRenderer.invoke("sd-shell:jiuwenswarm-get-state"),
+  /** Account session storage, encrypted by the main process (safeStorage). */
+  accountSessionStorage,
+  /** HUAWEI sign-in through the system browser (one-shot loopback callback). */
+  accountSignIn,
   /** First-run wizard. */
   wizard,
   /** Study-package export helpers (undefined outside the shell). */
   exportFile,
   /** Finished exports, kept across restarts (#1154). */
   exportHistory,
+  /** [mac-direct] 设置 › 连接 › 沙箱网络 reads/writes the installation-level opt-in for
+   *  direct candidate execution. Only a darwin shell answers `available: true`
+   * (Windows hard-sets the env flag it implies, a plain browser has no shell),
+   * so the settings row renders only where the answer says it exists. The
+   * write replies with the re-read persisted value — a failed write shows up
+   * as the toggle bouncing back rather than a stale switch. */
+  directExecution: {
+    get: (): Promise<{ available: boolean; enabled: boolean }> =>
+      ipcRenderer.invoke("sd-shell:direct-execution-get"),
+    set: (enabled: boolean): Promise<{ available: boolean; enabled: boolean }> =>
+      ipcRenderer.invoke("sd-shell:direct-execution-set", enabled),
+  },
+  /** [U5c] This session's sandbox probe verdict, read by the settings row's
+   *  status line — the one place sandbox health is surfaced (owner decision
+   *  2026-11-23: the boot neither blocks nor mentions the sandbox). Replies
+   *  `{ kind: "failed", reason, diagnostics }` when the probe failed (the
+   *  session then runs unsandboxed, and the per-run confirmation stays armed
+   *  for evolution candidates), or `{ kind: "ok" | "not-applicable" }`.
+   *  A plain browser has no bridge at all. Pull on demand: the verdict is
+   *  decided once in whenReady and never changes while the app runs. */
+  seatbeltStatus: (): Promise<
+    | { kind: "ok"; platform: "darwin"; directActive: boolean; modeKnown: boolean }
+    | {
+      kind: "failed";
+      platform: "darwin";
+      reason: string;
+      diagnostics: string[];
+      detail: { failCode: "spawn-error" | "signal" | "exit-code"; signal?: string; exitCode?: number; spawnError?: string };
+      directActive: boolean;
+      modeKnown: boolean;
+    }
+    | null
+  > => ipcRenderer.invoke("sd-shell:seatbelt-status-get"),
+  // [U5c] The U4 seatbeltOptIn bridge (error-page authorize-and-relaunch)
+  // is retired with the Seatbelt gate itself, and the U5 ready-page banner
+  // is retired with the wizard's seatbelt fields: sandbox health shows in
+  // 设置 › 连接 › 沙箱网络's status row alone. The settings switch above remains the
+  // one installation-level entrance.
 });

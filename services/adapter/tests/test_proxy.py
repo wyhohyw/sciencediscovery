@@ -102,13 +102,29 @@ async def test_legacy_down_is_a_502_with_a_json_body():
     assert json.loads(response.text)["error"] == "legacy_unavailable"
 
 
-async def test_retries_one_transient_transport_error_for_safe_reads():
+async def test_a_nul_in_the_path_is_the_client_mistake_not_a_500():
+    """A `%00` cannot be an upstream URL; httpx raises `InvalidURL`, which is not
+    an `httpx.HTTPError`, so the adapter has to answer it itself."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("a malformed path must never reach the upstream")
+
+    response = await call(handler, url="/api/models/id-%00")
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    assert body["message"] == "Malformed request path"
+    assert len(body["requestId"]) == 32
+
+
+async def test_retries_transient_transport_errors_for_safe_reads():
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        if calls == 1:
+        if calls < 3:
             raise httpx.ReadError("stale keep-alive socket")
         return streamed(200, b'{"ok":true}', {"content-type": "application/json"})
 
@@ -116,7 +132,7 @@ async def test_retries_one_transient_transport_error_for_safe_reads():
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
-    assert calls == 2
+    assert calls == 3
 
 
 async def test_read_failure_is_correlated_without_logging_secrets_or_retrying(caplog):

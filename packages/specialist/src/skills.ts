@@ -15,6 +15,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
+  chmod,
   lstat,
   mkdir,
   readFile,
@@ -33,6 +34,7 @@ import type {
   CreateSkillPackageRequest,
   CreateSkillRequest,
   CreateSkillDialogueDraftRequest,
+  DeleteSkillFileRequest,
   DistillSessionSkillRequest,
   ExecutionRun,
   CreateGitSkillReviewDraftsRequest,
@@ -41,10 +43,13 @@ import type {
   GitSkillRepositoryInspection,
   ImportSkillFromGitRequest,
   InspectGitSkillRepositoryRequest,
+  StartGitSkillImportJobRequest,
   MergeSkillReviewDraftsRequest,
+  RenameSkillFileRequest,
   SkillDescriptor,
   SkillDetail,
   SkillPackageFileBytes,
+  SkillPackageRefusal,
   SkillResource,
   SkillResourceContent,
   SkillResourceKind,
@@ -55,13 +60,15 @@ import type {
   SkillVersionSummary,
   SkillVersionProvenance,
   SkillDraft,
+  SkillMarkdownContent,
   SkillValidationDiagnostic,
+  UpdateSkillMarkdownRequest,
   UpdateSkillRequest,
   UpdateSkillFileRequest,
 } from "@sciencediscovery/schema";
 import { sha256 } from "@sciencediscovery/cas";
 import { settledExecutionRuns } from "@sciencediscovery/provenance";
-import { Unzip, UnzipInflate } from "fflate";
+import { Unzip, UnzipInflate, zipSync } from "fflate";
 import { parseDocument, stringify } from "yaml";
 
 /** Domain skills bundled with the first-party Specialist catalog. */
@@ -140,8 +147,32 @@ const FRONTMATTER_KEYS = new Set([
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const execFileAsync = promisify(execFile);
-const GIT_SKILL_DISCOVERY_LIMIT = 100;
+/** How many packages one inspection response carries. A repository can hold
+ *  more than this, so the response also says how many there are and hands
+ *  back a cursor for the next page; discovery itself walks every `SKILL.md`
+ *  in the checkout, and only the page's files are read. */
+const GIT_SKILL_INSPECTION_PAGE_SIZE = 500;
+/** One bulk review request may name at most this many packages. */
+const GIT_SKILL_SELECTION_LIMIT = 500;
 const GIT_SKILL_DISCOVERY_DEPTH = 12;
+/** A shallow clone of a large skills repository takes tens of seconds; the
+ *  ceiling has to leave room for a slow network without holding a request
+ *  forever. */
+const GIT_CHECKOUT_TIMEOUT_MS = 180_000;
+/** The metadata clone carries no blobs, so a healthy one finishes in seconds
+ *  even on a slow link. Waiting the whole checkout ceiling for a connection
+ *  that never opened is what makes a bad network look like a hung import. */
+const GIT_CLONE_TIMEOUT_MS = 60_000;
+/** A connection that stops moving is a dead one, not a slow one: abandon it
+ *  after half a minute below 1 KiB/s instead of holding the request until the
+ *  whole-command ceiling. What a stalled transfer costs is the retry below. */
+const GIT_TRANSPORT_CONFIG = [
+  "-c", "http.lowSpeedLimit=1000",
+  "-c", "http.lowSpeedTime=30",
+];
+/** How long the checkout an inspection just made stays on disk for the imports
+ *  that follow it. */
+const GIT_CHECKOUT_RETENTION_MS = 15 * 60_000;
 
 interface CatalogIndex {
   managed: Record<string, { currentRevision: number }>;
@@ -156,6 +187,14 @@ interface LoadedPackage {
 interface ManagedPackage extends LoadedPackage {
   createdAt: string;
   provenance: SkillVersionProvenance;
+}
+
+/** A bundled package the loader could not install, kept so the failure is
+ *  reported instead of the skill silently disappearing. */
+export interface SkillLoadFailure {
+  code: string;
+  id: string;
+  message: string;
 }
 
 interface StoredSkillReviewFile {
@@ -369,6 +408,25 @@ export function validateGitSkillImportRequest(input: ImportSkillFromGitRequest):
   return { repositoryUrl, ...(ref ? { ref } : {}), ...(subdirectory ? { subdirectory } : {}) };
 }
 
+function normalizeGitCommit(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const commit = value.trim().toLowerCase();
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+    throw validationError("Git commit must be the exact commit returned by repository inspection");
+  }
+  return commit;
+}
+
+/** The `nextCursor` an inspection returned: the subdirectory the next page
+ *  starts after. `.` is a legitimate package root and means the checkout
+ *  itself, so it is kept rather than rejected as an empty path segment. */
+function normalizeGitCursor(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const cursor = value.trim();
+  if (!cursor) throw validationError("Git inspection cursor must not be empty");
+  return cursor === "." ? "." : normalizedPackagePath(cursor);
+}
+
 export async function discoverGitSkillRoots(checkout: string, requestedSubdirectory?: string): Promise<string[]> {
   const discoveryRoot = requestedSubdirectory
     ? resolve(checkout, ...requestedSubdirectory.split("/"))
@@ -383,7 +441,7 @@ export async function discoverGitSkillRoots(checkout: string, requestedSubdirect
   }
   const roots: string[] = [];
   async function visit(directory: string, depth: number): Promise<void> {
-    if (roots.length >= GIT_SKILL_DISCOVERY_LIMIT || depth > GIT_SKILL_DISCOVERY_DEPTH) return;
+    if (depth > GIT_SKILL_DISCOVERY_DEPTH) return;
     const entries = await readdir(directory, { withFileTypes: true });
     const skillMarkdown = entries.find((entry) => entry.name === "SKILL.md");
     if (skillMarkdown?.isFile() && !skillMarkdown.isSymbolicLink()) {
@@ -392,7 +450,6 @@ export async function discoverGitSkillRoots(checkout: string, requestedSubdirect
       return;
     }
     for (const entry of entries.toSorted((left, right) => left.name.localeCompare(right.name))) {
-      if (roots.length >= GIT_SKILL_DISCOVERY_LIMIT) return;
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       if (new Set([".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv"]).has(entry.name)) continue;
       await visit(resolve(directory, entry.name), depth + 1);
@@ -407,48 +464,216 @@ export async function discoverGitSkillRoots(checkout: string, requestedSubdirect
   return roots.toSorted();
 }
 
-async function checkoutGitSkillRepository(
+/** A shallow checkout of one Git repository, used by inspection, review and
+ *  import alike. Injectable so the import branches can be tested without a
+ *  network: the real transport refuses `file://` repositories on purpose. */
+export type GitSkillCheckout = (
   importRoot: string,
   input: InspectGitSkillRepositoryRequest,
+) => Promise<{
+  checkout: string;
+  commit: string;
+  normalized: ReturnType<typeof validateGitSkillImportRequest>;
+  /** Only `SKILL.md` files were checked out; a package's resources are fetched
+   *  by `expandGitSparseCheckout` when something needs to read them. */
+  partial?: boolean;
+}>;
+
+type NormalizedGitImport = ReturnType<typeof validateGitSkillImportRequest>;
+
+/** Two requests belong to the same clone when they ask for the same repository
+ *  at the same ref; the subdirectory only chooses what to read out of it. */
+function gitCheckoutKey(normalized: NormalizedGitImport): string {
+  return `${normalized.repositoryUrl}\u0000${normalized.ref ?? ""}`;
+}
+
+/** The checkout a Git request reads from: the one this call just made, or the
+ *  one an inspection left behind at the commit the request names. A request
+ *  that names no commit is answered by a fresh clone, so the fallback commit
+ *  is always there when the retained checkout is. */
+function checkoutSource(
+  fetched: { checkout: string; commit: string; partial?: boolean } | undefined,
+  reused: { checkout: string; partial: boolean } | undefined,
+  commit: string | undefined,
+): { checkout: string; commit: string; partial: boolean } {
+  if (fetched !== undefined) {
+    return { checkout: fetched.checkout, commit: fetched.commit, partial: fetched.partial === true };
+  }
+  if (reused === undefined || commit === undefined) {
+    throw validationError("The Git inspection expired or was replaced; inspect the repository again");
+  }
+  return { checkout: reused.checkout, commit, partial: reused.partial };
+}
+
+/** Every `SKILL.md` at any depth. Discovery only needs these files, and a
+ *  repository whose packages carry hundreds of megabytes of data is scanned
+ *  in seconds when the data stays on the server. */
+const GIT_SPARSE_SKILL_MARKDOWN = "**/SKILL.md";
+
+async function runGit(arguments_: string[], timeout = GIT_CHECKOUT_TIMEOUT_MS): Promise<{ stdout: string }> {
+  const { stdout } = await execFileAsync("git", arguments_, {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    maxBuffer: 1024 * 1024,
+    timeout,
+  });
+  return { stdout };
+}
+
+/** A `git` command that changes nothing a second run would find strange —
+ *  setting the sparse patterns, checking out the files they name — is run once
+ *  more when the transfer behind it broke. The user asked for the package;
+ *  a connection that dropped mid-fetch is not their answer. */
+async function runGitRetry(arguments_: string[], timeout = GIT_CHECKOUT_TIMEOUT_MS): Promise<{ stdout: string }> {
+  try {
+    return await runGit(arguments_, timeout);
+  } catch (error) {
+    if (!gitTransportFailure(error)) throw error;
+    return await runGit(arguments_, timeout);
+  }
+}
+
+/** The clone command itself, attempted twice when the first connection broke
+ *  or never opened. Only this step is retried on a timeout: a checkout that
+ *  ran out of time has files to show for it, and starting the download over
+ *  would spend the ceiling twice. */
+async function cloneRepository(
+  arguments_: string[],
+  checkout: string,
+  timeout: number,
+  retryTimeout: boolean,
+): Promise<void> {
+  const attempt = () => runGit(arguments_, timeout);
+  try {
+    await attempt();
+  } catch (error) {
+    await rm(checkout, { force: true, recursive: true });
+    if (!gitTransportFailure(error) && !(retryTimeout && gitTimedOut(error))) throw error;
+    await attempt();
+  }
+}
+
+async function cloneGitRepository(
+  normalized: NormalizedGitImport,
+  checkout: string,
+  partial: boolean,
+  timeout = GIT_CLONE_TIMEOUT_MS,
+): Promise<void> {
+  const branch = normalized.ref ? ["--branch", normalized.ref] : [];
+  if (!partial) {
+    // The fallback is for a server that refuses the filter, so it asks for
+    // none: the whole working tree arrives, which is slower but is what a
+    // repository without partial-clone support can answer.
+    await cloneRepository([
+      "-c", "protocol.file.allow=never", ...GIT_TRANSPORT_CONFIG,
+      "clone", "--depth=1", "--no-tags", ...branch,
+      "--", normalized.repositoryUrl, checkout,
+    ], checkout, GIT_CHECKOUT_TIMEOUT_MS, false);
+    return;
+  }
+  await cloneRepository([
+    "-c", "protocol.file.allow=never", ...GIT_TRANSPORT_CONFIG,
+    "clone", "--depth=1", "--filter=blob:none", "--no-checkout", "--no-tags", "--single-branch",
+    ...branch, "--", normalized.repositoryUrl, checkout,
+  ], checkout, timeout, true);
+  await runGit(["-C", checkout, "sparse-checkout", "set", "--no-cone", GIT_SPARSE_SKILL_MARKDOWN]);
+  await runGitRetry(["-C", checkout, ...GIT_TRANSPORT_CONFIG, "checkout"]);
+}
+
+function gitErrorText(error: unknown): string {
+  const value = error as { message?: unknown; stderr?: unknown } | undefined;
+  return [value?.stderr, value?.message]
+    .filter((part): part is string => typeof part === "string")
+    .join("\n");
+}
+
+function gitTimedOut(error: unknown): boolean {
+  return (error as { killed?: boolean } | undefined)?.killed === true;
+}
+
+/** A transfer that broke or stopped moving. The repository is not at fault and
+ *  the same clone can be attempted again. A command that used its whole
+ *  ceiling is not this kind of failure: it is handled where the ceiling that
+ *  applies to it is known. */
+function gitTransportFailure(error: unknown): boolean {
+  if (gitTimedOut(error)) return false;
+  return /early eof|rpc failed|connection reset|operation too slow|the remote end hung up|could not read from remote|gnutls|ssl/i
+    .test(gitErrorText(error));
+}
+
+/** Only a server that refuses the filter justifies a full download; a broken
+ *  transfer that happens to mention the filter is still a transport problem. */
+function gitFilterRefused(error: unknown): boolean {
+  if (gitTransportFailure(error)) return false;
+  return /filtering not recognized|filter[^\n]*(?:not supported|unsupported)|does not support (?:the )?filter/i
+    .test(gitErrorText(error));
+}
+
+/** Fetch the files under `roots` that a partial checkout left on the server.
+ *  The caller only passes a checkout the transport marked partial, so these
+ *  files really are missing; a failed fetch is an error, not an empty package. */
+async function expandGitSparseCheckout(checkout: string, roots: readonly string[]): Promise<void> {
+  const { stdout } = await runGit(["-C", checkout, "sparse-checkout", "list"], 30_000);
+  const current = stdout.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("-"));
+  const wanted = roots.map((root) => (root === "." ? "/*" : `/${root}`));
+  const missing = wanted.filter((pattern) => !current.includes(pattern));
+  if (!missing.length) return;
+  await runGit(["-C", checkout, "sparse-checkout", "set", "--no-cone", ...current, ...missing]);
+  await runGitRetry(["-C", checkout, ...GIT_TRANSPORT_CONFIG, "checkout"]);
+}
+
+export async function checkoutGitSkillRepository(
+  importRoot: string,
+  input: InspectGitSkillRepositoryRequest,
+  options: { cloneTimeoutMs?: number } = {},
 ): Promise<{
   checkout: string;
   commit: string;
   normalized: ReturnType<typeof validateGitSkillImportRequest>;
+  partial: boolean;
 }> {
   const normalized = validateGitSkillImportRequest(input);
   const checkout = resolve(importRoot, randomUUID());
   await mkdir(importRoot, { recursive: true });
-  const arguments_ = [
-    "-c", "protocol.file.allow=never",
-    "clone",
-    "--depth=1",
-    "--filter=blob:limit=10m",
-    "--no-tags",
-    ...(normalized.ref ? ["--branch", normalized.ref] : []),
-    "--",
-    normalized.repositoryUrl,
-    checkout,
-  ];
   try {
-    await execFileAsync("git", arguments_, {
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      maxBuffer: 1024 * 1024,
-      timeout: 120_000,
-    });
-    const { stdout } = await execFileAsync("git", ["-C", checkout, "rev-parse", "HEAD"], {
-      maxBuffer: 64 * 1024,
-      timeout: 10_000,
-    });
-    return { checkout, commit: stdout.trim().toLowerCase(), normalized };
-  } catch {
+    let partial = true;
+    try {
+      await cloneGitRepository(normalized, checkout, true, options.cloneTimeoutMs ?? GIT_CLONE_TIMEOUT_MS);
+    } catch (error) {
+      await rm(checkout, { force: true, recursive: true });
+      // Only a server that refuses the filter is worth a full download. Any
+      // other failure has already been retried as the same clone, because
+      // falling back here is what turns a broken transfer into hundreds of
+      // megabytes the user waits for.
+      if (!gitFilterRefused(error)) throw error;
+      partial = false;
+      await cloneGitRepository(normalized, checkout, false);
+    }
+    const { stdout } = await runGit(["-C", checkout, "rev-parse", "HEAD"], 10_000);
+    return { checkout, commit: stdout.trim().toLowerCase(), normalized, partial };
+  } catch (error) {
     await rm(checkout, { force: true, recursive: true });
-    throw validationError("Git skill checkout failed; verify the repository, ref, and locally configured credentials");
+    // A clone that is cut off at the timeout is the one failure a user cannot
+    // tell apart from a broken URL, so it names the way out.
+    throw validationError(gitTimedOut(error)
+      ? "Git skill checkout timed out; retry, or narrow the import with a Ref or subdirectory"
+      : gitTransportFailure(error)
+        ? "Git skill checkout lost its connection to the repository; retry the import"
+        : "Git skill checkout failed; verify the repository, ref, and locally configured credentials");
   }
 }
 
-function payloadTooLarge(message: string): NodeJS.ErrnoException {
+/** Attach the structured reason to an error that already carries the prose.
+ *  The property is deliberately not part of the public error contract: only
+ *  the HTTP layer reads it, to pass the reason on to the client. */
+function refused<T extends Error>(error: T, refusal: SkillPackageRefusal): T {
+  (error as T & { skillRefusal?: SkillPackageRefusal }).skillRefusal = refusal;
+  return error;
+}
+
+function payloadTooLarge(message: string, refusal?: SkillPackageRefusal): NodeJS.ErrnoException {
   const error = new Error(message) as NodeJS.ErrnoException;
   error.code = "PAYLOAD_TOO_LARGE";
+  if (refusal) (error as NodeJS.ErrnoException & { skillRefusal?: SkillPackageRefusal }).skillRefusal = refusal;
   return error;
 }
 
@@ -560,7 +785,12 @@ export function validateSkillPackage(
   } = {},
 ): LoadedPackage {
   if (!sourceFiles.size) throw validationError("Skill package is empty");
-  if (sourceFiles.size > SKILL_LIMITS.files) throw payloadTooLarge(`Skill package exceeds ${SKILL_LIMITS.files} files`);
+  if (sourceFiles.size > SKILL_LIMITS.files) {
+    throw payloadTooLarge(
+      `Skill package exceeds ${SKILL_LIMITS.files} files`,
+      { reason: "too-large", limit: "files", actual: sourceFiles.size, cap: SKILL_LIMITS.files },
+    );
+  }
   const files = new Map<string, Buffer>();
   let extractedBytes = 0;
   for (const [rawPath, sourceBytes] of sourceFiles) {
@@ -568,12 +798,32 @@ export function validateSkillPackage(
     if (files.has(path)) throw validationError(`Duplicate normalized skill package path: ${path}`);
     const bytes = Buffer.from(sourceBytes);
     const limit = path === "SKILL.md" ? SKILL_LIMITS.skillMarkdownBytes : SKILL_LIMITS.resourceBytes;
-    if (bytes.length > limit) throw payloadTooLarge(`${path} exceeds ${limit} bytes`);
+    if (bytes.length > limit) {
+      throw payloadTooLarge(
+        `${path} exceeds ${limit} bytes`,
+        { reason: "too-large", limit: path === "SKILL.md" ? "markdown-bytes" : "resource-bytes", actual: bytes.length, cap: limit, path },
+      );
+    }
     extractedBytes += bytes.length;
     if (extractedBytes > SKILL_LIMITS.extractedBytes) {
-      throw payloadTooLarge(`Skill package exceeds ${SKILL_LIMITS.extractedBytes} extracted bytes`);
+      throw payloadTooLarge(
+        `Skill package exceeds ${SKILL_LIMITS.extractedBytes} extracted bytes`,
+        { reason: "too-large", limit: "extracted-bytes", actual: extractedBytes, cap: SKILL_LIMITS.extractedBytes },
+      );
     }
     files.set(path, bytes);
+  }
+  // A path cannot be both a file and a folder. The writer would have to mkdir
+  // a path that a file now occupies (or the reverse) after the revision was
+  // committed, and that surfaces as a raw EEXIST rather than a package error.
+  for (const path of files.keys()) {
+    const segments = path.split("/");
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      const ancestor = segments.slice(0, depth).join("/");
+      if (files.has(ancestor)) {
+        throw validationError(`Skill package path is both a file and a folder: ${ancestor}`);
+      }
+    }
   }
   const skillMarkdown = files.get("SKILL.md");
   if (!skillMarkdown) throw validationError("Skill package must contain SKILL.md at its root");
@@ -686,18 +936,31 @@ async function readPackageDirectory(root: string, directory = root, prefix = "",
   return files;
 }
 
+/** A script that declares its own interpreter (`#!`) is meant to be run
+ *  directly. The catalog stores bytes, not Unix modes, so the shebang is the
+ *  one piece of the source package's executable intent that survives; without
+ *  it an imported `scripts/run.py` would be refused with "permission denied"
+ *  where the repository's copy runs. */
+function isExecutableScript(bytes: Buffer): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
+}
+
 async function writePackageDirectory(root: string, files: ReadonlyMap<string, Buffer>): Promise<void> {
   for (const [path, bytes] of files) {
     const normalized = normalizedPackagePath(path);
     const target = resolve(root, ...normalized.split("/"));
     await mkdir(resolve(target, ".."), { recursive: true });
     await writeFile(target, bytes, { flag: "wx" });
+    if (isExecutableScript(bytes)) await chmod(target, 0o755);
   }
 }
 
 function inspectZip(bytes: Buffer): void {
   if (bytes.length > SKILL_LIMITS.archiveBytes) {
-    throw payloadTooLarge(`Skill archive exceeds ${SKILL_LIMITS.archiveBytes} bytes`);
+    throw payloadTooLarge(
+      `Skill archive exceeds ${SKILL_LIMITS.archiveBytes} bytes`,
+      { reason: "too-large", limit: "archive-bytes", actual: bytes.length, cap: SKILL_LIMITS.archiveBytes },
+    );
   }
   let eocd = -1;
   for (let offset = Math.max(0, bytes.length - 65_557); offset <= bytes.length - 22; offset += 1) {
@@ -707,7 +970,12 @@ function inspectZip(bytes: Buffer): void {
   const entries = bytes.readUInt16LE(eocd + 10);
   const centralOffset = bytes.readUInt32LE(eocd + 16);
   if (entries === 0xffff || centralOffset === 0xffffffff) throw validationError("ZIP64 skill archives are not supported");
-  if (entries > SKILL_LIMITS.files) throw payloadTooLarge(`Skill archive exceeds ${SKILL_LIMITS.files} entries`);
+  if (entries > SKILL_LIMITS.files) {
+    throw payloadTooLarge(
+      `Skill archive exceeds ${SKILL_LIMITS.files} entries`,
+      { reason: "too-large", limit: "entries", actual: entries, cap: SKILL_LIMITS.files },
+    );
+  }
   let offset = centralOffset;
   let extractedBytes = 0;
   for (let index = 0; index < entries; index += 1) {
@@ -728,11 +996,18 @@ function inspectZip(bytes: Buffer): void {
       throw validationError("Skill ZIP cannot contain symlinks");
     }
     if (originalSize > SKILL_LIMITS.resourceBytes) {
-      throw payloadTooLarge(`Skill ZIP entry exceeds ${SKILL_LIMITS.resourceBytes} bytes`);
+      const entryPath = bytes.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
+      throw payloadTooLarge(
+        `Skill ZIP entry exceeds ${SKILL_LIMITS.resourceBytes} bytes`,
+        { reason: "too-large", limit: "entry-bytes", actual: originalSize, cap: SKILL_LIMITS.resourceBytes, path: entryPath },
+      );
     }
     extractedBytes += originalSize;
     if (extractedBytes > SKILL_LIMITS.extractedBytes) {
-      throw payloadTooLarge(`Skill archive exceeds ${SKILL_LIMITS.extractedBytes} extracted bytes`);
+      throw payloadTooLarge(
+        `Skill archive exceeds ${SKILL_LIMITS.extractedBytes} extracted bytes`,
+        { reason: "too-large", limit: "extracted-bytes", actual: extractedBytes, cap: SKILL_LIMITS.extractedBytes },
+      );
     }
     offset += 46 + nameLength + extraLength + commentLength;
   }
@@ -753,7 +1028,15 @@ function extractZip(bytes: Buffer): Map<string, Buffer> {
         extractedBytes += chunk.length;
         if (fileBytes > SKILL_LIMITS.resourceBytes || extractedBytes > SKILL_LIMITS.extractedBytes) {
           file.terminate();
-          throw payloadTooLarge(`Skill archive exceeds extracted byte limits`);
+          throw fileBytes > SKILL_LIMITS.resourceBytes
+            ? payloadTooLarge(
+              `Skill archive exceeds extracted byte limits`,
+              { reason: "too-large", limit: "resource-bytes", actual: fileBytes, cap: SKILL_LIMITS.resourceBytes, path },
+            )
+            : payloadTooLarge(
+              `Skill archive exceeds extracted byte limits`,
+              { reason: "too-large", limit: "extracted-bytes", actual: extractedBytes, cap: SKILL_LIMITS.extractedBytes },
+            );
         }
         chunks.push(Buffer.from(chunk));
       }
@@ -773,15 +1056,26 @@ function extractZip(bytes: Buffer): Map<string, Buffer> {
 function stripArchiveRoot(files: ReadonlyMap<string, Buffer>): { directoryName?: string; files: Map<string, Buffer> } {
   if (files.has("SKILL.md")) return { files: cloneFiles(files) };
   const firstSegments = new Set([...files.keys()].map((path) => path.split("/")[0]!));
-  if (firstSegments.size !== 1) throw validationError("Skill ZIP must contain one package root");
+  if (firstSegments.size !== 1) {
+    throw refused(validationError("Skill ZIP must contain one package root"), { reason: "several-roots" });
+  }
   const directoryName = [...firstSegments][0]!;
   const prefix = `${directoryName}/`;
+  if (![...files.keys()].some((path) => path.startsWith(prefix))) {
+    // The one top-level entry is a file, not a directory: an archive of loose
+    // files has no package root at all, rather than files outside one.
+    throw refused(validationError("Skill ZIP package root must contain SKILL.md"), { reason: "missing-root" });
+  }
   const stripped = new Map<string, Buffer>();
   for (const [path, bytes] of files) {
-    if (!path.startsWith(prefix)) throw validationError("Skill ZIP contains entries outside its package root");
+    if (!path.startsWith(prefix)) {
+      throw refused(validationError("Skill ZIP contains entries outside its package root"), { reason: "outside-root" });
+    }
     stripped.set(path.slice(prefix.length), Buffer.from(bytes));
   }
-  if (!stripped.has("SKILL.md")) throw validationError("Skill ZIP package root must contain SKILL.md");
+  if (!stripped.has("SKILL.md")) {
+    throw refused(validationError("Skill ZIP package root must contain SKILL.md"), { reason: "missing-root" });
+  }
   return { directoryName, files: stripped };
 }
 
@@ -790,6 +1084,23 @@ export function packageFromUpload(filename: string, bytes: Buffer): LoadedPackag
   if (!zip) return validateSkillPackage(new Map([["SKILL.md", bytes]]));
   const rooted = stripArchiveRoot(extractZip(bytes));
   return validateSkillPackage(rooted.files, { directoryName: rooted.directoryName });
+}
+
+/** The same package under another name: the SKILL.md `name` line is the only
+ *  place the identity is stored, so rewriting that line re-validates the whole
+ *  package under the new directory the catalog will write it to. */
+function renameSkillPackage(loaded: LoadedPackage, name: string): LoadedPackage {
+  const markdown = loaded.files.get("SKILL.md");
+  if (!markdown) throw validationError("Skill package must contain SKILL.md at its root");
+  const text = markdown.toString("utf8");
+  const close = text.indexOf("\n---", 3);
+  if (close === -1) throw validationError("SKILL.md frontmatter is invalid");
+  const block = text.slice(0, close);
+  const renamed = block.replace(/^name\s*:.*$/m, `name: ${name}`);
+  if (renamed === block) throw validationError("SKILL.md name is missing");
+  const files = new Map(loaded.files);
+  files.set("SKILL.md", Buffer.from(renamed + text.slice(close), "utf8"));
+  return validateSkillPackage(files, { revision: loaded.detail.currentRevision });
 }
 
 function resourceContent(detail: SkillDetail, files: ReadonlyMap<string, Buffer>, rawPath: string): SkillResourceContent {
@@ -830,17 +1141,45 @@ function packageFileBytes(files: ReadonlyMap<string, Buffer>): SkillPackageFileB
 
 export class SkillCatalog {
   private builtIns = new Map<string, LoadedPackage>();
+  /** Built-ins whose package could not be validated. One malformed file is a
+   *  fact about that one skill, not a reason to leave the rest of the catalog
+   *  unloaded or to fail startup. */
+  private builtInFailures = new Map<string, SkillLoadFailure>();
   private index: CatalogIndex = { managed: {}, schemaVersion: 1 };
   private loaded = false;
   private managed = new Map<string, ManagedPackage>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private reviewDrafts = new Map<string, StoredSkillReviewDraft>();
+  private readonly checkoutGit: GitSkillCheckout;
   private readonly repositoryRoot: string;
   private readonly root: string;
+  /**
+   * The checkout the last inspection made, kept for the imports that follow.
+   *
+   * Importing one package per request means the client asks the server N times
+   * for the same repository; cloning it N times made importing a repository of
+   * a hundred skills take most of an hour. The clone is the expensive half of
+   * every request, so inspection leaves its checkout behind for a short while
+   * and an import pinned to that same commit reads from it.
+   */
+  private retainedGitCheckout?: {
+    checkout: string;
+    commit: string;
+    expiresAt: number;
+    key: string;
+    normalized: NormalizedGitImport;
+    partial: boolean;
+  };
 
-  constructor(dataDir: string, repositoryRoot: string) {
+  /** Expansions rewrite one shared sparse-pattern list, so they run one at a
+   *  time; two imports reading the same checkout must not lose each other's
+   *  paths, which would install a package without its resources. */
+  private sparseCheckoutQueue: Promise<void> = Promise.resolve();
+
+  constructor(dataDir: string, repositoryRoot: string, options: { checkoutGit?: GitSkillCheckout } = {}) {
     this.root = resolve(dataDir, "skills");
     this.repositoryRoot = resolve(repositoryRoot);
+    this.checkoutGit = options.checkoutGit ?? checkoutGitSkillRepository;
   }
 
   private get indexPath(): string {
@@ -887,7 +1226,7 @@ export class SkillCatalog {
 
   private async recoverManagedStorage(): Promise<void> {
     for (const entry of await readdir(this.root, { withFileTypes: true })) {
-      if (entry.name === "catalog.json" || entry.name === ".drafts" || entry.name === ".staging") continue;
+      if (entry.name === "catalog.json" || entry.name === ".drafts" || entry.name === ".imports" || entry.name === ".staging") continue;
       if (entry.name.startsWith(".catalog-")) {
         await rm(resolve(this.root, entry.name), { force: true, recursive: true });
         continue;
@@ -918,17 +1257,31 @@ export class SkillCatalog {
     if (this.loaded) return;
     await mkdir(this.root, { recursive: true });
     await rm(resolve(this.root, ".staging"), { force: true, recursive: true });
+    // Inspections keep a checkout for the imports that follow them. A process
+    // that exited since then cannot use it, so a restart starts clean rather
+    // than accumulating partial clones under the data directory.
+    await rm(resolve(this.root, ".imports"), { force: true, recursive: true });
     await mkdir(resolve(this.root, ".staging"), { recursive: true });
     await mkdir(this.reviewDraftRoot, { recursive: true });
+    this.builtInFailures.clear();
     for (const id of BUNDLED_SKILL_IDS) {
-      const files = await readPackageDirectory(resolve(this.repositoryRoot, "skills", id));
-      this.builtIns.set(id, validateSkillPackage(files, {
-        directoryName: id,
-        readOnly: true,
-        revision: 1,
-        source: "built-in",
-        version: BUILT_IN_VERSIONS[id],
-      }));
+      try {
+        const files = await readPackageDirectory(resolve(this.repositoryRoot, "skills", id));
+        this.builtIns.set(id, validateSkillPackage(files, {
+          directoryName: id,
+          readOnly: true,
+          revision: 1,
+          source: "built-in",
+          version: BUILT_IN_VERSIONS[id],
+        }));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        this.builtInFailures.set(id, {
+          code: error instanceof SkillCatalogError ? error.code : typeof code === "string" ? code : "SKILL_LOAD_FAILED",
+          id,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
     try {
       const saved = JSON.parse(await readFile(this.indexPath, "utf8")) as Partial<CatalogIndex>;
@@ -1032,14 +1385,37 @@ export class SkillCatalog {
     return [...this.builtIns.keys(), ...this.managed.keys()].toSorted();
   }
 
+  /** Bundled packages that were skipped during the one-shot startup load. The
+   *  `/api/skills` list renders each as a failed entry so an operator can see
+   *  the file is broken instead of wondering why a skill is missing. */
+  loadFailures(): SkillLoadFailure[] {
+    this.assertLoaded();
+    return [...this.builtInFailures.values()]
+      .map((failure) => ({ ...failure }))
+      .toSorted((left, right) => left.id.localeCompare(right.id));
+  }
+
   list(): SkillDescriptor[] {
     this.assertLoaded();
-    return [...this.builtIns.values(), ...this.managed.values()]
+    const loaded = [...this.builtIns.values(), ...this.managed.values()]
       .map(({ detail }) => {
         const { frontmatter: _frontmatter, instructions: _instructions, resources: _resources, ...descriptor } = detail;
         return structuredClone(descriptor);
-      })
-      .toSorted((left, right) => left.name.localeCompare(right.name));
+      });
+    const failed = [...this.builtInFailures.values()].map((failure): SkillDescriptor => ({
+      currentRevision: 1,
+      description: `Failed to load: ${failure.message}`,
+      diagnostics: [],
+      hash: "",
+      id: failure.id,
+      loadFailure: { code: failure.code, message: failure.message },
+      name: failure.id,
+      readOnly: true,
+      resourceSummary: { bytes: 0, files: 0, kinds: { asset: 0, other: 0, reference: 0, script: 0 } },
+      source: "built-in",
+      version: BUILT_IN_VERSIONS[failure.id as (typeof BUNDLED_SKILL_IDS)[number]] ?? "unknown",
+    }));
+    return [...loaded, ...failed].toSorted((left, right) => left.name.localeCompare(right.name));
   }
 
   get(id: string): SkillDetail | undefined {
@@ -1397,31 +1773,50 @@ export class SkillCatalog {
     return await this.mutate(async () => {
       this.assertLoaded();
       const { draft, loaded, provenance: confirmedProvenance } = this.prepareReviewDraftConfirmation(draftId, input);
-      const revision = loaded.detail.currentRevision;
-      if (draft.baseRevision === undefined && (this.builtIns.has(loaded.detail.id) || this.managed.has(loaded.detail.id))) {
-        throw new SkillCatalogError("SKILL_CONFLICT", `Skill already exists: ${loaded.detail.id}`);
-      }
-      const committed = await this.commitManaged(
-        loaded,
-        revision,
-        new Date().toISOString(),
-        confirmedProvenance,
-      );
-      const previous = this.index.managed[loaded.detail.id];
-      this.index.managed[loaded.detail.id] = { currentRevision: revision };
-      try {
-        await this.saveIndex();
-      } catch (error) {
-        if (previous) this.index.managed[loaded.detail.id] = previous;
-        else delete this.index.managed[loaded.detail.id];
-        await rm(this.revisionRoot(loaded.detail.id, revision), { force: true, recursive: true });
-        throw error;
-      }
-      this.managed.set(loaded.detail.id, committed);
+      this.assertDraftInstallable(loaded, draft.baseRevision);
+      const committed = await this.installReviewedDraft(loaded, confirmedProvenance);
       await rm(this.reviewDraftPath(draftId), { force: true });
       this.reviewDrafts.delete(draftId);
       return structuredClone(committed.detail);
     });
+  }
+
+  /** Refuse a draft that would install over an existing Skill, before anything
+   *  is written: a publisher that has already committed must not be left with a
+   *  version whose reviewed package was rejected here. */
+  private assertDraftInstallable(loaded: LoadedPackage, baseRevision: number | undefined): void {
+    if (baseRevision === undefined && (this.builtIns.has(loaded.detail.id) || this.managed.has(loaded.detail.id))) {
+      throw new SkillCatalogError("SKILL_CONFLICT", `Skill already exists: ${loaded.detail.id}`);
+    }
+  }
+
+  /**
+   * Install reviewed bytes into the managed Skill catalog: the revision
+   * directory, the index entry and the in-memory package.
+   *
+   * Both confirmation paths end here. A Library publication keeps an archive of
+   * what was confirmed, but the catalog is what the Skills page lists and what a
+   * Session selects from, so a draft that only reached a Library would be
+   * invisible to the user who had just confirmed it.
+   */
+  private async installReviewedDraft(
+    loaded: LoadedPackage,
+    provenance: SkillVersionProvenance,
+  ): Promise<LoadedPackage> {
+    const revision = loaded.detail.currentRevision;
+    const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), provenance);
+    const previous = this.index.managed[loaded.detail.id];
+    this.index.managed[loaded.detail.id] = { currentRevision: revision };
+    try {
+      await this.saveIndex();
+    } catch (error) {
+      if (previous) this.index.managed[loaded.detail.id] = previous;
+      else delete this.index.managed[loaded.detail.id];
+      await rm(this.revisionRoot(loaded.detail.id, revision), { force: true, recursive: true });
+      throw error;
+    }
+    this.managed.set(loaded.detail.id, committed);
+    return committed;
   }
 
   /**
@@ -1437,11 +1832,18 @@ export class SkillCatalog {
     return await this.mutate(async () => {
       this.assertLoaded();
       const { draft, files, loaded, provenance } = this.prepareReviewDraftConfirmation(draftId, input);
+      // Checked before the publisher runs, so a rejected install cannot leave a
+      // committed Library version behind.
+      this.assertDraftInstallable(loaded, draft.baseRevision);
       const result = await publish({
         detail: structuredClone(loaded.detail),
         files: new Map([...files].map(([path, bytes]) => [path, Buffer.from(bytes)])),
         provenance: structuredClone(provenance),
       });
+      // The Library holds the archive; the user confirmed a Skill, so it has to
+      // exist where the Skills page and a Session look for it. Installed after
+      // the publisher succeeds, so a Library failure leaves the draft intact.
+      await this.installReviewedDraft(loaded, provenance);
       await rm(this.reviewDraftPath(draft.draftId), { force: true });
       this.reviewDrafts.delete(draft.draftId);
       return result;
@@ -1563,13 +1965,40 @@ export class SkillCatalog {
     });
   }
 
-  async import(filename: string, bytes: Buffer): Promise<SkillDetail> {
+  /** The next free name for an import whose own name is taken: `name-2`,
+   *  `name-3`, … The suffix must still fit the 64-character rule and the
+   *  result must not end in a hyphen after truncation. */
+  private availableSkillName(base: string): string {
+    const taken = (candidate: string) =>
+      this.builtIns.has(candidate) || this.managed.has(candidate);
+    if (!taken(base)) return base;
+    for (let index = 2; index < 10_000; index += 1) {
+      const suffix = `-${index}`;
+      const stem = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/-+$/, "") || "skill";
+      const candidate = `${stem}${suffix}`;
+      if (!taken(candidate)) return candidate;
+    }
+    throw new SkillCatalogError("SKILL_CONFLICT", `No available name for imported Skill: ${base}`);
+  }
+
+  async import(
+    filename: string,
+    bytes: Buffer,
+    options: { onDuplicate?: "reject" | "rename" } = {},
+  ): Promise<SkillDetail> {
     return await this.mutate(async () => {
       this.assertLoaded();
-      const loaded = packageFromUpload(filename, bytes);
-      if (this.builtIns.has(loaded.detail.id) || this.managed.has(loaded.detail.id)) {
-        throw new SkillCatalogError("SKILL_CONFLICT", `Skill already exists: ${loaded.detail.id}`);
+      // A second package with the same name is not a mistake to refuse: the
+      // reader chose a file, and the catalog can hold both. The import gets
+      // the next free name rather than making the reader rename the source.
+      const uploaded = packageFromUpload(filename, bytes);
+      const taken = this.builtIns.has(uploaded.detail.id) || this.managed.has(uploaded.detail.id);
+      if (taken && options.onDuplicate !== "rename") {
+        throw new SkillCatalogError("SKILL_CONFLICT", `Skill already exists: ${uploaded.detail.id}`);
       }
+      const loaded = taken
+        ? renameSkillPackage(uploaded, this.availableSkillName(uploaded.detail.id))
+        : uploaded;
       const committed = await this.commitManaged(loaded, 1, new Date().toISOString(), { source: "local-import" });
       this.index.managed[loaded.detail.id] = { currentRevision: 1 };
       try {
@@ -1584,19 +2013,56 @@ export class SkillCatalog {
     });
   }
 
+  /** One page of discovery. Discovery walks every `SKILL.md` in the checkout
+   *  (cheap: a partial checkout holds nothing else), then the page's files are
+   *  read and validated. `total` is the repository's count, not the page's. */
   private async inspectGitCheckout(
     checkout: string,
-    subdirectory?: string,
-  ): Promise<Array<{ candidate: GitSkillImportCandidate; loaded?: LoadedPackage }>> {
+    subdirectory: string | undefined,
+    partial: boolean,
+    cursor?: string,
+  ): Promise<{
+    entries: Array<{ candidate: GitSkillImportCandidate; loaded?: LoadedPackage }>;
+    nextCursor?: string;
+    total: number;
+  }> {
     const roots = await discoverGitSkillRoots(checkout, subdirectory);
+    const start = cursor === undefined ? 0 : roots.findIndex((root) => root > cursor);
+    const from = start === -1 ? roots.length : start;
+    const page = roots.slice(from, from + GIT_SKILL_INSPECTION_PAGE_SIZE);
+    const entries = await this.inspectGitRoots(checkout, page, partial);
+    const last = page.at(-1);
+    return {
+      entries,
+      ...(last !== undefined && from + page.length < roots.length ? { nextCursor: last } : {}),
+      total: roots.length,
+    };
+  }
+
+  private async inspectGitRoots(
+    checkout: string,
+    roots: readonly string[],
+    partial: boolean,
+  ): Promise<Array<{ candidate: GitSkillImportCandidate; loaded?: LoadedPackage }>> {
     const results: Array<{ candidate: GitSkillImportCandidate; loaded?: LoadedPackage }> = [];
     for (const root of roots) {
       try {
         const packageRoot = root === "." ? checkout : resolve(checkout, ...root.split("/"));
-        const files = await readPackageDirectory(packageRoot, packageRoot, "", true);
-        const loaded = validateSkillPackage(files);
-        const current = this.managed.get(loaded.detail.id);
+        let files = await readPackageDirectory(packageRoot, packageRoot, "", true);
+        let loaded = validateSkillPackage(files);
         const builtIn = this.builtIns.get(loaded.detail.id);
+        const current = this.managed.get(loaded.detail.id);
+        // A partial checkout holds the SKILL.md files only: enough to name a
+        // package and describe it, not enough to answer "unchanged or update".
+        // That question belongs to the few packages that are already installed,
+        // so those are the only ones whose resources are fetched here.
+        let complete = !partial;
+        if (partial && !builtIn && current) {
+          await this.expandCheckout(checkout, [root]);
+          files = await readPackageDirectory(packageRoot, packageRoot, "", true);
+          loaded = validateSkillPackage(files);
+          complete = true;
+        }
         const status: GitSkillImportCandidate["status"] = builtIn
           ? "invalid"
           : !current
@@ -1613,7 +2079,7 @@ export class SkillCatalog {
               ...loaded.detail.diagnostics.map((diagnostic) => diagnostic.message),
             ],
             name: loaded.detail.name,
-            packageHash: loaded.detail.hash,
+            ...(complete ? { packageHash: loaded.detail.hash } : {}),
             status,
             subdirectory: root,
           },
@@ -1632,20 +2098,92 @@ export class SkillCatalog {
     return results;
   }
 
+  private async expandCheckout(checkout: string, roots: readonly string[]): Promise<void> {
+    const run = this.sparseCheckoutQueue.then(
+      () => expandGitSparseCheckout(checkout, roots),
+      () => expandGitSparseCheckout(checkout, roots),
+    );
+    this.sparseCheckoutQueue = run.catch(() => undefined);
+    await run;
+  }
+
+  /** A checkout an inspection left behind, when this request is about the same
+   *  repository at the commit that inspection saw. Anything else is a clone. */
+  private retainedCheckoutFor(
+    normalized: NormalizedGitImport,
+    commit?: string,
+  ): { checkout: string; partial: boolean } | undefined {
+    const retained = this.retainedGitCheckout;
+    if (!retained) return undefined;
+    if (retained.expiresAt < Date.now()) {
+      // The retention window is only a hint about reuse; a stale checkout is
+      // dropped the next time one is made or asked for.
+      this.retainedGitCheckout = undefined;
+      void rm(retained.checkout, { force: true, recursive: true }).catch(() => undefined);
+      return undefined;
+    }
+    if (retained.key !== gitCheckoutKey(normalized)) return undefined;
+    // An import without a commit means "whatever the ref points at now", which
+    // a remembered checkout cannot answer.
+    if (commit === undefined || commit !== retained.commit) return undefined;
+    return { checkout: retained.checkout, partial: retained.partial };
+  }
+
+  /** Keep this checkout for the imports that follow, replacing the last one. */
+  private async retainCheckout(
+    checkout: string,
+    commit: string,
+    normalized: NormalizedGitImport,
+    partial: boolean,
+  ): Promise<void> {
+    const previous = this.retainedGitCheckout;
+    this.retainedGitCheckout = {
+      checkout,
+      commit,
+      expiresAt: Date.now() + GIT_CHECKOUT_RETENTION_MS,
+      key: gitCheckoutKey(normalized),
+      normalized,
+      partial,
+    };
+    if (previous && previous.checkout !== checkout) {
+      await rm(previous.checkout, { force: true, recursive: true }).catch(() => undefined);
+    }
+  }
+
   async inspectGitRepository(input: InspectGitSkillRepositoryRequest): Promise<GitSkillRepositoryInspection> {
     this.assertLoaded();
     const importRoot = resolve(this.root, ".imports");
-    const { checkout, commit, normalized } = await checkoutGitSkillRepository(importRoot, input);
+    const normalized = validateGitSkillImportRequest(input);
+    const requestedCommit = normalizeGitCommit(input.commit);
+    const cursor = normalizeGitCursor(input.cursor);
+    if (cursor !== undefined && requestedCommit === undefined) {
+      throw validationError("A Git inspection cursor requires the commit the inspection returned");
+    }
+    // A page after the first reads the checkout the first page made: same
+    // tree, same commit, no second clone.
+    const reused = this.retainedCheckoutFor(normalized, requestedCommit);
+    if (requestedCommit !== undefined && reused === undefined) {
+      throw validationError("The Git inspection expired or was replaced; inspect the repository again");
+    }
+    const fetched = reused === undefined ? await this.checkoutGit(importRoot, input) : undefined;
+    const { checkout, commit, partial } = checkoutSource(fetched, reused, requestedCommit);
+    let retained = reused !== undefined;
     try {
-      const inspected = await this.inspectGitCheckout(checkout, normalized.subdirectory);
+      const inspected = await this.inspectGitCheckout(checkout, normalized.subdirectory, partial, cursor);
+      // Reading another page is using the checkout, so the window restarts:
+      // a long list should not expire halfway through.
+      await this.retainCheckout(checkout, commit, normalized, partial);
+      retained = true;
       return {
-        candidates: inspected.map(({ candidate }) => candidate),
+        candidates: inspected.entries.map(({ candidate }) => candidate),
         commit,
+        ...(inspected.nextCursor !== undefined ? { nextCursor: inspected.nextCursor } : {}),
         ...(normalized.ref ? { ref: normalized.ref } : {}),
         repositoryUrl: normalized.repositoryUrl,
+        total: inspected.total,
       };
     } finally {
-      await rm(checkout, { force: true, recursive: true });
+      if (!retained) await rm(checkout, { force: true, recursive: true });
     }
   }
 
@@ -1653,19 +2191,23 @@ export class SkillCatalog {
     input: CreateGitSkillReviewDraftsRequest,
   ): Promise<CreateGitSkillReviewDraftsResponse> {
     this.assertLoaded();
-    const expectedCommit = input.commit?.trim().toLowerCase();
-    if (!/^[0-9a-f]{40,64}$/.test(expectedCommit)) {
+    const expectedCommit = normalizeGitCommit(input.commit);
+    if (expectedCommit === undefined) {
       throw validationError("Git commit must be the exact commit returned by repository inspection");
     }
     const subdirectories = [...new Set(input.subdirectories?.map((path) => {
       const trimmed = path?.trim();
       return trimmed === "." ? "." : normalizedPackagePath(trimmed);
     }) ?? [])];
-    if (!subdirectories.length || subdirectories.length > GIT_SKILL_DISCOVERY_LIMIT) {
-      throw validationError(`Select between 1 and ${GIT_SKILL_DISCOVERY_LIMIT} Git Skill packages`);
+    if (!subdirectories.length || subdirectories.length > GIT_SKILL_SELECTION_LIMIT) {
+      throw validationError(`Select between 1 and ${GIT_SKILL_SELECTION_LIMIT} Git Skill packages`);
     }
     const importRoot = resolve(this.root, ".imports");
-    const { checkout, commit, normalized } = await checkoutGitSkillRepository(importRoot, input);
+    const requested = validateGitSkillImportRequest(input);
+    const reused = this.retainedCheckoutFor(requested, expectedCommit);
+    const fetched = reused === undefined ? await this.checkoutGit(importRoot, input) : undefined;
+    const { checkout, commit, partial } = checkoutSource(fetched, reused, expectedCommit);
+    const normalized = requested;
     try {
       if (commit !== expectedCommit) {
         throw new SkillCatalogError(
@@ -1673,7 +2215,12 @@ export class SkillCatalog {
           `Git ref moved after inspection (expected ${expectedCommit.slice(0, 12)}, found ${commit.slice(0, 12)}); scan again before importing`,
         );
       }
-      const inspected = await this.inspectGitCheckout(checkout, normalized.subdirectory);
+      // The scan kept only SKILL.md files; the packages being reviewed need
+      // their resources before they can be read as packages.
+      if (partial) await this.expandCheckout(checkout, subdirectories);
+      // The request names its packages, so read those rather than paging
+      // through a discovery that may hold thousands of them.
+      const inspected = await this.inspectGitRoots(checkout, subdirectories, partial);
       const byPath = new Map(inspected.map((entry) => [entry.candidate.subdirectory, entry]));
       const selected = subdirectories.map((subdirectory) => {
         const entry = byPath.get(subdirectory);
@@ -1729,39 +2276,85 @@ export class SkillCatalog {
       });
       return { commit, drafts };
     } finally {
-      await rm(checkout, { force: true, recursive: true });
+      if (reused === undefined) await rm(checkout, { force: true, recursive: true });
     }
+  }
+
+  /** Warm one checkout for every package a background import will read.
+   *
+   *  The inspection leaves a metadata-only checkout holding only SKILL.md
+   *  files. Fetching a package's resources creates a sparse pattern and a checkout; a
+   *  background batch that did that 175 times would spend most of its time
+   *  asking Git the same questions. One expansion over every selected root
+   *  fetches all of them in one operation, and each per-package import then
+   *  finds its files already on disk. */
+  async prepareGitImport(input: StartGitSkillImportJobRequest): Promise<{ commit: string }> {
+    this.assertLoaded();
+    const normalized = validateGitSkillImportRequest(input);
+    const requestedCommit = normalizeGitCommit(input.commit);
+    if (requestedCommit === undefined) {
+      throw validationError("Importing a Git selection requires the commit returned by inspection");
+    }
+    const roots = [...new Set((input.items ?? []).map((item) => {
+      const trimmed = item?.subdirectory?.trim();
+      return !trimmed || trimmed === "." ? "." : normalizedPackagePath(trimmed);
+    }))];
+    if (!roots.length || roots.length > GIT_SKILL_SELECTION_LIMIT) {
+      throw validationError(`Select between 1 and ${GIT_SKILL_SELECTION_LIMIT} Git Skill packages`);
+    }
+    const reused = this.retainedCheckoutFor(normalized, requestedCommit);
+    if (reused === undefined) {
+      throw new SkillCatalogError(
+        "SKILL_CONFLICT",
+        "The Git inspection expired or was replaced; inspect the repository again",
+      );
+    }
+    const { checkout, commit, partial } = checkoutSource(undefined, reused, requestedCommit);
+    if (commit !== requestedCommit) {
+      throw new SkillCatalogError(
+        "SKILL_CONFLICT",
+        `Git ref moved after inspection (expected ${requestedCommit.slice(0, 12)}, found ${commit.slice(0, 12)}); scan again before importing`,
+      );
+    }
+    if (partial) await this.expandCheckout(checkout, roots);
+    await this.retainCheckout(checkout, commit, normalized, partial);
+    return { commit };
   }
 
   async importFromGit(input: ImportSkillFromGitRequest): Promise<SkillDetail> {
     this.assertLoaded();
-    const normalized = validateGitSkillImportRequest(input);
+    // Discovery names a package at the checkout root ".". The path validator
+    // refuses every "." segment, so the root form is re-expressed as "no
+    // subdirectory" before it is validated.
+    const normalized = validateGitSkillImportRequest(
+      input.subdirectory?.trim() === "." ? { ...input, subdirectory: undefined } : input,
+    );
+    const requestedCommit = normalizeGitCommit(input.commit);
+    if (input.overwrite !== undefined && typeof input.overwrite !== "boolean") {
+      throw validationError("overwrite must be a boolean");
+    }
+    if (input.overwrite && input.expectedRevision === undefined) {
+      throw validationError("Overwriting an installed Skill requires expectedRevision");
+    }
+    if (input.expectedRevision !== undefined && (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1)) {
+      throw validationError("expectedRevision must be a positive integer");
+    }
     const importRoot = resolve(this.root, ".imports");
-    const checkout = resolve(importRoot, randomUUID());
-    await mkdir(importRoot, { recursive: true });
+    const reused = this.retainedCheckoutFor(normalized, requestedCommit);
+    const fetched = reused === undefined ? await this.checkoutGit(importRoot, normalized) : undefined;
+    const { checkout, commit, partial } = checkoutSource(fetched, reused, requestedCommit);
+    const checked = normalized;
     try {
-      const arguments_ = [
-        "-c", "protocol.file.allow=never",
-        "clone",
-        "--depth=1",
-        "--filter=blob:limit=10m",
-        "--no-tags",
-        ...(normalized.ref ? ["--branch", normalized.ref] : []),
-        "--",
-        normalized.repositoryUrl,
-        checkout,
-      ];
-      try {
-        await execFileAsync("git", arguments_, {
-          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-          maxBuffer: 1024 * 1024,
-          timeout: 120_000,
-        });
-      } catch {
-        throw validationError("Git skill checkout failed; verify the repository, ref, and locally configured credentials");
+      if (requestedCommit && requestedCommit !== commit) {
+        throw new SkillCatalogError(
+          "SKILL_CONFLICT",
+          `Git ref moved after inspection (expected ${requestedCommit.slice(0, 12)}, found ${commit.slice(0, 12)}); scan again before importing`,
+        );
       }
-      const packageRoot = normalized.subdirectory
-        ? resolve(checkout, ...normalized.subdirectory.split("/"))
+      // A partial checkout left this package's resources on the server.
+      if (partial) await this.expandCheckout(checkout, [checked.subdirectory ?? "."]);
+      const packageRoot = checked.subdirectory
+        ? resolve(checkout, ...checked.subdirectory.split("/"))
         : checkout;
       const rootInfo = await lstat(packageRoot).catch(() => undefined);
       if (!rootInfo?.isDirectory() || rootInfo.isSymbolicLink()) {
@@ -1770,32 +2363,50 @@ export class SkillCatalog {
       const files = await readPackageDirectory(packageRoot, packageRoot, "", true);
       const loaded = validateSkillPackage(files);
       return await this.mutate(async () => {
-        if (this.builtIns.has(loaded.detail.id) || this.managed.has(loaded.detail.id)) {
+        if (this.builtIns.has(loaded.detail.id)) {
+          throw new SkillCatalogError("SKILL_READ_ONLY", `Built-in skill is read-only: ${loaded.detail.id}`);
+        }
+        const current = this.managed.get(loaded.detail.id);
+        if (current && !input.overwrite) {
           throw new SkillCatalogError("SKILL_CONFLICT", `Skill already exists: ${loaded.detail.id}`);
         }
-        const { stdout } = await execFileAsync("git", ["-C", checkout, "rev-parse", "HEAD"], { timeout: 10_000 });
-        const committed = await this.commitManaged(loaded, 1, new Date().toISOString(), {
+        if (current && input.expectedRevision !== current.detail.currentRevision) {
+          throw new SkillCatalogError(
+            "SKILL_CONFLICT",
+            `Skill revision conflict: expected ${input.expectedRevision}, current ${current.detail.currentRevision}`,
+          );
+        }
+        // Re-importing identical bytes is a no-op rather than an empty version.
+        if (current && current.detail.hash === loaded.detail.hash) {
+          return structuredClone(current.detail);
+        }
+        const revision = current ? current.detail.currentRevision + 1 : 1;
+        // `commitManaged` keeps the detail it is given, so the revision has to
+        // be validated in here rather than patched onto the returned object.
+        const committed = await this.commitManaged(validateSkillPackage(files, { revision }), revision, new Date().toISOString(), {
           git: {
-            commit: stdout.trim(),
-            ...(normalized.ref ? { ref: normalized.ref } : {}),
-            repositoryUrl: normalized.repositoryUrl,
-            subdirectory: normalized.subdirectory ?? ".",
+            commit,
+            ...(checked.ref ? { ref: checked.ref } : {}),
+            repositoryUrl: checked.repositoryUrl,
+            subdirectory: checked.subdirectory ?? ".",
           },
           source: "git",
         });
-        this.index.managed[loaded.detail.id] = { currentRevision: 1 };
+        const previous = this.index.managed[loaded.detail.id];
+        this.index.managed[loaded.detail.id] = { currentRevision: revision };
         try {
           await this.saveIndex();
         } catch (error) {
-          delete this.index.managed[loaded.detail.id];
-          await rm(this.revisionRoot(loaded.detail.id, 1), { force: true, recursive: true });
+          if (previous) this.index.managed[loaded.detail.id] = previous;
+          else delete this.index.managed[loaded.detail.id];
+          await rm(this.revisionRoot(loaded.detail.id, revision), { force: true, recursive: true });
           throw error;
         }
         this.managed.set(loaded.detail.id, committed);
         return structuredClone(committed.detail);
       });
     } finally {
-      await rm(checkout, { force: true, recursive: true });
+      if (reused === undefined) await rm(checkout, { force: true, recursive: true });
     }
   }
 
@@ -1862,6 +2473,141 @@ export class SkillCatalog {
     });
   }
 
+  /** The raw bytes of SKILL.md, frontmatter included: the file editor shows
+   *  the document it is about to write back. */
+  readSkillMarkdown(id: string): SkillMarkdownContent {
+    this.assertLoaded();
+    const value = this.builtIns.get(id) ?? this.managed.get(id);
+    if (!value) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+    const bytes = value.files.get("SKILL.md");
+    if (!bytes) throw new SkillCatalogError("SKILL_NOT_FOUND", `SKILL.md is missing: ${id}`);
+    return { content: bytes.toString("utf8"), revision: value.detail.currentRevision, skillId: id };
+  }
+
+  /** Replace SKILL.md with the text the editor showed. The package is
+   *  validated after the write, so a bad frontmatter or a renamed identity is
+   *  refused instead of committed. */
+  async updateSkillMarkdown(id: string, input: UpdateSkillMarkdownRequest): Promise<SkillDetail> {
+    return await this.mutate(async () => {
+      this.assertLoaded();
+      if (this.builtIns.has(id)) throw new SkillCatalogError("SKILL_READ_ONLY", `Built-in skill is read-only: ${id}`);
+      const current = this.managed.get(id);
+      if (!current) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+      if (input.expectedRevision !== current.detail.currentRevision) {
+        throw new SkillCatalogError("SKILL_CONFLICT", `Skill revision conflict: expected ${input.expectedRevision}, current ${current.detail.currentRevision}`);
+      }
+      const revision = current.detail.currentRevision + 1;
+      const files = cloneFiles(current.files);
+      files.set("SKILL.md", Buffer.from(input.content, "utf8"));
+      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
+        source: "manual",
+      });
+      const previous = this.index.managed[id]!;
+      this.index.managed[id] = { currentRevision: revision };
+      try {
+        await this.saveIndex();
+      } catch (error) {
+        this.index.managed[id] = previous;
+        await rm(this.revisionRoot(id, revision), { force: true, recursive: true });
+        throw error;
+      }
+      this.managed.set(id, committed);
+      return structuredClone(committed.detail);
+    });
+  }
+
+  /** Remove one resource, or every resource under a folder path. SKILL.md is
+   *  the package's identity and is never removed here; deleting the Skill is
+   *  the catalog's own operation. */
+  async deleteFile(id: string, rawPath: string, input: DeleteSkillFileRequest): Promise<SkillDetail> {
+    return await this.mutate(async () => {
+      this.assertLoaded();
+      if (this.builtIns.has(id)) throw new SkillCatalogError("SKILL_READ_ONLY", `Built-in skill is read-only: ${id}`);
+      const current = this.managed.get(id);
+      if (!current) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+      if (input.expectedRevision !== current.detail.currentRevision) {
+        throw new SkillCatalogError("SKILL_CONFLICT", `Skill revision conflict: expected ${input.expectedRevision}, current ${current.detail.currentRevision}`);
+      }
+      const path = normalizedPackagePath(rawPath);
+      if (path === "SKILL.md") throw validationError("SKILL.md cannot be deleted");
+      const targets = [...current.files.keys()].filter((candidate) => candidate === path || candidate.startsWith(`${path}/`));
+      if (targets.length === 0) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill file not found: ${path}`);
+      const revision = current.detail.currentRevision + 1;
+      const files = cloneFiles(current.files);
+      for (const target of targets) files.delete(target);
+      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
+        source: "manual",
+      });
+      const previous = this.index.managed[id]!;
+      this.index.managed[id] = { currentRevision: revision };
+      try {
+        await this.saveIndex();
+      } catch (error) {
+        this.index.managed[id] = previous;
+        await rm(this.revisionRoot(id, revision), { force: true, recursive: true });
+        throw error;
+      }
+      this.managed.set(id, committed);
+      return structuredClone(committed.detail);
+    });
+  }
+
+  /** Move a file, or a folder and everything under it, to a new path. */
+  async renameFile(id: string, rawFrom: string, input: RenameSkillFileRequest): Promise<SkillDetail> {
+    return await this.mutate(async () => {
+      this.assertLoaded();
+      if (this.builtIns.has(id)) throw new SkillCatalogError("SKILL_READ_ONLY", `Built-in skill is read-only: ${id}`);
+      const current = this.managed.get(id);
+      if (!current) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+      if (input.expectedRevision !== current.detail.currentRevision) {
+        throw new SkillCatalogError("SKILL_CONFLICT", `Skill revision conflict: expected ${input.expectedRevision}, current ${current.detail.currentRevision}`);
+      }
+      const from = normalizedPackagePath(rawFrom);
+      const to = normalizedPackagePath(input.to);
+      if (from === "SKILL.md" || to === "SKILL.md" || to.startsWith("SKILL.md/")) {
+        throw validationError("SKILL.md keeps its name");
+      }
+      if (to === from || to.startsWith(`${from}/`)) {
+        throw validationError(`A file cannot be moved into itself: ${from} -> ${to}`);
+      }
+      const moved = [...current.files.keys()].filter((candidate) => candidate === from || candidate.startsWith(`${from}/`));
+      if (moved.length === 0) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill file not found: ${from}`);
+      const renamed = new Map(moved.map((candidate) => [
+        candidate,
+        candidate === from ? to : `${to}${candidate.slice(from.length)}`,
+      ]));
+      const movedSet = new Set(moved);
+      for (const target of renamed.values()) {
+        if (current.files.has(target) && !movedSet.has(target)) {
+          throw validationError(`A file already exists at ${target}`);
+        }
+      }
+      const revision = current.detail.currentRevision + 1;
+      const files = cloneFiles(current.files);
+      for (const source of moved) files.delete(source);
+      for (const [source, target] of renamed) {
+        files.set(target, Buffer.from(current.files.get(source)!));
+      }
+      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
+        source: "manual",
+      });
+      const previous = this.index.managed[id]!;
+      this.index.managed[id] = { currentRevision: revision };
+      try {
+        await this.saveIndex();
+      } catch (error) {
+        this.index.managed[id] = previous;
+        await rm(this.revisionRoot(id, revision), { force: true, recursive: true });
+        throw error;
+      }
+      this.managed.set(id, committed);
+      return structuredClone(committed.detail);
+    });
+  }
+
   async delete(id: string): Promise<void> {
     await this.mutate(async () => {
       this.assertLoaded();
@@ -1889,6 +2635,24 @@ export class SkillCatalog {
     const value = this.builtIns.get(id) ?? this.managed.get(id);
     if (!value) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
     return resourceContent(value.detail, value.files, path);
+  }
+
+  /**
+   * One installed package as a ZIP the importer accepts back.
+   *
+   * The archive keeps the shape an uploaded package has — a single root
+   * directory named after the Skill, holding `SKILL.md` and its resources — so
+   * what is exported can be imported again, here or on another machine,
+   * without the caller rearranging anything. Built-in packages are exportable
+   * too: being read-only says who may change them, not who may copy them.
+   */
+  exportPackage(id: string): { bytes: Buffer; filename: string } {
+    this.assertLoaded();
+    const value = this.builtIns.get(id) ?? this.managed.get(id);
+    if (!value) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+    const entries: Record<string, Uint8Array> = {};
+    for (const [path, content] of value.files) entries[`${id}/${path}`] = content;
+    return { bytes: Buffer.from(zipSync(entries, { level: 6 })), filename: `${id}.zip` };
   }
 
   /** Resolve an immutable historical package and verify its frozen identity. */
@@ -1929,12 +2693,19 @@ export class SkillCatalog {
 
   resolve(ids: string[]): RuntimeSkillSnapshot[] {
     this.assertLoaded();
-    return ids.map((id) => {
+    // A selection saved before a bundled package broke still names that id.
+    // Dropping it here keeps one malformed file from failing plugin binding
+    // (and therefore every later request) for everyone who had it enabled; an
+    // id that was never installed still raises, so callers keep their signal.
+    return ids.flatMap((id) => {
       const value = this.builtIns.get(id) ?? this.managed.get(id);
-      if (!value) throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+      if (!value) {
+        if (this.builtInFailures.has(id)) return [];
+        throw new SkillCatalogError("SKILL_NOT_FOUND", `Skill not found: ${id}`);
+      }
       const detail = structuredClone(value.detail);
       const files = cloneFiles(value.files);
-      return {
+      return [{
         content: detail.instructions,
         description: detail.description,
         hash: detail.hash,
@@ -1945,7 +2716,7 @@ export class SkillCatalog {
         resources: structuredClone(detail.resources),
         revision: detail.currentRevision,
         version: detail.version,
-      };
+      }];
     });
   }
 }

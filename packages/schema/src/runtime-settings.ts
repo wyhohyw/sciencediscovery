@@ -23,6 +23,7 @@ export type RuntimeSettingsField =
   | "enabledConnectorIds"
   | "enabledSkillLibraries"
   | "enabledSkillIds"
+  | "ideaTreeOverride"
   | "modelId"
   | "reviewModelId"
   | "reviewThinkingEffort"
@@ -65,6 +66,11 @@ export interface RuntimeSettingsOverrides {
   enabledConnectorIds?: ConnectorId[];
   enabledSkillLibraries?: EnabledSkillLibrary[];
   enabledSkillIds?: string[];
+  /** Idea Tree research parameters overridden for one layer. Only the five
+   *  fields the settings editors expose can be overridden; the rest keep the
+   *  value from the layer below, and `resolveIdeaTreeSettings` fills whatever
+   *  no layer set from the global settings. */
+  ideaTreeOverride?: IdeaTreeSettingsOverride;
   modelId?: string;
   reviewModelId?: string;
   /** Thinking effort of the Reviewer Specialist's semantic (Deep) review,
@@ -89,6 +95,10 @@ export interface EffectiveRuntimeSettings {
   enabledSkillLibraries: EnabledSkillLibrary[];
   /** Resolved skill set: the whole catalog in `all` mode, the whitelist in `selected`. */
   enabledSkillIds: string[];
+  /** Idea Tree overrides after the layer merge, still partial. A research is
+   *  created with `resolveIdeaTreeSettings(sessionId)`, which applies these to
+   *  the global settings; the run snapshot deliberately does not freeze them. */
+  ideaTreeOverride?: IdeaTreeSettingsOverride;
   modelId?: string;
   reviewModelId?: string;
   reviewThinkingEffort?: ModelThinkingEffort;
@@ -259,9 +269,11 @@ export const DEFAULT_MEMORY_GRAPH_SETTINGS: MemoryGraphSettings = {
 /**
  * Memory-graph settings as returned to the UI. Carries the live sidecar
  * health (`memoryGraphStatus`, same values as `/api/health.memoryGraph`:
- * `healthy`/`degraded`/`disabled`/`needs-password`) so the settings editor's
- * status badge needs no independent polling. The password is never sent back
- * — only whether one is set.
+ * `healthy`/`degraded`/`unauthorized`/`disabled`/`needs-password`).
+ * `unauthorized` means the service is reachable but rejected this
+ * installation's internal token, so every query would fail even though
+ * `/health` answers. The settings editor's status badge needs no independent
+ * polling. The password is never sent back — only whether one is set.
  */
 export interface MemoryGraphSettingsDetails {
   enabled: boolean;
@@ -286,19 +298,6 @@ export interface UpdateMemoryGraphSettingsRequest {
   neo4jPassword?: string | null;
 }
 
-/** Idea Tree stages that can think at their own effort; `assess` covers every assessor of the template. */
-export const IDEA_TREE_THINKING_ROLES = ["ideate", "design", "assess", "aggregate", "propagate"] as const;
-
-export type IdeaTreeThinkingRole = typeof IDEA_TREE_THINKING_ROLES[number];
-
-/**
- * Thinking effort per Idea Tree stage. A stage left out keeps the model
- * profile's own thinking setting; a set stage turns thinking on at the nearest
- * stop the research model accepts, and a model without an effort control
- * ignores it. Frozen into each research when it is created.
- */
-export type IdeaTreeRoleThinkingEfforts = Partial<Record<IdeaTreeThinkingRole, ModelThinkingEffort>>;
-
 /**
  * Idea Tree 系统设置。存在于 System Settings 中，不在 Session 级别。
  * 用户输入 /idea-tree 命令触发 idea-tree 功能，参数从此设置注入。
@@ -309,7 +308,6 @@ export interface IdeaTreeSettings {
   templateId: "scientific-hypothesis-general/v1" | "water-treatment-materials/v1";
   explorationIntensity: "quick" | "standard" | "deep";
   maxTokens?: number | null;
-  maxTokensPerCall?: number;
   /** 建树默认参数 */
   maxDepth: number;
   maxNodes: number;
@@ -324,16 +322,25 @@ export interface IdeaTreeSettings {
 
   /** PROPAGATE 阶段 insight 合成指令覆盖。只影响合成指令文本，不触碰 runtime 的 childDigest 校验与逐级传播队列 */
   propagateInsightSystemPrompt?: string;
+}
 
-  /** Per-stage thinking effort; absent when no stage has its own. */
-  roleThinkingEfforts?: IdeaTreeRoleThinkingEfforts;
+/** The five Idea Tree fields a Session may override — the catalog scopes the
+ *  setting to `system` and `session`, so a Global or Project write has the field
+ *  stripped. Each member is optional: a Session overrides what it means to
+ *  change and inherits the rest, so lowering `maxDepth` keeps the global
+ *  template. */
+export interface IdeaTreeSettingsOverride {
+  templateId?: IdeaTreeSettings["templateId"];
+  explorationIntensity?: IdeaTreeSettings["explorationIntensity"];
+  maxDepth?: number;
+  maxNodes?: number;
+  scoreDirection?: IdeaTreeSettings["scoreDirection"];
 }
 
 export const DEFAULT_IDEA_TREE_SETTINGS: IdeaTreeSettings = {
   templateId: "scientific-hypothesis-general/v1",
   explorationIntensity: "standard",
   maxTokens: null,
-  maxTokensPerCall: 32768,
   maxDepth: 5,
   maxNodes: 100,
   scoreDirection: "maximize",
@@ -344,14 +351,12 @@ export interface IdeaTreeSettingsDetails {
   templateId: "scientific-hypothesis-general/v1" | "water-treatment-materials/v1";
   explorationIntensity: "quick" | "standard" | "deep";
   maxTokens?: number | null;
-  maxTokensPerCall?: number;
   maxDepth: number;
   maxNodes: number;
   scoreDirection: "maximize" | "minimize";
   designSystemPrompt?: string;
   aggregatorSystemPrompt?: string;
   propagateInsightSystemPrompt?: string;
-  roleThinkingEfforts?: IdeaTreeRoleThinkingEfforts;
 }
 
 /** Idea Tree 设置写入 payload。每个字段可选，独立更新。空值（空字符串/undefined）即使用默认。 */
@@ -359,15 +364,12 @@ export interface UpdateIdeaTreeSettingsRequest {
   templateId?: "scientific-hypothesis-general/v1" | "water-treatment-materials/v1";
   explorationIntensity?: "quick" | "standard" | "deep";
   maxTokens?: number | null;
-  maxTokensPerCall?: number;
   maxDepth?: number;
   maxNodes?: number;
   scoreDirection?: "maximize" | "minimize";
   designSystemPrompt?: string | null;
   aggregatorSystemPrompt?: string | null;
   propagateInsightSystemPrompt?: string | null;
-  /** Replaces the whole per-stage map; `null` or `{}` returns every stage to inherit. */
-  roleThinkingEfforts?: IdeaTreeRoleThinkingEfforts | null;
 }
 
 export interface RuntimeSessionRun {

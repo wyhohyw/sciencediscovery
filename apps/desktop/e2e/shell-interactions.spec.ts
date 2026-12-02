@@ -1,3 +1,19 @@
+/**
+ * E2E-META
+ * Purpose: Exercise the Desktop shell interactions journey against the deterministic API fixture.
+ * Steps:
+ *   1. Open the Desktop browser entry and drive the user-facing interaction.
+ *   2. Assert the resulting UI state and fixture-side request or persistence effect.
+ * Environment: Isolated Desktop Vite app with deterministic local API mocks.
+ * Type: mocked
+ * LLM: none; model behavior is deterministic fixture data.
+ * WebSearch: none
+ * PaperSources: none
+ * MCP: deterministic fixture responses only where the journey requires them.
+ * OtherExternal: none
+ * Credentials: none
+ * CostSideEffects: none
+ */
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -41,14 +57,14 @@ async function upload(page: Page, name = "data.csv"): Promise<void> {
   await (await chooser).setFiles({ buffer: Buffer.from("a,b\n1,2\n"), mimeType: "text/csv", name });
 }
 
-/** 设置 › 网络 writes the sandbox policy and answers with the one info-tone
+/** 设置 › 沙箱网络 writes the sandbox policy and answers with the one info-tone
  *  notice the app still raises: an upload that lands is reported by its card,
  *  so the toast tests need a different gesture. The fixture starts on 开放网络,
  *  which makes 无网络 a change worth writing. */
 async function saveNetworkPolicy(page: Page): Promise<void> {
   await page.getByRole("button", { name: "设置", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
-  await dialog.getByRole("button", { name: "网络", exact: true }).click();
+  await dialog.getByRole("button", { name: "沙箱网络", exact: true }).click();
   await dialog.getByRole("button", { name: "无网络", exact: true }).click();
 }
 
@@ -187,6 +203,7 @@ test.describe("确认框", () => {
         capabilities: { platform: "Linux" },
         connectionKind: "ssh",
         createdAt: "2026-10-01T08:00:00.000Z",
+        hasPrivateKey: true,
         id: "runner-1",
         runnerCommand: "sciencediscovery-runner",
         runnerStatus: { hostId: "runner-1", state: "disconnected" },
@@ -197,8 +214,10 @@ test.describe("确认框", () => {
     await page.goto("/");
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "设置" });
-    await settings.getByRole("button", { name: "远程", exact: true }).click();
-    await settings.getByRole("button", { name: "删除" }).click();
+    await settings.getByRole("button", { name: "运行环境", exact: true }).click();
+    // The machine's own page holds its controls: the list row selects it.
+    await settings.getByRole("button", { name: /gpu-01/u }).first().click();
+    await settings.getByRole("button", { name: "删除", exact: true }).click();
     await expect(page.getByRole("dialog", { name: "删除机器「gpu-01」？" })).toBeVisible();
 
     await page.keyboard.press("Escape");
@@ -210,6 +229,61 @@ test.describe("确认框", () => {
     // Escape, so this is also the proof that the outer one reads
     // `defaultPrevented` rather than closing on any Escape it sees.
     await expect(settings).toBeVisible();
+  });
+
+  test("开放网络 asks before it is written, and cancelling keeps the mode", async ({ page }) => {
+    const mock = await installMockApi(page, {
+      sandboxNetwork: { allowedDomains: [], mode: "none" },
+      sessions: [makeSession()],
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "设置" });
+    await settings.getByRole("button", { name: "沙箱网络", exact: true }).click();
+    const none = settings.getByRole("button", { name: "无网络", exact: true });
+    const open = settings.getByRole("button", { name: "开放网络", exact: true });
+    const writes = () => mock.calls.filter((call) => call.method === "PUT" && call.path === "/api/sandbox-network-settings");
+    await expect(none).toHaveAttribute("aria-pressed", "true");
+
+    // The warning question comes first, and cancelling it writes nothing.
+    await open.click();
+    const confirm = page.getByRole("dialog", { name: "开放网络" });
+    await expect(confirm).toContainText("确定要这样吗？");
+    expect(writes()).toHaveLength(0);
+    await confirm.locator(".modal-footer").getByRole("button", { name: "取消", exact: true }).click();
+    await expect(confirm).toHaveCount(0);
+    await expect(none).toHaveAttribute("aria-pressed", "true");
+    expect(writes()).toHaveLength(0);
+
+    // Accepting writes the open mode once and says it landed.
+    await open.click();
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole("button", { name: "开放网络", exact: true }).click();
+    await expect(open).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".toast.toast-info")).toContainText("沙箱网络已保存");
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(writes()[0]!.body ?? "{}")).toMatchObject({ allowedDomains: [], mode: "open" });
+  });
+
+  test("pressing the mode that is already active asks nothing and writes nothing", async ({ page }) => {
+    const mock = await installMockApi(page, {
+      sandboxNetwork: { allowedDomains: [], mode: "open" },
+      sessions: [makeSession()],
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "设置" });
+    await settings.getByRole("button", { name: "沙箱网络", exact: true }).click();
+    const open = settings.getByRole("button", { name: "开放网络", exact: true });
+    await expect(open).toHaveAttribute("aria-pressed", "true");
+
+    await open.click();
+
+    // Before the fix this raised the confirmation anyway; accepting it then
+    // wrote nothing and said nothing. Neither the question nor a write belongs
+    // to a press on the mode the page already shows.
+    await expect(page.getByRole("dialog", { name: "开放网络" })).toHaveCount(0);
+    expect(mock.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 });
 
@@ -243,5 +317,24 @@ test.describe("GitHub star", () => {
 
     await expect(page.getByRole("link", { name: "在 GitHub 上加星" })).toBeVisible();
     await expect(page.locator(".side-star-count")).toHaveCount(0);
+  });
+});
+
+test.describe("sidebar", () => {
+  test("a folded sidebar is still folded after a reload", async ({ page }) => {
+    await installMockApi(page, { sessions: [makeSession()] });
+    await page.goto("/");
+
+    // The column starts folded open, then the reader asks for the width.
+    const shell = page.locator(".app-shell");
+    await expect(shell).not.toHaveClass(/sidebar-hidden/u);
+    await page.getByRole("button", { name: "收起侧栏" }).click();
+    await expect(shell).toHaveClass(/sidebar-hidden/u);
+
+    await page.reload();
+
+    // The width the reader asked for is still theirs, like the panel's state.
+    await expect(shell).toHaveClass(/sidebar-hidden/u);
+    await expect(page.getByRole("button", { name: "显示侧栏" })).toBeVisible();
   });
 });

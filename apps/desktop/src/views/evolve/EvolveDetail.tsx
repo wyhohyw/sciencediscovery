@@ -46,7 +46,9 @@ import {
   type EvolveRunView,
   type NpuStage,
 } from "../../evolve/model.js";
-import { TEXT } from "../../text.js";
+import { evolveFailureLabel } from "../../evolve/status.js";
+import { getLanguage, TEXT } from "../../text.js";
+import { claimsEscape, enterDialog, isTopDialog, leaveDialog } from "../dialog-escape.js";
 import { CandidateInspector } from "./CandidateInspector.js";
 import { EvolveNodeList } from "./EvolveNodeList.js";
 import { EvolveTree } from "./EvolveTree.js";
@@ -78,6 +80,11 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
   const cursor = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number>();
   const [stopping, setStopping] = useState(false);
+  /** The task column at the whole window, so a long search tree and its goal
+   *  have the room the web panel's full screen gives them. It is a state of
+   *  the same panel, not a second surface: Esc returns to the column and every
+   *  reading keeps its place. */
+  const [fullscreen, setFullscreen] = useState(false);
   /** Re-render once a second while the run is live, for the elapsed clock. */
   const [, setClock] = useState(0);
   // The subscription must not resubscribe because a parent re-rendered with a
@@ -178,11 +185,40 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
 
   const view = adoptRunStatus(eventView, run.status);
   const active = isEvolveRunActive(view.status);
+
+  // A stop request is not a status: it is a wait for the record to settle. The
+  // server takes seconds to cancel the candidates that are already running, and
+  // clearing this when the HTTP call returns is what made those seconds look
+  // like a click that did nothing. It ends when the run is no longer active —
+  // whether that came from `search_finished` or from the record's own status.
+  useEffect(() => {
+    if (active || !stopping) return;
+    setStopping(false);
+  }, [active, stopping]);
+
   useEffect(() => {
     if (!active) return;
     const timer = setInterval(() => setClock((tick) => tick + 1), 1_000);
     return () => clearInterval(timer);
   }, [active]);
+
+  // Esc is the second way out of full screen, next to the toggle. The token is
+  // taken only while the view is open so a candidate's source modal — which
+  // enters the stack when it opens — keeps the key to itself.
+  useEffect(() => {
+    if (!fullscreen) return;
+    const token = enterDialog();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTopDialog(token) || !claimsEscape(event)) return;
+      event.preventDefault();
+      setFullscreen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      leaveDialog(token);
+    };
+  }, [fullscreen]);
 
   const budget = run.goal.budget;
   const headline = headlineScore(view);
@@ -198,6 +234,13 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
   const falling = gain !== undefined && gain < 0;
   const elapsed = elapsedSeconds(run);
   const title = evolveShortTitle(run.goal.statement);
+  // Every failed run gets the translated category here, including records
+  // written before the structured field existed. The producer's sentence is
+  // kept only in English, where it is the diagnostic detail rather than an
+  // untranslated line in a Chinese panel.
+  const failure = evolveFailureLabel(run);
+  const failureDetail = run.status === "failed" ? run.failure?.message ?? run.error : undefined;
+  const truncated = title !== run.goal.statement.trim();
   const algorithm = view.algorithm ?? run.algorithm;
   const scored = view.candidates.filter((candidate) => !candidate.running);
   const valid = scored.filter((candidate) => candidate.valid).length;
@@ -217,35 +260,76 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
     : scored.filter((candidate) => candidate.parentIndex === selected.nodeIndex).length;
 
   const stop = () => {
+    if (stopping) return;
     setStopping(true);
     void stopEvolveRun(client, run.id)
       .then(() => callbacks.current.onRunChanged())
-      .catch((reason: unknown) => callbacks.current.onError(
-        reason instanceof Error ? reason.message : String(reason),
-      ))
-      .finally(() => setStopping(false));
+      .catch((reason: unknown) => {
+        // The request itself failed, so nothing is winding down: put the
+        // button back and say why rather than leaving it busy forever.
+        setStopping(false);
+        callbacks.current.onError(
+          reason instanceof Error ? reason.message : String(reason),
+        );
+      });
   };
 
-  return <div className="evolve-detail">
+  return <div className={`evolve-detail${fullscreen ? " is-fullscreen" : ""}`}>
     <header className="evolve-task-head">
-      <h2 id="evolve-panel-title" title={run.goal.statement}>{title}</h2>
-      {active ? <button
-        className="evolve-task-stop"
-        disabled={stopping}
-        onClick={stop}
-        title={TEXT.evolve.panel.stopHint}
-        type="button"
-      >
-        {stopping ? TEXT.evolve.panel.stopping : TEXT.evolve.panel.stop}
-      </button> : null}
+      <div className="evolve-task-heading">
+        <span className="evolve-task-eyebrow">{TEXT.evolve.panel.eyebrow}</span>
+        <h2 id="evolve-panel-title" title={run.goal.statement}>{title}</h2>
+        {/* The one-line title is what the column can show; the task itself is
+            still the user's, so it opens here rather than living only in the
+            composer they started it from. */}
+        {truncated ? <details className="evolve-task-goal">
+          <summary>{TEXT.evolve.panel.fullTask}</summary>
+          <p>{run.goal.statement}</p>
+        </details> : null}
+      </div>
+      <div className="evolve-task-actions">
+        {active ? <button
+          aria-busy={stopping || undefined}
+          className="evolve-task-stop"
+          disabled={stopping}
+          onClick={stop}
+          title={TEXT.evolve.panel.stopHint}
+          type="button"
+        >
+          {stopping ? TEXT.evolve.panel.stopping : TEXT.evolve.panel.stop}
+        </button> : null}
+        <button
+          aria-pressed={fullscreen}
+          className="evolve-task-fullscreen"
+          onClick={() => setFullscreen((open) => !open)}
+          title={fullscreen ? TEXT.evolve.panel.exitFullscreen : TEXT.evolve.panel.fullscreen}
+          type="button"
+        >
+          {fullscreen ? TEXT.evolve.panel.exitFullscreen : TEXT.evolve.panel.fullscreen}
+        </button>
+      </div>
     </header>
+
+    {/* The line lives between the fixed header and the scrolling body, so it
+        stays visible wherever the reader had scrolled when they pressed
+        stop — the button and the thing being wound down are one glance. */}
+    {stopping && active ? <div className="evolve-stop-bar" role="status">
+      <span aria-hidden="true" className="evolve-dot is-live" />
+      {TEXT.evolve.panel.stoppingDetail}
+    </div> : null}
 
     <div className="evolve-detail-scroll">
       <div className="evolve-notices">
         {isPlaceholderGoal(run.goal) ? <p className="evolve-notice is-warn">
           {TEXT.evolve.notice.placeholder}
         </p> : null}
-        {run.error ? <p className="evolve-notice is-error">{run.error}</p> : null}
+        {failure ? <p className="evolve-notice is-error">
+          {failure}
+          {getLanguage() === "en" && failureDetail
+            ? <span className="evolve-notice-detail"> — {failureDetail}</span>
+            : null}
+        </p>
+          : run.error ? <p className="evolve-notice is-error">{run.error}</p> : null}
       </div>
 
       <section className="evolve-overview">

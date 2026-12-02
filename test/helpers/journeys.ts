@@ -86,6 +86,7 @@ export interface ScriptedToolStep {
 }
 
 export interface ScriptedTextStep {
+  waitFor?: Promise<void>;
   reasoning?: string;
   delayMs?: number;
   text: string;
@@ -154,6 +155,17 @@ async function apiJson<T>(
   return response.json() as Promise<T>;
 }
 
+/** 等待保存后的后台 MCP 发现发布目标工具，避免把异步目录当作即时结果。 */
+export async function waitForMcpTool(page: Pick<Page, "request">, serverId: string, toolName: string): Promise<{ id: string; mcpToolName: string }> {
+  let tool: { id: string; mcpToolName: string } | undefined;
+  await expect.poll(async () => {
+    const tools = await apiJson<Array<{ id: string; mcpToolName: string }>>(page, `/api/mcp/sources/${serverId}/tools`);
+    tool = tools.find((item) => item.mcpToolName === toolName);
+    return tool !== undefined;
+  }, { timeout: 120_000, intervals: [250, 500, 1_000], message: `MCP ${serverId} should discover ${toolName}` }).toBe(true);
+  return tool!;
+}
+
 type ScriptedTurns = ScriptedModelStep[] | ScriptedModelStep[][];
 type ChatMessage = {
   content?: unknown;
@@ -209,11 +221,11 @@ function userText(content: unknown): unknown {
 export function scriptedModel(
   mainSteps: ScriptedTurns,
   subagentSteps?: ScriptedTurns,
-  options: { captureContext?: boolean; waitForShellCompletion?: boolean; namingTitles?: string[] } = {},
+  options: { captureContext?: boolean; waitForShellCompletion?: boolean; namingTitles?: string[]; identity?: { model: string; apiToken: string } } = {},
 ): Promise<ScriptedModel> {
   const calls: ScriptedModelCall[] = [];
-  const model = "journey-scripted-model";
-  const apiToken = "journey-local-stub-token";
+  const model = options.identity?.model ?? "journey-scripted-model";
+  const apiToken = options.identity?.apiToken ?? "journey-local-stub-token";
   let sequence = 0;
   let namingIndex = 0;
   let mainStepIndex = 0;
@@ -228,8 +240,13 @@ export function scriptedModel(
       try {
         const body = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as {
           messages?: ChatMessage[];
+          model?: string;
           tools?: Array<{ function?: { name?: string } }>;
         };
+        if (options.identity && (request.headers.authorization !== `Bearer ${apiToken}` || body.model !== model)) {
+          response.writeHead(401).end();
+          return;
+        }
         const messages = body.messages ?? [];
         if (options.namingTitles && String(messages[0]?.content).includes("Create a concise title for the research session")) {
           const titles = options.namingTitles;
@@ -334,7 +351,7 @@ export function scriptedModel(
           role: "assistant", reasoning_content: step.reasoning,
         }, null))}\n\n`);
         if (step.delayMs) await new Promise((resolveDelay) => setTimeout(resolveDelay, step.delayMs));
-        if ("tool" in step && step.waitFor) await step.waitFor;
+        if (step.waitFor) await step.waitFor;
         if ("tool" in step) {
           response.write(`data: ${JSON.stringify(completionChunk(id, model, {
             ...(step.text ? { content: step.text } : {}),
@@ -1021,4 +1038,29 @@ export async function cleanupJourney(page: Page, fixture: JourneyFixture): Promi
     });
     if (fixture.model) await deleteJourneyModel(client, fixture.model).catch(() => undefined);
   } finally { await api.dispose(); }
+}
+
+/**
+ * Presses one of the desktop sidebar's row controls after pointing at its row.
+ *
+ * The column keeps a row's `+` and `⋯` out of sight until the pointer is on the
+ * row or the row holds focus (`opacity: 0` with `pointer-events: none`).
+ * Playwright settles where a click lands before it moves the mouse, so a bare
+ * `.click()` on one of those controls is answered by the row underneath it and
+ * the press never reaches the menu it opens. Pointing at the row is part of the
+ * gesture here rather than a workaround: it is what a reader does before
+ * pressing either control, and the row that reveals a control is the one that
+ * holds it.
+ *
+ * The caller names the row, because more than one row can carry the same
+ * control name — an isolated stack seeds its own demo Project and Session
+ * beside the one a journey created.
+ *
+ * Only the desktop column has this reveal. The web app's `More actions for …`
+ * controls are always-visible menu triggers, so journeys driving the web stack
+ * keep clicking them directly.
+ */
+export async function revealSidebarControl(row: Locator, control: Locator): Promise<void> {
+  await row.hover();
+  await control.click();
 }

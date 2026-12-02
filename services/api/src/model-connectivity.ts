@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { completeChatRequest, normalizeUsage, carriedRetryableControls, rejectedRetryableControlFields, ModelRequestError, streamModelTurn, isAnthropicEndpoint, type ModelEndpoint, type ModelTurn } from "@sciencediscovery/model";
+import { completeChatRequest, normalizeUsage, carriedRequestFields, rejectedRequestFields, ModelRequestError, streamModelTurn, isAnthropicEndpoint, type ModelEndpoint, type ModelTurn } from "@sciencediscovery/model";
 import { request, type Dispatcher } from "undici";
 import { Readable } from "node:stream";
 import { MODEL_API_VARIANTS, DEFAULT_MODEL_API_VARIANT, type ModelApiProtocol, type ModelCompatibilityOutcome, type ModelConnectivityTestCategory, type ModelConnectivityTestResult, type ModelProfile, type ResolvedProxy } from "@sciencediscovery/schema";
@@ -25,6 +25,17 @@ interface ModelConnectivityTestOptions {
   resolveProxy: () => ResolvedProxy;
   timeoutMs?: number;
   compatibility?: boolean;
+}
+export const DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS = 10_000;
+const MAX_MODEL_CONNECTIVITY_TIMEOUT_MS = 60_000;
+const MODEL_CONNECTIVITY_TIMEOUT_ENV = "SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS";
+
+export function modelConnectivityTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[MODEL_CONNECTIVITY_TIMEOUT_ENV]?.trim();
+  if (!raw) return DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS;
+  const configured = Number(raw);
+  if (!Number.isFinite(configured)) return DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS;
+  return Math.max(1, Math.min(MAX_MODEL_CONNECTIVITY_TIMEOUT_MS, Math.trunc(configured)));
 }
 const PROTOCOLS: ModelApiProtocol[] = ["openai-chat-completions", "openai-responses", "anthropic-messages"];
 const SYSTEM = "This is a synthetic model compatibility check. Follow only these instructions.";
@@ -69,14 +80,14 @@ export async function testModelConnectivity(options: ModelConnectivityTestOption
   const selected = options.profile.apiProtocol ?? (isAnthropicEndpoint(options.profile.baseUrl) ? "anthropic-messages" : "openai-chat-completions");
   const variant = options.profile.apiVariant ?? DEFAULT_MODEL_API_VARIANT[selected];
   if (!Object.hasOwn(MODEL_API_VARIANTS, selected) || !MODEL_API_VARIANTS[selected].includes(variant)) return wrap({ category: "invalid_response", ok: false, message: "The endpoint protocol or variant is not supported" });
-  const timeout = Math.max(1, Math.min(10_000, options.timeoutMs ?? 10_000));
+  const timeout = Math.max(1, Math.min(MAX_MODEL_CONNECTIVITY_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS));
   const protocols: NonNullable<ModelConnectivityTestResult["protocols"]> = [];
   for (const apiProtocol of options.compatibility ? PROTOCOLS : [selected]) {
     const endpoint: ModelEndpoint = { ...options.profile, apiProtocol, apiVariant: apiProtocol === selected ? options.profile.apiVariant : undefined,
       apiToken: options.apiToken, proxy, thinkingMode: "disabled" };
     const dispatchProfile: ModelProfile = { ...options.profile, apiProtocol, apiVariant: endpoint.apiVariant };
     const signal = AbortSignal.timeout(timeout);
-    const policy = { maxTokens: 64, maxRetries: 0, requestTimeoutMs: options.timeoutMs ?? 10_000, maxResponseBytes: 64 * 1024 };
+    const policy = { maxTokens: 64, maxRetries: 0, requestTimeoutMs: timeout, maxResponseBytes: 64 * 1024 };
     let basic = unknown(), streaming = unknown(), tools = unknown();
     let usage: "available" | "unknown" = "unknown";
     // Fields to remove from the next dispatch's body, and the body of the most
@@ -86,7 +97,7 @@ export async function testModelConnectivity(options: ModelConnectivityTestOption
     // may rewrite `auto` to the model's declared default, and `kimi-k3` declares
     // `modes: ["enabled"]`), so `thinkingMode: "auto"` can rebuild the very body
     // the endpoint just refused. The streamed sender strips the named fields for
-    // the same reason (`withoutNamedFields`).
+    // the same reason (`withoutFields`).
     let stripFromBody: string[] = [];
     let sentBody = "";
     const dispatch = async (target: ModelEndpoint) => {
@@ -134,9 +145,9 @@ export async function testModelConnectivity(options: ModelConnectivityTestOption
     try {
       let response = await dispatch(endpoint);
       if (!response.ok && response.status === 400) {
-        // A 400 that names the thinking control this request carried says
+        // A 400 that names a field this request carried says
         // nothing about the endpoint: the streamed sender strips exactly the
-        // named control and retries, so an endpoint whose streaming chat works
+        // named field and retries, so an endpoint whose streaming chat works
         // must not be reported as broken here. The transport keeps no fallback
         // of its own (see `completeChatRequest`), so this caller owns the retry.
         //
@@ -145,14 +156,14 @@ export async function testModelConnectivity(options: ModelConnectivityTestOption
         // injects nothing here would otherwise send the identical body again and
         // report a strip that never happened.
         const detail = await response.text().catch(() => "");
-        const carried = carriedRetryableControls(sentBody);
-        const named = [...rejectedRetryableControlFields(detail)].filter((field) => carried.has(field));
+        const carried = carriedRequestFields(sentBody);
+        const named = [...rejectedRequestFields(detail)].filter((field) => carried.has(field));
         if (named.length) {
           stripFromBody = named;
           response = await dispatch(endpoint);
           stripFromBody = [];
           basic = response.ok
-            ? { ...(await readCompletion(response)), message: "Valid basic completion structure after retrying without the thinking control this endpoint rejects" }
+            ? { ...(await readCompletion(response)), message: "Valid basic completion structure after retrying without the field this endpoint rejects" }
             : providerFailure(response.status);
         } else basic = providerFailure(response.status);
       } else if (!response.ok) basic = providerFailure(response.status);

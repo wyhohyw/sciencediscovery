@@ -51,7 +51,7 @@ import type {
   ModelThinkingMode,
   ScorecardCriterion,
 } from "@sciencediscovery/schema";
-import { SOLVED_THRESHOLD_BY_SCORING } from "@sciencediscovery/schema";
+import { EVOLVE_CANDIDATE_TIMEOUT_SECONDS, EVOLVE_EXPANSIONS_PER_WORKER, SOLVED_THRESHOLD_BY_SCORING } from "@sciencediscovery/schema";
 
 import { DEFAULT_MAX_SECONDS, DEFAULT_MAX_TOKENS, NPU_CANDIDATE_TIMEOUT_SECONDS, NPU_MAX_SECONDS, NPU_MAX_TOKENS, perCallCeiling } from "./call-budget.js";
 import type { EvolveOrchestrator } from "./orchestrator.js";
@@ -163,6 +163,95 @@ const MAX_EVALUATOR_CHARS = 200_000;
  *  file it writes its result to. */
 const EVALUATOR_MARKERS = ["SCIENCE_AGENT_SHARDS", "SCIENCE_AGENT_RESULT"] as const;
 
+/** The framework's per-call helper, staged beside the evaluator in the scratch
+ *  directory. Only a real `import evaluator_support` opts a script into its
+ *  contract: a comment that mentions it, or a script that defines its own
+ *  `call_with_deadline`, is a legacy script and is left alone. */
+const EVALUATOR_SUPPORT = "evaluator_support";
+
+/** The deadline call, whose `timeout` is a required keyword-only argument, so a
+ *  script that uses it without one is refused here rather than at its first
+ *  case. */
+const SUPPORT_DEADLINE = "call_with_deadline";
+
+/** What the helper offers. One of them has to be used, or the import is dead
+ *  code and the script still has no per-call limit and no separated copy. */
+const SUPPORT_ENTRY_POINTS = [SUPPORT_DEADLINE, "candidate_copy", "pristine"] as const;
+
+/** What a script imports from the staged helper, under the names it uses. */
+interface SupportImports {
+  /** Local names bound to the module: `import evaluator_support as support`. */
+  modules: string[];
+  /** Local name to imported member: `from evaluator_support import pristine as p`. */
+  members: Map<string, string>;
+  /** `from evaluator_support import *`. */
+  star: boolean;
+}
+
+function splitImportClause(clause: string): string[] {
+  return clause.split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+/** Read the helper's import forms rather than looking for its name anywhere.
+ *
+ *  A raw substring cannot tell an import from a comment, and misses the shapes
+ *  that are ordinary Python: a parenthesized multi-line `from … import (a, b)`,
+ *  `import … as`, commas in one `import` statement, and `import *`. Each of
+ *  those decides whether the script opted into the contract at all. */
+function supportImports(text: string): SupportImports {
+  const imports: SupportImports = { modules: [], members: new Map(), star: false };
+
+  for (const match of text.matchAll(/^[ \t]*import[ \t]+([^\n;]+)/gm)) {
+    // A trailing comment belongs to the line, not to the alias: without this,
+    // `import evaluator_support as support  # staged` yields the alias
+    // "support  # staged" and the script is either misread or not seen at all.
+    const clause = (match[1] ?? "").replace(/#[^\n]*/g, " ");
+    for (const part of splitImportClause(clause)) {
+      const [name, alias] = part.split(/\s+as\s+/).map((piece) => piece.trim());
+      if (name === EVALUATOR_SUPPORT) imports.modules.push(alias || name!);
+    }
+  }
+
+  const from = /^[ \t]*from[ \t]+evaluator_support[ \t]+import[ \t]+(\([\s\S]*?\)|[^\n;]+)/gm;
+  for (const match of text.matchAll(from)) {
+    const body = (match[1] ?? "").replace(/#[^\n]*/g, " ").replace(/[()]/g, " ");
+    if (body.trim() === "*") {
+      imports.star = true;
+      continue;
+    }
+    for (const part of splitImportClause(body)) {
+      const [name, alias] = part.split(/\s+as\s+/).map((piece) => piece.trim());
+      if (name && name !== "*") imports.members.set(alias || name, name);
+    }
+  }
+  return imports;
+}
+
+/** Which of the helper's entry points the script actually calls.
+ *
+ *  Deliberately about imports and calls rather than substrings. A script that
+ *  carries `# evaluator_support.call_with_deadline is not used here`, or defines
+ *  its own `def call_with_deadline(func, args, limit)` and calls it
+ *  positionally, is right to do so, works, and must not be refused — the
+ *  measured legacy shapes are precisely scripts that predate the helper. */
+function supportUse(imports: SupportImports, text: string): { used: string[]; deadline: boolean } {
+  const used: string[] = [];
+  let deadline = false;
+  const calls = (name: string) => new RegExp(`\\b${name}\\s*\\(`).test(text);
+  for (const entry of SUPPORT_ENTRY_POINTS) {
+    const viaModule = imports.modules.some((local) =>
+      new RegExp(`\\b${local}\\s*\\.\\s*${entry}\\b`).test(text));
+    // The imported name may be aliased, so the call is looked for under the
+    // local name rather than under the helper's own.
+    const viaMember = [...imports.members].some(
+      ([local, imported]) => imported === entry && calls(local));
+    const viaStar = imports.star && calls(entry);
+    if (viaModule || viaMember || viaStar) used.push(entry);
+    if (entry === SUPPORT_DEADLINE && (viaModule || viaMember || viaStar)) deadline = true;
+  }
+  return { used, deadline };
+}
+
 /** Which proposal field a path came from, so a refusal can name it. */
 async function storePath(
   deps: ProposalDeps, field: string, path: string,
@@ -200,6 +289,31 @@ function checkEvaluator(text: string): void {
         + "to the result file",
       );
     }
+  }
+  // The per-call part is checked only where the script imports the staged
+  // helper. A script that waits on a thread with a timeout is *not* refused for
+  // that: it keeps working, the probe discloses what it could not observe, and
+  // the guidance recommends migrating. A script that does import the helper is
+  // held to its contract, because there the two mistakes are cheap to catch and
+  // expensive to discover mid-run.
+  const imports = supportImports(text);
+  const optedIn = imports.modules.length > 0 || imports.members.size > 0 || imports.star;
+  const usage = supportUse(imports, text);
+  if (optedIn && usage.used.length === 0) {
+    throw new ProposalRefusal(
+      `the evaluator imports ${EVALUATOR_SUPPORT} but uses nothing from it. It is staged beside `
+      + `the script and offers ${SUPPORT_ENTRY_POINTS.join(", ")}: a hard per-call deadline, and `
+      + "the copy to score from / the copy to hand over. Either call one of them — the probe "
+      + "refuses a script that a single non-returning call can hold open, and one whose score "
+      + "moves when the candidate damages its own input — or leave the import out",
+    );
+  }
+  if (usage.deadline && !/timeout\s*=/.test(text)) {
+    throw new ProposalRefusal(
+      "the evaluator calls call_with_deadline without a timeout. The deadline is a required "
+      + "keyword argument — `call_with_deadline(candidate.solve, value, timeout=1.0)` — because a "
+      + "call with no limit is what lets one slow candidate hold the whole evaluation open",
+    );
   }
 }
 
@@ -354,16 +468,50 @@ function shapeOfSearchTuning(search: EvolveSearchTuning | undefined): string | u
   return undefined;
 }
 
+function hasJsonObjectStartingPoint(text: string | undefined): boolean {
+  const trimmed = text?.trim();
+  if (!trimmed) return false;
+  try {
+    const value: unknown = JSON.parse(trimmed);
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+/** The scoring modes `measureOf` can build a measure for. The tool's own schema
+ *  offers the same set; this list is what a refusal can name, so one place
+ *  decides the accepted values and the sentence that reports them. */
+const PROPOSAL_MODES = [
+  "dataset_metric", "test_gate", "custom_script", "llm_judge", "npu_job",
+] as const;
+
+function isProposalMode(value: unknown): value is EvolveRunProposal["mode"] {
+  return typeof value === "string" && (PROPOSAL_MODES as readonly string[]).includes(value);
+}
+
+/** Why a proposal's `mode` cannot be used, in the terms its author can act on. */
+function modeProblem(mode: unknown): string {
+  const named = mode === undefined || mode === null
+    ? "mode is missing"
+    : `mode ${JSON.stringify(mode)} is not recognised`;
+  return `${named}; it has to be one of ${PROPOSAL_MODES.join(", ")}. The scoring mode decides `
+    + "how a candidate is measured, so a run without one has no scorecard to rank by";
+}
+
 function shapeOf(proposal: EvolveRunProposal): string | undefined {
+  // Checked first: every branch below reads the mode, and a proposal without
+  // one used to fall all the way through `measureOf` and crash preflight with
+  // `Cannot read properties of undefined (reading 'kind')` (#1318).
+  if (!isProposalMode(proposal.mode)) return modeProblem(proposal.mode);
   const needsStart = proposal.mode !== "test_gate";
   if (needsStart && !proposal.startingPointPath && !proposal.startingPointText?.trim()) {
     return "there is no starting point. Point startingPointPath at a file in the workspace, "
       + "or write the starting point into startingPointText";
   }
-  // CDR spends one fold per expansion. It does not fork a worker wave, so a
-  // budget of one child is a real run, not a flat tree.
-  if (proposal.algorithm !== "cdr" && proposal.expansions < proposal.workers * 4) {
-    return `${proposal.workers} workers needs at least ${proposal.workers * 4} expansions, or `
+  const waveMinimum = proposal.workers * EVOLVE_EXPANSIONS_PER_WORKER;
+  if (proposal.algorithm !== "cdr" && proposal.expansions < waveMinimum) {
+    return `${proposal.workers} workers needs at least ${waveMinimum} expansions, or `
       + "the first wave spends most of the budget forking only the root and the tree stays flat";
   }
   const tuning = shapeOfSearchTuning(proposal.search);
@@ -478,6 +626,24 @@ async function assembleGoal(
       ? await storePath(deps, "startingPointPath", proposal.startingPointPath)
       : await deps.store({ content: proposal.startingPointText! });
 
+  // Validate the bytes that the run will actually execute. A starting point
+  // can come from either inline text or a workspace path; checking only the
+  // proposal text rejects valid JSON files and would let a later file change
+  // alter what the directed search starts from.
+  if (proposal.mode !== "test_gate" && proposal.editableFields?.length) {
+    let text: string;
+    try {
+      text = await deps.readText(startCas);
+    } catch (error) {
+      throw new ProposalRefusal(`the starting point was stored but cannot be read back: ${
+        error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!hasJsonObjectStartingPoint(text)) {
+      throw new ProposalRefusal("editableFields requires a JSON object starting point; directed candidates without one "
+        + "cannot use directed-search fields");
+    }
+  }
+
   // The scoring definition goes into the store and into `frozen`, which is what
   // stops a candidate rewriting what marks it. Same treatment for a rubric and
   // an evaluator: both are the scoring, in different languages.
@@ -519,7 +685,7 @@ async function assembleGoal(
       ? { allowUnisolated: true }
       : {}),
     budget: {
-      candidateTimeoutSeconds: proposal.mode === "npu_job" ? NPU_CANDIDATE_TIMEOUT_SECONDS : 180,
+      candidateTimeoutSeconds: proposal.mode === "npu_job" ? NPU_CANDIDATE_TIMEOUT_SECONDS : EVOLVE_CANDIDATE_TIMEOUT_SECONDS,
       expansions: proposal.expansions,
       maxCostCents: 0,
       maxSeconds: proposal.mode === "npu_job" ? NPU_MAX_SECONDS : DEFAULT_MAX_SECONDS,
@@ -545,7 +711,8 @@ async function assembleGoal(
       derivedFrom: { draftRunId: "", statement: proposal.statement },
       hash: `sha256:agent-${proposal.mode}-${(scoringCas || startCas).slice(-12)}-${split.seed}`,
       schemaVersion: 1,
-      ...(proposal.editableFields?.length ? { direction: { editable: proposal.editableFields } } : {}),
+      ...(proposal.editableFields?.length
+        ? { direction: { editable: proposal.editableFields } } : {}),
       // A graded scorer rarely reaches 0.999, and at the default every rollout
       // asks for a proposal and the run reports below-threshold — which reads
       // as the reflector failing when nothing was ever counted as done. The
@@ -632,6 +799,12 @@ async function measureOf(
         kind: "test_gate",
         testCmd: proposal.testCmd!.split(/\s+/).filter(Boolean),
       };
+    default:
+      // Unreachable through `startProposedRun` — `shapeOf` refuses an unknown
+      // mode before the goal is assembled — but this is the reader that threw
+      // the TypeError in #1318 when a proposal reached it without one. Answer
+      // with a refusal naming the field so any other caller stays recoverable.
+      throw new ProposalRefusal(modeProblem(proposal.mode));
   }
 }
 
@@ -681,8 +854,15 @@ export function summariseRun(
       // way in — which is the first thing anyone asks on seeing the tree. The
       // engine deliberately keeps quiet in the log about ordinary endings, so
       // this is where the shortfall becomes sayable.
+      //
+      // Measured in attempts, the population the round budget counts: a model
+      // call that never returned still spent a round, so counting archive
+      // growth called a completed six-round run truncated (#1457). Events
+      // persisted before `attempts` existed fall back to the old arithmetic.
       const planned = typeof event.expansionsPlanned === "number" ? event.expansionsPlanned : null;
-      const made = typeof event.candidates === "number" ? event.candidates - 1 : null;
+      const made = typeof event.attempts === "number"
+        ? event.attempts
+        : typeof event.candidates === "number" ? event.candidates - 1 : null;
       if (planned !== null && made !== null && made < planned) {
         const why = typeof event.stopReason === "string" && event.stopReason
           ? event.stopReason

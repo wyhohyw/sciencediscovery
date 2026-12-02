@@ -67,6 +67,7 @@ import { SessionStore } from "../store.js";
 import { NativeWebProviderClient, WebBroker } from "@sciencediscovery/data-source";
 import { nativeConfigurationChoiceRecord } from "../configuration/native-choices.js";
 import type { ServerConfig } from "./config.js";
+import type { PackageCapacity } from "../research-package-preflight.js";
 
 export interface ApiServerDependencies {
   /** Embedding/test seam: exercise governed Web tools without contacting a live search engine. */
@@ -83,6 +84,13 @@ export interface ApiServerDependencies {
   mcpTransport?: McpTransportClient;
   /** Test seam: exercise remote-host HTTP flows without connecting to a real SSH machine. */
   remoteCompute?: RemoteComputeClient;
+  /** Test/embedding seam: read bundled Skill packages from this repository root
+   *  instead of the running checkout. */
+  repositoryRoot?: string;
+  /** Test seam: keep package HTTP tests independent of the host volume's free space.
+   *  A case can also swap it to prove which routes charge disk and which only write
+   *  the response. */
+  measureResearchPackageCapacity?: (dataDir: string) => Promise<PackageCapacity>;
 }
 
 async function initializeComponent<T>(component: string, operation: () => Promise<T>): Promise<T> {
@@ -223,7 +231,14 @@ export function createPlatformServices(
   const mcpRegistry = createMcpSourceRegistry();
   // Sources register before discovery. They still use the existing MCP governance broker.
   const connectorPlugins = createPluginScope(builtinMcpSourcePlugins, dependencies.disabledConnectorPlugins);
-  const customMcpServers = new CustomMcpServers(config.dataDir, mcpRegistry, (ids) => store.setCustomConnectorIds(ids), () => mcpCatalog.refresh(), (id) => store.removeCustomConnectorReferences(id));
+  const customMcpServers = new CustomMcpServers(
+    config.dataDir,
+    mcpRegistry,
+    (ids) => store.setCustomConnectorIds(ids),
+    () => mcpCatalog.reload(),
+    (id) => store.removeCustomConnectorReferences(id),
+    (id) => store.resolveProxy(store.mcpProxyPolicy(id)),
+  );
   const mcpGateway: McpTransportClient = dependencies.mcpTransport
     ?? new McpNodeClient(() => customMcpServers.transportConfig(), customMcpServers.oauth, apiLog, { dataDir: config.dataDir });
   const mcpProxyMap = (): Record<string, ResolvedProxy> => {
@@ -249,7 +264,9 @@ export function createPlatformServices(
     // One instance for both sides: the broker records an outage and the catalog
   // reports it in `getStatus`, so they must not fall back to two defaults.
   const mcpSourceOutages = new SourceOutages();
-  const mcpCatalog = new McpSourceCatalog(mcpRegistry, mcpGateway, mcpProxyMap, (catalog) => customMcpServers.applyCatalog(catalog), mcpSourceOutages);
+  const mcpCatalog = new McpSourceCatalog(mcpRegistry, mcpGateway, mcpProxyMap,
+    (catalog) => customMcpServers.applyCatalog(catalog), mcpSourceOutages,
+    () => customMcpServers.discoveryRevision());
   // WebBroker mirrors successful web_search / web_fetch to the graph (WebPage
   // nodes by URL); the registry's ``toolGraphType(...)`` gates the emit. The
   // sink is the same instance used by the MCP broker — fire-and-forget in
@@ -350,7 +367,13 @@ export function createPlatformServices(
       // subsystem's stores and the session store that owns artifacts.
       publishResult: async ({ run, winnerCodeHash }) => {
         const winner = await evolveCandidates.read(run.id, winnerCodeHash);
-        if (winner === undefined) return;
+        if (winner === undefined) {
+          // The winning candidate's own source is the one thing publication
+          // cannot reconstruct. Name the miss instead of returning as if the
+          // result had been delivered.
+          apiLog.info("evolve_publish_skipped", { reason: "candidate_read_miss", runId: run.id, winnerCodeHash });
+          return;
+        }
         const name = evolveArtifactName(run);
         const kind = name.endsWith(".md") || name.endsWith(".txt") ? "markdown" : "other";
         // The seed first, so it is version 1 and the winner is version 2: a
@@ -684,6 +707,13 @@ export async function initializePlatformServices(
     for (const source of contribution.sources) mcpRegistry.register(source);
   }
   await initializeComponent("skill_catalog", () => skillCatalog.load());
+  for (const failure of skillCatalog.loadFailures()) {
+    apiLog.warn("built_in_skill_package_skipped", {
+      code: failure.code,
+      errorMessage: failure.message,
+      skillId: failure.id,
+    });
+  }
   store.setAvailableSkillIds(skillCatalog.ids());
   await initializeComponent("custom_mcp_servers", () => services.customMcpServers.load());
   await initializeComponent("session_store", () => store.load());

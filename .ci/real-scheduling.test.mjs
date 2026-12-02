@@ -10,7 +10,7 @@ import { createTest } from '../test/support/tagged/compat.mjs';
 import { gate, route } from './tier-policy.mjs';
 
 const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
-const readWorkflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
+const readWorkflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const workflow = readWorkflow('ci');
 const realWorkflow = readWorkflow('real-e2e');
 const jobs = Object.fromEntries([workflow, realWorkflow].flatMap(text =>
@@ -18,7 +18,7 @@ const jobs = Object.fromEntries([workflow, realWorkflow].flatMap(text =>
     .map(block => [block.match(/^  ([\w-]+):/)[1], block])));
 const condition = block => block.match(/\bif: (?:>-\s*)?\$\{\{([\s\S]*?)\}\}/)?.[1].trim();
 const dependencies = name => (jobs[name].match(/^    needs: (.+)/m)?.[1] ?? '').replace(/[\[\]]/g, '').split(', ').filter(Boolean);
-const hermetic = ['l1', 'ut', 'st', 'e2e-plan', 'e2e'];
+const hermetic = ['l1', 'ut', 'st', 'e2e-plan', 'e2e', 'desktop-mocked'];
 const required = dependencies('merge-gate');
 function results(profile, event = 'workflow_dispatch') {
   const needs = Object.fromEntries(required.map(name => [name, { result: 'success', outputs: {} }]));
@@ -27,21 +27,24 @@ function results(profile, event = 'workflow_dispatch') {
   for (const name of ['real-merge', 'real-scheduled']) {
     if (name !== (policy.profile === 'merge' ? 'real-merge' : policy.profile === 'pr' ? null : 'real-scheduled')) needs[name].result = 'skipped';
   }
-  if (!policy.distribution) for (const name of ['binary', 'docker']) needs[name].result = 'skipped';
+  if (!policy.binary) needs.binary.result = 'skipped';
+  if (!policy.distribution) needs.docker.result = 'skipped';
   if (!policy.windows_desktop) needs['windows-desktop'].result = 'skipped';
+  if (!policy.macos_desktop) needs['macos-desktop'].result = 'skipped';
   if (!policy.mocked) for (const name of ['e2e-plan', 'e2e']) needs[name].result = 'skipped';
+  if (policy.desktop_specs === 'none') needs['desktop-mocked'].result = 'skipped';
   return needs;
 }
 
 // Evaluate actual workflow expressions, including GitHub's implicit success().
 // This suite uses the JS-compatible boolean/string subset; bracket access
 // preserves GitHub job IDs containing hyphens.
-function eligible(expression, needs, { event = 'workflow_dispatch', profile = 'daily', cancelled = false, success = true } = {}) {
+function eligible(expression, needs, { event = 'workflow_dispatch', refType = 'branch', profile = 'daily', cancelled = false, success = true } = {}) {
   if (!expression) return success;
   if (!/\b(?:always|cancelled|success|failure)\(/.test(expression) && !success) return false;
   const source = expression.replace(/needs\.([\w-]+)/g, (_, name) => `needs[${JSON.stringify(name)}]`);
   return runInNewContext(source, {
-    needs, inputs: { profile }, github: { event_name: event }, always: () => true,
+    needs, inputs: { profile }, github: { event_name: event, ref_type: refType }, always: () => true,
     cancelled: () => cancelled, success: () => success, failure: () => !success,
   }, { timeout: 100 });
 }
@@ -72,20 +75,44 @@ for (const profile of ['daily', 'release']) {
   });
 }
 
-test('L3 starts only after all L1/L2 jobs succeed, including a one-PR merge group', () => {
-  assert.deepEqual(dependencies('real-merge'), ['policy', ...hermetic]);
+test('L3 starts once policy and L1 succeed and runs beside UT, ST and L2, including a one-PR merge group', () => {
+  assert.deepEqual(dependencies('real-merge'), ['policy', 'l1']);
   for (const requested of ['pr', 'merge', 'daily', 'release']) {
     const needs = results(requested, 'merge_group');
     assert.equal(runnable('real-merge', needs, { event: 'merge_group' }), true);
     assert.equal(runnable('real-scheduled', needs, { event: 'merge_group' }), false);
   }
-  for (const name of ['policy', ...hermetic]) {
+  // UT, ST and the L2 jobs may still be queued or running, or already failed.
+  for (const name of hermetic.filter(name => name !== 'l1')) {
+    for (const result of ['queued', 'in_progress', 'failure', 'skipped', 'cancelled']) {
+      const needs = results('merge'); needs[name].result = result;
+      assert.equal(runnable('real-merge', needs), true, `${name}: ${result}`);
+    }
+  }
+  for (const name of ['policy', 'l1']) {
     for (const result of ['queued', 'in_progress', 'failure', 'skipped', 'cancelled']) {
       const needs = results('merge'); needs[name].result = result;
       assert.equal(runnable('real-merge', needs), false, `${name}: ${result}`);
     }
   }
   assert.equal(runnable('real-merge', results('merge'), { cancelled: true }), false);
+  // Starting early does not weaken the gate: it still requires every layer and L3.
+  for (const name of ['policy', ...hermetic, 'real-merge']) assert.ok(required.includes(name), name);
+  for (const name of [...hermetic, 'real-merge']) {
+    assert.ok(gate('merge', { ...results('merge'), [name]: { result: 'failure' } }).length, name);
+  }
+});
+
+test('Desktop real smoke runs and reconciles only for L3 after the frozen plan', () => {
+  assert.deepEqual(dependencies('desktop-real'), ['real-plan']);
+  const needs = { 'real-plan': { result: 'success' } };
+  for (const profile of ['pr', 'merge', 'daily', 'release']) {
+    assert.equal(runnable('desktop-real', needs, { profile }), profile === 'merge');
+  }
+  assert.equal(runnable('desktop-real', needs, { profile: 'merge', event: 'pull_request' }), false);
+  assert.equal(runnable('desktop-real', { 'real-plan': { result: 'failure' } }, { profile: 'merge' }), false);
+  assert.match(jobs['desktop-real'], /run: node \.ci\/run-desktop-real-isolated\.mjs/);
+  assert.match(jobs['desktop-real'], /run: node \.ci\/desktop-report\.mjs \.ci-desktop-real real/);
 });
 
 test('both entry points reuse the same suite, profile, backend and inherited secrets', () => {
@@ -100,15 +127,36 @@ test('both entry points reuse the same suite, profile, backend and inherited sec
   assert.doesNotMatch(realWorkflow, /^  (push|schedule|workflow_dispatch|pull_request):/m);
 });
 
-test('real concurrency defaults to two and manual CI offers only 1, 2 or 4', () => {
-  const dispatch = workflow.split('  workflow_dispatch:\n')[1].split('  workflow_call:\n')[0];
-  assert.match(dispatch, /max-parallel:\n[^]*?type: choice\n\s+options: \['1', '2', '4'\]\n\s+default: '2'/);
+test('real concurrency defaults to two and manual CI and Release offer only 1, 2 or 4', () => {
+  const release = readWorkflow('release');
+  for (const text of [workflow, release]) {
+    const dispatch = text.split('  workflow_dispatch:\n')[1].split(/\n(?:  workflow_call:|permissions:)/)[0];
+    assert.match(dispatch, /max-parallel:\n[^]*?type: choice\n\s+options: \['1', '2', '4'\]\n\s+default: '2'/);
+  }
   for (const text of [workflow.split('  workflow_call:\n')[1].split('\njobs:\n')[0], realWorkflow]) {
     assert.match(text, /max-parallel:\n\s+description: .*\n\s+type: number\n\s+default: 2\n/);
   }
-  for (const name of ['nightly', 'release']) {
-    assert.doesNotMatch(readWorkflow(name), /max-parallel:/, `${name} keeps the reusable default`);
-  }
+  assert.doesNotMatch(readWorkflow('nightly'), /max-parallel:/, 'nightly keeps the reusable default');
+  assert.match(release, /max-parallel: \$\{\{ fromJSON\(inputs.max-parallel \|\| '2'\) \}\}/);
+});
+
+test('release profile has a separate concurrency group from branch CI', () => {
+  const group = workflow.match(/^  group: (.+)$/m)[1];
+  const cancel = workflow.match(/^  cancel-in-progress: (.+)$/m)[1];
+  const evaluate = (template, profile, event, name = 'CI', ref = 'refs/heads/main') => {
+    const context = {
+      inputs: { profile }, github: { workflow: name, event_name: event, ref },
+      format: (pattern, value) => pattern.replace('{0}', value),
+    };
+    return template.replace(/\$\{\{ (.*?) \}\}/g, (_, expression) => runInNewContext(expression, context, { timeout: 100 }));
+  };
+  const branch = evaluate(group, 'pr', 'workflow_dispatch');
+  assert.notEqual(evaluate(group, 'release', 'workflow_dispatch'), branch);
+  assert.notEqual(evaluate(group, 'release', 'workflow_dispatch', 'Release'), branch);
+  assert.notEqual(evaluate(group, 'release', 'workflow_dispatch', 'Release', 'refs/tags/v0.4.0'),
+    evaluate(group, 'release', 'push', 'Release', 'refs/tags/v0.4.0'));
+  assert.equal(evaluate(cancel, 'pr', 'workflow_dispatch'), 'true');
+  assert.equal(evaluate(cancel, 'release', 'workflow_dispatch'), 'false');
 });
 
 test('real plan rejects unsupported concurrency before any setup or worker runs', t => {
@@ -147,15 +195,13 @@ test('real workers require their own plan and respect cancellation', () => {
   }
 });
 
-test('only L3 downloads and reconciles mocked artifacts before freezing real cases', () => {
-  const steps = jobs['real-plan'].split(/\n      - /).filter(step => step.includes('.ci-mocked-'));
+test('real planning never waits for mocked artifacts; merge-gate reconciles them for L3', () => {
+  assert.doesNotMatch(jobs['real-plan'], /\.ci-mocked-|mocked-e2e-|mocked-report/);
+  const steps = jobs['merge-gate'].split(/\n      - /).filter(step => /name: mocked-e2e-plan|pattern: mocked-e2e-results-\*|run: node \.ci\/mocked-report\.mjs/.test(step));
   assert.equal(steps.length, 3, 'parent plan, worker artifacts and reconciliation');
-  for (const step of steps) {
-    for (const profile of ['merge', 'daily', 'release']) {
-      assert.equal(eligible(condition(step), {}, { profile }), profile === 'merge');
-    }
-    assert.equal(eligible(condition(step), {}, { profile: 'merge', success: false }), false);
-  }
+  assert.match(steps[2], /run: node \.ci\/mocked-report\.mjs \.ci-mocked-plan\/plan\.json \.ci-mocked-results/);
+  const needs = results('merge', 'merge_group');
+  for (const step of steps) assert.equal(eligible(condition(step), needs, { event: 'merge_group', profile: 'merge' }), true, step.split('\n')[0]);
 });
 
 test('PR events never enable real entry points or credentialed workers', () => {
@@ -196,5 +242,9 @@ test('accounting and the final gate reject failures and unexpected paid jobs', (
   }
   const publish = readWorkflow('release').split('  publish:\n')[1];
   assert.match(publish, /^    needs: \[version, gate\]/m);
-  assert.doesNotMatch(publish, /^    if:/m, 'publication still requires the called workflow to succeed');
+  const tagPush = { event: 'push', refType: 'tag' };
+  assert.equal(eligible(condition(publish), {}, tagPush), true);
+  assert.equal(eligible(condition(publish), {}, { ...tagPush, success: false }), false);
+  assert.equal(eligible(condition(publish), {}, { ...tagPush, event: 'workflow_dispatch' }), false);
+  assert.equal(eligible(condition(publish), {}, { ...tagPush, refType: 'branch' }), false);
 });

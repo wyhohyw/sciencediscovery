@@ -140,6 +140,18 @@ The most used startup options:
 The service listens on the loopback interface only. If you must expose it, configure a dedicated auth token first
 and keep the network trusted.
 
+## HUAWEI account sign-in
+
+Signing in with a HUAWEI ID is optional: a local access token or a custom model provider works without it. The
+default configuration points at the public account service. Distributables that CI builds — the Docker image, the
+binary release and the Windows/macOS installers — carry that value already, so installing one needs no extra setup.
+
+The account service source is not part of this repository, and the public deployment is the default. The address
+comes from two variables, both read from the root `.env`: `SCIENCE_AGENT_ACCOUNTS_URL` (checked by the local API at
+runtime) and `VITE_ACCOUNTS_API` (inlined into the web/desktop bundles at build time). Point both at another
+deployment to switch; leave `SCIENCE_AGENT_ACCOUNTS_URL` empty to disable sign-in; changing `VITE_ACCOUNTS_API` needs
+a rebuild, and Docker passes it as `docker compose build --build-arg VITE_ACCOUNTS_API=...`.
+
 ## Troubleshooting
 
 ### The installer asks for administrator rights

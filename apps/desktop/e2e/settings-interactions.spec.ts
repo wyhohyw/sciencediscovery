@@ -1,3 +1,19 @@
+/**
+ * E2E-META
+ * Purpose: Exercise the Desktop settings interactions journey against the deterministic API fixture.
+ * Steps:
+ *   1. Open the Desktop browser entry and drive the user-facing interaction.
+ *   2. Assert the resulting UI state and fixture-side request or persistence effect.
+ * Environment: Isolated Desktop Vite app with deterministic local API mocks.
+ * Type: mocked
+ * LLM: none; model behavior is deterministic fixture data.
+ * WebSearch: none
+ * PaperSources: none
+ * MCP: deterministic fixture responses only where the journey requires them.
+ * OtherExternal: none
+ * Credentials: none
+ * CostSideEffects: none
+ */
 // Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,8 +36,11 @@
  * a toggle that writes the wrong record, or a save that stays open after the
  * server refused it would all pass that static render and fail here.
  */
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test as base, type Locator, type Page } from "@playwright/test";
 
+import { createJourneyReporter, type JourneyReporter } from "../../../test/helpers/journey-report.ts";
+
+import { LOCALE_STORAGE_KEY } from "../src/state/storage.js";
 import {
   TOKEN,
   TOKEN_STORAGE_KEY,
@@ -30,6 +49,17 @@ import {
   type ModelRecord,
   type Mock,
 } from "./fixtures.js";
+
+const test = base.extend<{ journey: JourneyReporter }>({
+  journey: async ({ page }, use, info) => {
+    const reporter = createJourneyReporter(page, info);
+    try {
+      await use(reporter);
+    } finally {
+      await reporter.finalize();
+    }
+  },
+});
 
 const MODELS: ModelRecord[] = [
   { id: "model-1", model: "qwen-max", name: "Qwen Max", providerId: "provider-1" },
@@ -94,10 +124,10 @@ function skill(over: JsonRecord = {}): JsonRecord {
   };
 }
 
-async function openSettings(page: Page, group: string): Promise<Locator> {
+async function openSettings(page: Page, group: string, settingsLabel = "设置"): Promise<Locator> {
   await page.goto("/");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "设置" });
+  await page.getByRole("button", { name: settingsLabel, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: settingsLabel });
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: group, exact: true }).click();
   return dialog;
@@ -129,123 +159,347 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe("专家", () => {
-  const page = (over: JsonRecord = {}) => ({
-    connectors: [{ displayName: "PubMed", id: "connector-1" }],
-    skills: [skill()],
-    specialists: [specialist(over)],
-  });
+  const data = (over: JsonRecord = {}) => ({ connectors: [{ displayName: "PubMed", id: "connector-1", trustLevel: "bundled" }], skills: [skill()], specialists: [specialist(over)] });
+  const editor = (page: Page, name = "编辑专家") => page.getByRole("region", { name, exact: true });
+  const detail = (page: Page) => page.getByRole("region", { name: "专家详情", exact: true });
+  const openDetail = async (page: Page, name = "晶体专家") => {
+    await page.getByRole("button", { name: `查看专家「${name}」`, exact: true }).click();
+    await expect(detail(page)).toBeVisible();
+  };
 
-  test("a specialist's form writes its runtime and the capabilities picked in it", async ({ page: browser }) => {
-    const mock = await installMockApi(browser, page());
-    const dialog = await openSettings(browser, "专家");
-
-    // The page can edit an existing row; there is no 新增专家 since #584, so
-    // the form is reached through the card it belongs to.
-    const card = dialog.locator(".settings-card").filter({ hasText: "晶体专家" });
-    await card.getByRole("button", { name: "编辑" }).click();
-    const form = browser.getByRole("dialog", { name: "编辑专家" });
-    await expect(form).toBeVisible();
-    // A specialist with no explicit lists has been inheriting everything, which
-    // the form shows as 完全访问 rather than as two empty lists.
-    await expect(form.getByRole("radio", { name: /完全访问/u })).toBeChecked();
-
-    await form.getByLabel("描述（可选）").fill("看分子结构");
-    await form.getByLabel("运行时").selectOption("codex");
-    await form.locator(".settings-row", { hasText: "模型" }).locator("input").fill("gpt-5");
-
-    // The first capability picked is what turns 完全访问 into an explicit pair
-    // of lists; until then the record carries nothing.
-    await form.getByRole("button", { name: "添加技能" }).click();
-    const picker = browser.getByRole("dialog", { name: "添加技能和连接器" });
-    await picker.getByRole("checkbox", { name: /文献检索/u }).check();
-    await picker.getByRole("tab", { name: /连接器/u }).click();
-    await picker.getByRole("checkbox", { name: /PubMed/u }).check();
-    await picker.getByRole("button", { name: "添加", exact: true }).click();
-    await expect(picker).toBeHidden();
-    await expect(form.locator(".settings-ability-list")).toContainText("文献检索");
-
-    await form.getByRole("button", { name: "保存", exact: true }).click();
-
-    await expect(form).toBeHidden();
-    expect(writeCall(mock, "PUT", "/api/specialists/specialist-1")).toMatchObject({
-      connectorIds: ["connector-1"],
-      description: "看分子结构",
-      enabledSkillIds: ["skill-1"],
-      instructions: "先读结构，再回答。",
-      name: "晶体专家",
-      runtime: { kind: "codex", model: "gpt-5" },
+  test("create a specialist on a full page, discard a draft, then persist examples", async ({ page, journey }) => {
+    const mock = await installMockApi(page);
+    const settings = await openSettings(page, "专家");
+    const form = editor(page, "新增专家");
+    await journey.step("1. Discard a new full-page draft", "Cancel returns to the catalog without creating a record.", async () => {
+      await settings.getByRole("button", { name: "新增专家", exact: true }).click();
+      await form.getByLabel("专家名称", { exact: true }).fill("discard");
+      await form.getByRole("button", { name: "取消", exact: true }).click();
+      expect(writeCall(mock, "POST", "/api/specialists")).toBeUndefined();
+    });
+    await journey.step("2. Create with a prompt example", "The saved detail has the example and the catalog shows its new card.", async () => {
+      await settings.getByRole("button", { name: "新增专家", exact: true }).click();
+      await expect(form.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+      await form.getByLabel("专家名称", { exact: true }).fill("新建测试专家");
+      await form.getByLabel("描述", { exact: true }).fill("检查数据");
+      await form.getByLabel("指令", { exact: true }).fill("报告异常及证据。");
+      await expect(form.getByRole("radio", { name: /使用全部能力/u })).toBeChecked();
+      await form.getByRole("button", { name: /配置提问示例/u }).click();
+      await form.getByLabel("提问示例 1", { exact: true }).fill("检查这个数据集");
+      await form.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(detail(page)).toContainText("检查这个数据集");
+      // The mode is written explicitly, and an untouched runtime is omitted so
+      // the stored object keeps it.
+      const created = writeCall(mock, "POST", "/api/specialists");
+      expect(created).toMatchObject({ capabilityAccess: "all", name: "新建测试专家", promptExamples: ["检查这个数据集"], instructions: "报告异常及证据。", enabledSkillIds: [], connectorIds: [] });
+      expect(created && "runtime" in created).toBe(false);
+      await detail(page).getByRole("button", { name: "返回", exact: true }).click();
+      await expect(settings.locator(".specialist-card")).toHaveCount(1);
     });
   });
 
-  test("editing and deleting a specialist use the card's own actions", async ({ page: browser }) => {
-    const mock = await installMockApi(browser, page());
-    const dialog = await openSettings(browser, "专家");
-
-    const card = dialog.locator(".settings-card").filter({ hasText: "晶体专家" });
-    await card.getByRole("button", { name: "编辑" }).click();
-    const form = browser.getByRole("dialog", { name: "编辑专家" });
-    await form.getByLabel("名称").fill("晶体专家（改）");
-    await form.getByRole("button", { name: "保存", exact: true }).click();
-
-    await expect(dialog.locator(".settings-card").filter({ hasText: "晶体专家（改）" })).toBeVisible();
-    expect(writeCall(mock, "PUT", "/api/specialists/specialist-1")).toMatchObject({
-      name: "晶体专家（改）",
+  test("drawer cancellation preserves the draft and confirmation configures separate skills and MCP", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data());
+    await openSettings(page, "专家"); await openDetail(page);
+    await detail(page).getByRole("button", { name: "编辑", exact: true }).click();
+    const form = editor(page);
+    await journey.step("1. Cancel a capability selection", "Unconfirmed checkboxes do not change the editor.", async () => {
+      await form.getByRole("radio", { name: /指定可用能力/u }).click();
+      await form.getByRole("button", { name: /配置技能/u }).click();
+      const drawer = page.getByRole("dialog", { name: "配置技能", exact: true });
+      await expect(drawer.getByRole("tab")).toHaveText(["全部技能", "我的技能", "官方技能"]);
+      await drawer.getByRole("checkbox", { name: /文献检索/u }).check();
+      await drawer.getByRole("button", { name: "取消", exact: true }).click();
+      // Nothing was confirmed, so the editor still lists no skill. A specific
+      // selection with nothing listed stays saveable and is written as specific,
+      // so the empty state is explained instead of blocking 保存.
+      await expect(form.getByText(/未选择任何技能或 MCP 服务/u)).toBeVisible();
+      await form.getByRole("button", { name: /配置技能/u }).click();
+      await expect(drawer.getByRole("checkbox", { name: /文献检索/u })).not.toBeChecked();
+      await drawer.getByRole("checkbox", { name: /文献检索/u }).check();
+      await drawer.getByRole("button", { name: "确定", exact: true }).click();
     });
-
-    await dialog
-      .locator(".settings-card")
-      .filter({ hasText: "晶体专家（改）" })
-      .getByRole("button", { name: "删除" })
-      .click();
-    const confirm = browser.getByRole("dialog", { name: "删除专家「晶体专家（改）」？" });
-    await expect(confirm).toBeVisible();
-    // The settings overlay sits above the confirmation's backdrop, so the
-    // accept button is painted but not clickable. The case drives it by
-    // keyboard, which still exercises the same action; the layering defect is
-    // recorded in TEST-PLAN rather than hidden by a pointer workaround.
-    await confirm.getByRole("button", { name: "删除" }).press("Enter");
-
-    await expect(dialog.locator(".settings-card").filter({ hasText: "晶体专家（改）" })).toHaveCount(0);
-    expect(mock.calls.some((call) => call.method === "DELETE" && call.path === "/api/specialists/specialist-1")).toBe(
-      true,
-    );
+    await journey.step("2. Apply MCP and an external runtime", "Saved capabilities and runtime match the explicit draft.", async () => {
+      await form.getByRole("button", { name: /配置 MCP 服务/u }).click();
+      const drawer = page.getByRole("dialog", { name: "配置 MCP 服务", exact: true });
+      await expect(drawer.getByRole("tab")).toHaveText(["全部 MCP", "我的 MCP", "官方 MCP"]);
+      await drawer.getByRole("checkbox", { name: "PubMed", exact: true }).check();
+      await drawer.getByRole("button", { name: "确定", exact: true }).click();
+      await form.getByLabel("运行配置", { exact: true }).selectOption("codex");
+      await form.getByLabel("模型", { exact: true }).fill("test-model");
+      await form.getByRole("button", { name: "保存", exact: true }).click();
+      const saved = writeCall(mock, "PUT", "/api/specialists/specialist-1");
+      expect(saved).toMatchObject({ capabilityAccess: "specific", enabledSkillIds: ["skill-1"], connectorIds: ["connector-1"], runtime: { kind: "codex", model: "test-model" } });
+      await expect(detail(page)).toContainText("PubMed");
+    });
   });
 
-  test("a built-in specialist can only be switched off", async ({ page: browser }) => {
-    const mock = await installMockApi(browser, page({ builtIn: true, name: "内置专家" }));
-    const dialog = await openSettings(browser, "专家");
-
-    const card = dialog.locator(".settings-card").filter({ hasText: "内置专家" });
-    await expect(card.getByRole("button", { name: "删除" })).toHaveCount(0);
-    await expect(card.getByRole("button", { name: "编辑" })).toHaveCount(0);
-
-    await card.getByRole("switch", { name: "内置专家 · 已启用" }).click();
-    await expect(card.getByRole("switch", { name: "内置专家 · 已启用" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-    await expect(card).toContainText("已停用");
-    expect(writeCall(mock, "PUT", "/api/specialists/specialist-1")).toEqual({ enabled: false });
+  test("keeps an explicit specific selection with nothing listed", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data({ capabilityAccess: "specific" }));
+    await openSettings(page, "专家"); await openDetail(page);
+    await journey.step("1. Reopen a specific role that lists nothing", "The stored mode survives instead of collapsing to full access.", async () => {
+      await detail(page).getByRole("button", { name: "编辑", exact: true }).click();
+      const form = editor(page);
+      await expect(form.getByRole("radio", { name: /指定可用能力/u })).toBeChecked();
+      await expect(form.getByRole("radio", { name: /使用全部能力/u })).not.toBeChecked();
+      await form.getByLabel("描述", { exact: true }).fill("只使用自己的来源");
+      await form.getByRole("button", { name: "保存", exact: true }).click();
+      const saved = writeCall(mock, "PUT", "/api/specialists/specialist-1");
+      expect(saved).toMatchObject({ capabilityAccess: "specific", connectorIds: [], enabledSkillIds: [] });
+      expect(saved && "runtime" in saved).toBe(false);
+      await expect(detail(page)).toContainText("只使用自己的来源");
+      // The page the user lands on must read the saved mode too: the list and
+      // the detail used to infer "all capabilities" from the empty lists.
+      await expect(detail(page).getByText("不使用能力", { exact: true })).toBeVisible();
+      await expect(detail(page)).toContainText("未选择任何技能或 MCP 服务：该专家将不使用这些能力。");
+      await expect(detail(page)).not.toContainText("使用主智能体的全部技能和连接器");
+    });
   });
 
-  test("a rejected save keeps the form and names the reason", async ({ page: browser }) => {
-    await installMockApi(browser, {
-      ...page(),
-      fail: { message: "name already exists", method: "PUT", path: "/api/specialists/specialist-1" },
+  test("a refused save retains all fields and retry succeeds", async ({ page, journey }) => {
+    const options = { ...data(), fail: { message: "name already exists", method: "PUT", path: "/api/specialists/specialist-1", status: 400 } };
+    await installMockApi(page, options); await openSettings(page, "专家"); await openDetail(page);
+    await detail(page).getByRole("button", { name: "编辑", exact: true }).click();
+    const form = editor(page);
+    await journey.step("1. Observe a refused save", "The error stays beside an intact editable draft.", async () => {
+      await form.getByLabel("专家名称", { exact: true }).fill("重复的专家");
+      await form.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(form.getByRole("alert")).toContainText("name already exists");
+      await expect(form.getByLabel("专家名称", { exact: true })).toHaveValue("重复的专家");
     });
-    const dialog = await openSettings(browser, "专家");
+    await journey.step("2. Retry the same draft", "A successful retry opens the saved detail.", async () => {
+      options.fail.path = "/not-this-request";
+      await form.getByRole("button", { name: "点击重试", exact: true }).click();
+      await expect(detail(page)).toContainText("重复的专家");
+    });
+  });
 
-    await dialog.locator(".settings-card").filter({ hasText: "晶体专家" }).getByRole("button", { name: "编辑" }).click();
-    const form = browser.getByRole("dialog", { name: "编辑专家" });
-    await form.getByLabel("名称").fill("重复的专家");
-    await form.getByRole("button", { name: "保存", exact: true }).click();
+  test("custom cards use Try and Delete while editing is in details", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data()); const settings = await openSettings(page, "专家");
+    await journey.step("1. Edit from details", "Custom edits are available in the detail header.", async () => {
+      await openDetail(page); await detail(page).getByRole("button", { name: "编辑", exact: true }).click();
+      const form = editor(page); await form.getByLabel("专家名称", { exact: true }).fill("晶体专家改");
+      await form.getByRole("button", { name: "保存", exact: true }).click();
+      // A legacy record stores no mode: the form writes the one it resolved,
+      // and a name-only edit does not rewrite the untouched runtime.
+      const renamed = writeCall(mock, "PUT", "/api/specialists/specialist-1");
+      expect(renamed).toMatchObject({ capabilityAccess: "all", name: "晶体专家改" });
+      expect(renamed && "runtime" in renamed).toBe(false);
+      await detail(page).getByRole("button", { name: "「晶体专家改」的操作", exact: true }).click();
+      await detail(page).getByRole("menuitem", { name: "删除", exact: true }).click();
+      const confirm = page.getByRole("dialog", { name: "删除专家「晶体专家改」？", exact: true });
+      await expect(confirm).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(confirm).toBeHidden();
+      await expect(detail(page)).toBeVisible();
+      await detail(page).getByRole("button", { name: "返回", exact: true }).click();
+    });
+    await journey.step("2. Cancel then confirm pointer deletion", "Cancel preserves the card; confirmed deletion removes it.", async () => {
+      const card = settings.locator(".specialist-card").filter({ hasText: "晶体专家改" });
+      const menu = card.getByRole("button", { name: "「晶体专家改」的操作", exact: true });
+      await menu.click(); await expect(card.getByRole("menuitem")).toHaveText(["去试试", "删除"]);
+      await card.getByRole("menuitem", { name: "删除", exact: true }).click();
+      let confirm = page.getByRole("dialog", { name: "删除专家「晶体专家改」？", exact: true });
+      await confirm.getByRole("button", { name: "取消", exact: true }).last().click();
+      await expect(card).toBeVisible(); await menu.click(); await card.getByRole("menuitem", { name: "删除", exact: true }).click();
+      confirm = page.getByRole("dialog", { name: "删除专家「晶体专家改」？", exact: true });
+      await confirm.getByRole("button", { name: "删除", exact: true }).click();
+      await expect(card).toHaveCount(0);
+      expect(mock.calls.some(c => c.method === "DELETE" && c.path === "/api/specialists/specialist-1")).toBe(true);
+    });
+  });
 
-    // The reason belongs to the form that was refused, and the form stays open
-    // with the name still in it rather than sending the reader back to the list.
-    await expect(form.locator(".row-note.is-error")).toHaveText("name already exists");
-    await expect(form.getByLabel("名称")).toHaveValue("重复的专家");
+  test("built-in details are read-only and disabling prevents Try", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data({ builtIn: true, name: "内置专家" }));
+    const settings = await openSettings(page, "专家");
+    await journey.step("1. Inspect a read-only built-in", "No edit or delete is offered.", async () => {
+      await openDetail(page, "内置专家");
+      await expect(detail(page).getByRole("button", { name: "编辑", exact: true })).toHaveCount(0);
+      await detail(page).getByRole("button", { name: "「内置专家」的操作", exact: true }).click();
+      await expect(detail(page).getByRole("menuitem")).toHaveText(["去试试"]);
+      await page.keyboard.press("Escape");
+      await expect(detail(page)).toBeVisible();
+      await expect(detail(page).getByRole("menu")).toHaveCount(0);
+      await detail(page).getByRole("button", { name: "返回", exact: true }).click();
+    });
+    await journey.step("2. Disable and inspect actions", "The saved switch is off, Try is disabled, Delete is absent.", async () => {
+      const card = settings.locator(".specialist-card").filter({ hasText: "内置专家" });
+      await card.getByRole("switch").click(); await expect(card.getByRole("switch")).toHaveAttribute("aria-checked", "false");
+      await card.getByRole("button", { name: "「内置专家」的操作", exact: true }).click();
+      await expect(card.getByRole("menuitem", { name: "去试试", exact: true })).toBeDisabled();
+      await expect(card.getByRole("menuitem", { name: "删除", exact: true })).toHaveCount(0);
+      expect(writeCall(mock, "PUT", "/api/specialists/specialist-1")).toEqual({ enabled: false });
+    });
+  });
+
+  test("a partial bulk failure reloads the rows already saved", async ({ page, journey }) => {
+    await installMockApi(page, { ...data(), specialists: [specialist({ id: "custom-a", name: "先保存的专家" }), specialist({ id: "custom-b", name: "失败的专家" })], fail: { message: "Bulk save refused", method: "PUT", path: "/api/specialists/custom-b", status: 500 } });
+    const settings = await openSettings(page, "专家");
+    await journey.step("1. Bulk disable with a partial failure", "Saved cards refresh even though the later write failed.", async () => {
+      await settings.getByRole("button", { name: "一键关闭", exact: true }).click();
+      await expect(settings.getByRole("alert")).toContainText("Bulk save refused");
+      await expect(settings.locator(".specialist-card").filter({ hasText: "先保存的专家" }).getByRole("switch")).toHaveAttribute("aria-checked", "false");
+      await expect(settings.locator(".specialist-card").filter({ hasText: "失败的专家" }).getByRole("switch")).toHaveAttribute("aria-checked", "true");
+    });
+  });
+
+  test("catalog source tabs and search filter the cards", async ({ page, journey }) => {
+    await installMockApi(page, { ...data(), specialists: [specialist(), specialist({ id: "builtin", name: "内置图表专家", builtIn: true })] });
+    const settings = await openSettings(page, "专家");
+    await journey.step("1. Filter by source and text", "Counts describe the catalog and matching cards remain reachable.", async () => {
+      await expect(settings.locator(".specialist-card")).toHaveCount(2);
+      await settings.getByRole("tab", { name: /我的专家/u }).click(); await expect(settings.locator(".specialist-card")).toHaveCount(1);
+      await settings.getByRole("tab", { name: /官方专家/u }).click(); await expect(settings.locator(".specialist-card")).toContainText("内置图表专家");
+      await settings.getByRole("tab", { name: /全部专家/u }).click();
+      await settings.getByRole("searchbox", { name: "搜索", exact: true }).fill("图表"); await expect(settings.locator(".specialist-card")).toHaveCount(1);
+      await settings.getByRole("searchbox", { name: "搜索", exact: true }).fill("missing-no-match"); await expect(settings.locator(".specialist-card")).toHaveCount(0);
+    });
+  });
+
+  test("a prompt example opens a new bound session without submitting a Run", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data({ promptExamples: ["复核这个数据集"] }));
+    await openSettings(page, "专家"); await openDetail(page);
+    await journey.step("1. Try a prompt example", "The composer is prefilled in a new session with the actual binding and no Run.", async () => {
+      await detail(page).getByRole("button", { name: /复核这个数据集/u }).click();
+      await expect(page.getByRole("dialog", { name: "设置", exact: true })).toBeHidden();
+      await expect(page.locator("#composer-textarea")).toHaveValue("复核这个数据集");
+      expect(mock.state.sessions.some(s => (s as JsonRecord).specialistId === "specialist-1")).toBe(true);
+      expect(mock.calls.some(c => c.method === "POST" && /\/runs$/u.test(c.path))).toBe(false);
+    });
+  });
+
+  test("Try reports a concurrent disable rejected by the API", async ({ page, journey }) => {
+    const mock = await installMockApi(page, data());
+    let attempted = false;
+    await page.route("**/api/projects/*/sessions", async route => {
+      if (route.request().method() !== "POST") return route.fallback();
+      attempted = true;
+      await route.fulfill({ status: 409, json: { error: "Specialist is disabled", code: "SPECIALIST_DISABLED" } });
+    });
+    const settings = await openSettings(page, "专家"); await openDetail(page);
+    await journey.step("1. Refuse a trial for a disabled Specialist", "The server rejects creation and settings show a localized error.", async () => {
+      await detail(page).getByRole("button", { name: "去试试", exact: true }).click();
+      await expect(settings.getByRole("alert")).toHaveText(/请先启用该专家/u);
+      expect(attempted).toBe(true);
+      expect(mock.state.sessions.some(s => (s as JsonRecord).specialistId === "specialist-1")).toBe(false);
+      await expect(settings).toBeVisible();
+      expect(mock.calls.some(c => c.method === "POST" && /\/runs$/u.test(c.path))).toBe(false);
+    });
   });
 });
+
+
+test("Skills toolbar stays right-aligned before load and after a load error", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await installMockApi(page, { skills: [skill()] });
+  let respond!: () => void;
+  const pending = new Promise<void>(resolve => { respond = resolve; });
+  let failCatalog = true;
+  await page.route("**/api/skills", async route => {
+    if (!failCatalog) return route.fallback();
+    await pending;
+    await route.fulfill({ status: 500, json: { error: "Skills catalog could not load" } });
+  });
+  const dialog = await openSettings(page, "技能");
+  const toolbar = dialog.locator(".settings-catalog-toolbar");
+  const tabs = toolbar.getByRole("tablist");
+  const addInset = () => toolbar.evaluate(element =>
+    element.getBoundingClientRect().right
+    - element.querySelector(".pill-button")!.getBoundingClientRect().right);
+
+  try {
+    await expect(tabs).toHaveCount(0);
+    expect(Math.abs(await addInset()), "loading").toBeLessThanOrEqual(1);
+  } finally {
+    respond();
+  }
+
+  await expect(dialog.getByText("Skills catalog could not load", { exact: true })).toBeVisible();
+  await expect(tabs).toHaveCount(0);
+  expect(Math.abs(await addInset()), "load error").toBeLessThanOrEqual(1);
+  failCatalog = false;
+  await dialog.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(tabs).toBeVisible();
+  expect(Math.abs(await addInset()), "after retry").toBeLessThanOrEqual(1);
+});
+
+for (const locale of [
+  { id: "zh-CN", settings: "设置", skills: "技能", specialists: "专家", mcp: "MCP 服务器", bulkScope: "批量操作仅影响当前显示的自定义服务", clear: "清空搜索" },
+  { id: "en", settings: "Settings", skills: "Skills", specialists: "Specialists", mcp: "MCP servers", bulkScope: "Bulk actions affect only the custom servers shown", clear: "Clear search" },
+] as const) {
+  test(`catalog toolbars keep search and add together at narrow widths (${locale.id})`, async ({ page }) => {
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, locale.id]);
+    await installMockApi(page, {
+      specialists: [specialist()],
+      skills: [skill()],
+      mcpSources: [{ manifest: { id: "built-in-search", displayName: "Built-in search", description: "Search", tools: {} }, status: { status: "ready" } }],
+    });
+
+    await page.setViewportSize({ width: 1600, height: 900 });
+    const dialog = await openSettings(page, locale.skills, locale.settings);
+    for (const group of [locale.skills, locale.specialists, locale.mcp]) {
+      await dialog.getByRole("button", { name: group, exact: true }).click();
+      const toolbar = dialog.locator(".settings-catalog-toolbar");
+      await expect(toolbar).toBeVisible();
+
+      for (const width of [1600, 1100, 960, 650, 520]) {
+        await page.setViewportSize({ width, height: 900 });
+        const layout = await toolbar.evaluate(element => {
+          const tabs = element.querySelector("[role=tablist]")!.getBoundingClientRect();
+          const actions = element.querySelector(".settings-catalog-actions")!;
+          const bulk = actions.querySelector(".settings-bulk")!.getBoundingClientRect();
+          const search = actions.querySelector(".settings-catalog-search")!.getBoundingClientRect();
+          const add = actions.querySelector(".pill-button")!.getBoundingClientRect();
+          const bounds = element.getBoundingClientRect();
+          const container = element.closest<HTMLElement>(".settings-group-detail.is-skill-list, .specialist-page, .mcp-settings")!;
+          const containerStyle = getComputedStyle(container);
+          const containerWidth = container.clientWidth - parseFloat(containerStyle.paddingLeft) - parseFloat(containerStyle.paddingRight);
+          const centerY = (rect: DOMRect) => rect.y + rect.height / 2;
+          return {
+            containerWidth,
+            tabsToActions: actions.getBoundingClientRect().top - tabs.bottom,
+            tabsCenter: centerY(tabs),
+            bulkCenter: centerY(bulk),
+            bulkBottom: bulk.bottom,
+            searchTop: search.top,
+            searchCenter: centerY(search),
+            addCenter: centerY(add),
+            addInset: bounds.right - add.right,
+            overflow: element.scrollWidth - element.clientWidth,
+          };
+        });
+        const at = `${locale.id} / ${group} / ${width}`;
+        expect(Math.abs(layout.searchCenter - layout.addCenter), at).toBeLessThanOrEqual(1);
+        expect(Math.abs(layout.addInset), at).toBeLessThanOrEqual(1);
+        expect(layout.overflow, at).toBeLessThanOrEqual(1);
+        if (width === 1600) expect(Math.abs(layout.tabsCenter - layout.searchCenter), at).toBeLessThanOrEqual(1);
+        if (layout.containerWidth <= 900) expect(layout.tabsToActions, at).toBeGreaterThanOrEqual(0);
+        if (width === 520) expect(layout.containerWidth, at).toBeLessThanOrEqual(520);
+        if (layout.containerWidth <= 520) {
+          expect(layout.bulkBottom, at).toBeLessThanOrEqual(layout.searchTop);
+        } else {
+          expect(Math.abs(layout.bulkCenter - layout.searchCenter), at).toBeLessThanOrEqual(1);
+        }
+      }
+
+      const search = toolbar.getByRole("searchbox");
+      await search.fill("no matching entries");
+      await toolbar.getByRole("button", { name: locale.clear, exact: true }).click();
+      await expect(search).toHaveValue("");
+      await expect(search).toBeFocused();
+
+      const bulk = toolbar.locator(".settings-bulk");
+      await expect(bulk).toBeVisible();
+      if (group === locale.mcp) {
+        const buttons = bulk.getByRole("button");
+        await expect(buttons).toHaveCount(2);
+        await expect(buttons.nth(0)).toBeDisabled();
+        await expect(buttons.nth(1)).toBeDisabled();
+        await expect(dialog.getByText(locale.bulkScope, { exact: false })).toBeVisible();
+      }
+    }
+  });
+}
 
 test.describe("MCP 服务器", () => {
   const sources: JsonRecord[] = [
@@ -260,20 +514,95 @@ test.describe("MCP 服务器", () => {
     },
   ];
 
+  /**
+   * E2E-META
+   * Purpose: Create a custom MCP server from an empty desktop settings list.
+   * Steps:
+   *   1. Open the form, inspect the defaults, and cancel a draft.
+   *   2. Reopen the form and save a local server, retrying after a failed write.
+   *   3. Test the saved server and verify it was not selected for sessions.
+   * Environment: Desktop browser with the local mocked control plane.
+   * Type: mocked
+   * LLM: none
+   * WebSearch: none
+   * PaperSources: none
+   * MCP: mocked settings and connection test only
+   * OtherExternal: none
+   * Credentials: local fixture token only
+   * CostSideEffects: in-memory browser fixture only
+   */
+  test("creates and tests a custom server from an empty list", async ({ page, journey }) => {
+    const mock = await installMockApi(page);
+    journey.scenario({ goal: "Add a custom MCP server in desktop settings", preconditions: ["Empty MCP list"] });
+    const settings = await openSettings(page, "MCP 服务器");
+    const create = settings.getByRole("button", { name: "新增 MCP 服务器", exact: true });
+    const form = page.getByRole("dialog", { name: "新增 MCP 服务器" });
+    const name = form.getByRole("textbox", { name: "名称", exact: true });
+    const transport = form.getByLabel("传输方式");
+    const save = form.getByRole("button", { name: "确认添加", exact: true });
+
+    await journey.step("Open and discard a new MCP configuration", "The empty list offers a blank form with the documented defaults.", async () => {
+      await expect(settings.getByText("暂无可用的内置或自定义 MCP 来源。")).toBeVisible();
+      await create.click();
+      await settings.getByRole("menuitem", { name: "手动填写", exact: true }).click();
+      await expect(form.getByRole("switch", { name: "启用服务" })).not.toBeChecked();
+      await expect(form.getByRole("spinbutton", { name: "超时（秒）" })).toHaveValue("60");
+      await expect(transport).toHaveValue("http");
+      await name.fill("Discarded server");
+      await form.getByRole("button", { name: "取消", exact: true }).click();
+      await expect(form).toBeHidden();
+    });
+
+    await journey.step("Create a local MCP server after a refused save", "The draft survives the error, and a retry creates exactly one server.", async () => {
+      await create.click();
+      await settings.getByRole("menuitem", { name: "手动填写", exact: true }).click();
+      await expect(name).toHaveValue("");
+      await name.fill("Local Echo");
+      await transport.selectOption("stdio");
+      await form.getByRole("textbox", { name: "命令", exact: true }).fill("node");
+      const args = form.getByRole("textbox", { name: "参数", exact: true });
+      const scriptPath = "/srv/my MCP server/echo.mjs";
+      await args.fill(`${scriptPath}\n--quiet`);
+      await page.route("**/api/mcp/servers", async (route) => {
+        await route.fulfill({ status: 503, json: { error: "保存服务暂不可用" } });
+      }, { times: 1 });
+      await save.click();
+      await expect(form.getByRole("alert")).toContainText("保存服务暂不可用");
+      await expect(name).toHaveValue("Local Echo");
+      await expect(args).toHaveValue(`${scriptPath}\n--quiet`);
+      await save.click();
+      await expect(form).toBeHidden();
+      await expect(settings.locator(".settings-card").filter({ hasText: "Local Echo" })).toBeVisible();
+      expect(mock.state.mcpServers).toHaveLength(1);
+      expect(writeCall(mock, "POST", "/api/mcp/servers")).toMatchObject({
+        args: [scriptPath, "--quiet"], command: "node", enabled: false,
+        name: "Local Echo", timeoutSeconds: 60, transport: "stdio",
+      });
+    });
+
+    await journey.step("Test the saved connection", "The server can be tested without changing which sources sessions use by default.", async () => {
+      const card = settings.locator(".settings-card").filter({ hasText: "Local Echo" });
+      await card.getByRole("button", { name: "测试", exact: true }).click();
+      await expect(page.locator(".toast-info").filter({ hasText: "连接测试成功" })).toBeVisible();
+      await expect(card.getByRole("switch", { name: "Local Echo · 启用服务" })).not.toBeChecked();
+      expect(mock.state.mcpServers[0]?.enabled).toBe(false);
+    });
+  });
+
   test("a custom server is written whole, with its env and transport", async ({ page }) => {
     const mock = await installMockApi(page, { mcpServers: [mcpServer()], mcpSources: sources });
     const dialog = await openSettings(page, "MCP 服务器");
 
     // Custom and built-in servers share one page: the ones the user added are
     // listed first, and the product's own follow with a switch instead of
-    // edit/delete, because they have no record of their own. There is no
-    // 新增服务器 since #584 — the form below is the one an existing row opens.
+    // edit/delete, because they have no record of their own.
     await expect(dialog.locator(".settings-card").filter({ hasText: "内置检索" })).toBeVisible();
 
     const card = dialog.locator(".settings-card").filter({ hasText: "检索服务" });
-    await card.getByRole("button", { name: "编辑" }).click();
+    await card.getByRole("button", { name: "检索服务的更多操作" }).click();
+    await card.getByRole("menuitem", { name: "编辑", exact: true }).click();
     const form = page.getByRole("dialog", { name: "编辑服务器" });
-    await form.locator(".settings-row", { hasText: "说明" }).locator("input").fill("跑在本地");
+    await form.getByLabel("说明", { exact: true }).fill("跑在本地");
     await form.getByLabel("传输方式").selectOption("stdio");
     await form.locator(".settings-row", { hasText: "命令" }).locator("input").fill("node");
     await form.getByRole("button", { name: "新增一项" }).click();
@@ -305,25 +634,24 @@ test.describe("MCP 服务器", () => {
     const card = dialog.locator(".settings-card").filter({ hasText: "检索服务" });
 
     await card.getByRole("button", { name: "测试" }).click();
-    // The toast prints the status the service reported; `ready` is its own
-    // spelling, not the card's translated 已连接.
-    await expect(page.locator(".toast")).toContainText("测试结果：ready");
+    await expect(page.locator(".toast-info").filter({ hasText: "连接测试成功" })).toBeVisible();
     expect(mock.calls.some((call) => call.method === "POST" && call.path === "/api/mcp/servers/mcp-1/test")).toBe(
       true,
     );
 
-    const selection = card.getByRole("switch", { name: "检索服务 · 默认使用" });
-    await expect(selection).toHaveAttribute("aria-checked", "false");
+    const selection = card.getByRole("switch", { name: "检索服务 · 启用服务" });
+    await expect(selection).toHaveAttribute("aria-checked", "true");
     for (const enabled of [false, true]) {
-      await card.getByRole("button", { name: "编辑" }).click();
+      await card.getByRole("button", { name: "检索服务的更多操作" }).click();
+    await card.getByRole("menuitem", { name: "编辑", exact: true }).click();
       const form = page.getByRole("dialog", { name: "编辑服务器" });
-      await form.getByRole("checkbox", { name: "启用服务", exact: true }).setChecked(enabled);
+      await form.getByRole("switch", { name: "启用服务", exact: true }).setChecked(enabled);
       await form.getByRole("button", { name: "保存", exact: true }).click();
       await expect(form).toBeHidden();
-      await expect(card.getByRole("button", { name: "编辑" })).toBeEnabled();
+      await expect(card.getByRole("button", { name: "检索服务的更多操作" })).toBeEnabled();
       expect(lastWriteCall(mock, "PUT", "/api/mcp/servers/mcp-1")).toMatchObject({ enabled });
       expect(mock.state.mcpServers[0]?.enabled).toBe(enabled);
-      await expect(selection).toHaveAttribute("aria-checked", "false");
+      await expect(selection).toHaveAttribute("aria-checked", String(enabled));
     }
     expect(mock.calls.filter((call) => call.method === "PUT" && call.path === "/api/settings")).toHaveLength(0);
   });
@@ -337,10 +665,13 @@ test.describe("MCP 服务器", () => {
     });
     let dialog = await openSettings(page, "MCP 服务器");
     const builtin = () => dialog.getByRole("switch", { name: "内置检索 · 默认使用" });
-    const custom = () => dialog.getByRole("switch", { name: "检索服务 · 默认使用" });
+    const details = page.getByRole("dialog", { name: "服务器详情", exact: true });
+    const custom = () => details.getByRole("switch", { name: "默认使用", exact: true });
+    const openCustom = async () => { await dialog.getByRole("button", { name: "查看检索服务详情", exact: true }).click(); };
     await expect(builtin()).toHaveAttribute("aria-checked", "false");
     await builtin().click();
     await expect(builtin()).toHaveAttribute("aria-checked", "true");
+    await openCustom();
     await custom().click();
     await expect(custom()).toHaveAttribute("aria-checked", "true");
     expect(lastWriteCall(mock, "PUT", "/api/settings")).toMatchObject({
@@ -349,47 +680,44 @@ test.describe("MCP 服务器", () => {
     expect(mock.state.mcpServers[0]?.enabled).toBe(false);
     expect(mock.calls.some((call) => call.method === "PUT" && call.path.startsWith("/api/mcp/servers/"))).toBe(false);
 
+    await page.keyboard.press("Escape");
     // A fresh page reads the stored selection, including a source whose
     // permission still prohibits calls. Selection never grants permission.
     dialog = await openSettings(page, "MCP 服务器");
     await expect(builtin()).toHaveAttribute("aria-checked", "true");
+    await openCustom();
     await expect(custom()).toHaveAttribute("aria-checked", "true");
+    await page.keyboard.press("Escape");
     await builtin().click();
     await expect(builtin()).toHaveAttribute("aria-checked", "false");
+    await openCustom();
     await custom().click();
     await expect(custom()).toHaveAttribute("aria-checked", "false");
+    await page.keyboard.press("Escape");
     dialog = await openSettings(page, "MCP 服务器");
     await expect(builtin()).toHaveAttribute("aria-checked", "false");
+    await openCustom();
     await expect(custom()).toHaveAttribute("aria-checked", "false");
     expect(mock.state.overrides.enabledConnectorIds).toEqual(["web"]);
     expect(mock.state.overrides.plugins).toEqual(plugins);
   });
 
-  test("select all and clear selection preserve unlisted sources and unrelated overrides", async ({ page }) => {
+  test("bulk enablement preserves unlisted defaults and unrelated overrides", async ({ page }) => {
     const plugins = { "connector.builtin-search": { enabled: false } };
-    const mock = await installMockApi(page, {
-      mcpServers: [mcpServer()], mcpSources: sources,
-      overrides: { enabledConnectorIds: ["unlisted"], plugins },
-    });
+    const mock = await installMockApi(page, { mcpServers: [mcpServer({ enabled: false })], mcpSources: sources,
+      overrides: { enabledConnectorIds: ["unlisted"], plugins } });
     const dialog = await openSettings(page, "MCP 服务器");
-    const builtin = dialog.getByRole("switch", { name: "内置检索 · 默认使用" });
-    const custom = dialog.getByRole("switch", { name: "检索服务 · 默认使用" });
-    await dialog.getByRole("button", { name: "全部选用", exact: true }).click();
-    await expect(builtin).toHaveAttribute("aria-checked", "true");
-    await expect(custom).toHaveAttribute("aria-checked", "true");
-    expect(lastWriteCall(mock, "PUT", "/api/settings")).toMatchObject({
-      enabledConnectorIds: ["unlisted", "builtin-search", "mcp-1"], plugins,
-    });
-    await dialog.getByRole("button", { name: "取消全选", exact: true }).click();
-    await expect(builtin).toHaveAttribute("aria-checked", "false");
-    await expect(custom).toHaveAttribute("aria-checked", "false");
-    expect(lastWriteCall(mock, "PUT", "/api/settings")).toMatchObject({
-      enabledConnectorIds: ["unlisted"], plugins,
-    });
-    expect(mock.state.mcpServers[0]?.enabled).toBe(true);
+    const custom = dialog.getByRole("switch", { name: "检索服务 · 启用服务" });
+    await dialog.getByRole("button", { name: "一键启用", exact: false }).click();
+    await expect(custom).toBeChecked();
+    await dialog.getByRole("button", { name: "一键关闭", exact: false }).click();
+    await expect(custom).not.toBeChecked();
+    expect(mock.state.overrides).toMatchObject({ enabledConnectorIds: ["unlisted"], plugins });
+    expect(mock.calls.filter((call) => call.method === "PUT" && call.path === "/api/settings")).toHaveLength(0);
+    expect(mock.state.mcpServers[0]?.enabled).toBe(false);
   });
 
-  test("a rejected default selection keeps the saved value and allows retry", async ({ page }) => {
+  test("a rejected default selection keeps the saved value and allows retry", { tag: "@ui-st" }, async ({ page }) => {
     const options = {
       mcpSources: sources,
       fail: { message: "selection save refused", method: "PUT", path: "/api/settings" },
@@ -426,7 +754,9 @@ test.describe("MCP 服务器", () => {
     const mock = await installMockApi(page, { mcpServers: [mcpServer()], mcpSources: sources });
     const dialog = await openSettings(page, "MCP 服务器");
 
-    await dialog.locator(".settings-card").filter({ hasText: "检索服务" }).getByRole("button", { name: "编辑" }).click();
+    const card = dialog.locator(".mcp-server-card").filter({ hasText: "检索服务" });
+    await card.getByRole("button", { name: "检索服务的更多操作" }).click();
+    await card.getByRole("menuitem", { name: "编辑", exact: true }).click();
     const form = page.getByRole("dialog", { name: "编辑服务器" });
     await form.getByLabel("传输方式").selectOption("stdio");
     await form.getByRole("button", { name: "新增一项" }).click();
@@ -446,7 +776,8 @@ test.describe("MCP 服务器", () => {
     const dialog = await openSettings(page, "MCP 服务器");
     const card = dialog.locator(".settings-card").filter({ hasText: "检索服务" });
 
-    await card.getByRole("button", { name: "删除" }).click();
+    await card.getByRole("button", { name: "检索服务的更多操作" }).click();
+    await card.getByRole("menuitem", { name: "删除", exact: true }).click();
     const confirm = page.getByRole("dialog", { name: "删除服务器「检索服务」？" });
     // See the note on the 专家 delete case: the settings overlay covers the
     // confirmation's backdrop, so the button is activated by keyboard.
@@ -458,9 +789,20 @@ test.describe("MCP 服务器", () => {
 });
 
 test.describe("超时", () => {
-  test("a value is written in milliseconds when its field is left, and zero means unlimited", async ({ page }) => {
-    const mock = await installMockApi(page, { models: MODELS });
+  async function openTimeouts(page: Page, over: JsonRecord = {}) {
+    const mock = await installMockApi(page, { models: MODELS, ...over });
     const dialog = await openSettings(page, "超时");
+    return { dialog, mock };
+  }
+
+  const ORDER_NOTE = "单轮超时不能短于网关空闲超时";
+
+  test("states the ordering rule and writes a value in milliseconds when its field is left", async ({ page }) => {
+    const { dialog, mock } = await openTimeouts(page);
+
+    // The rule the service enforces is on the field the reader edits, so a
+    // refused pair is not the first time they hear about it.
+    await expect(dialog.getByText(/两者都设置时，单轮时限不短于网关空闲时限/u)).toBeVisible();
 
     const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
     await expect(idle).toHaveValue("240");
@@ -474,36 +816,190 @@ test.describe("超时", () => {
       .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
       .toMatchObject({ gatewayIdleTimeoutMs: 90_000 });
 
-    // The switch is not a draft at all: it writes on the press.
+    // The switch is not a draft at all: it writes on the press, and the value
+    // it restores is one the pair still accepts — the idle limit here, not a
+    // fixed 60 s the service would refuse against it.
     const unlimited = dialog.getByRole("switch", { name: "单轮超时 · 不限" });
     await expect(unlimited).toHaveAttribute("aria-checked", "true");
     await unlimited.click();
-    await expect(dialog.getByRole("spinbutton", { name: "单轮超时" })).toHaveValue("60");
+    const turn = dialog.getByRole("spinbutton", { name: "单轮超时" });
+    await expect(turn).toHaveValue("90");
     await expect
       .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
-      .toMatchObject({ gatewayIdleTimeoutMs: 90_000, gatewayTurnTimeoutMs: 60_000 });
+      .toMatchObject({ gatewayIdleTimeoutMs: 90_000, gatewayTurnTimeoutMs: 90_000 });
+    await expect(turn).not.toHaveAttribute("aria-invalid", "true");
+    await expect(dialog.locator(".row-note.is-error")).toHaveCount(0);
   });
 
-  test("a refused write says why and puts the field back", async ({ page }) => {
-    await installMockApi(page, {
-      fail: { message: "quota exceeded", method: "PUT", path: "/api/timeout-settings" },
-      models: MODELS,
-    });
+  test("a sub-second timeout can be typed through its leading zero", async ({ page }) => {
+    const mock = await installMockApi(page, { models: MODELS });
     const dialog = await openSettings(page, "超时");
+    const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
+
+    // "0" is the first key of "0.5". Turned into a draft it means 不限, which
+    // disabled the field and swallowed the rest of the number.
+    await idle.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("0");
+    await expect(idle).toBeEnabled();
+    await expect(idle).toHaveValue("0");
+    expect(writeCall(mock, "PUT", "/api/timeout-settings")).toBeUndefined();
+
+    await page.keyboard.type(".5");
+    await expect(idle).toHaveValue("0.5");
+    await idle.blur();
+    await expect
+      .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
+      .toMatchObject({ gatewayIdleTimeoutMs: 500 });
+    await expect(idle).toHaveValue("0.5");
+
+    // A zero typed on its own is refused: 不限 belongs to the switch, so the
+    // field keeps what was typed and the saved value does not change.
+    await idle.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("0");
+    await idle.blur();
+    await expect(idle).toBeEnabled();
+    await expect(dialog.locator(".row-note.is-error")).toHaveText("请输入有效的数值。");
+    await expect
+      .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
+      .toMatchObject({ gatewayIdleTimeoutMs: 500 });
+  });
+
+  test("refuses a turn limit below the idle limit at the field, without a write", async ({ page }) => {
+    const { dialog, mock } = await openTimeouts(page, {
+      timeouts: { gatewayIdleTimeoutMs: 240_000, gatewayTurnTimeoutMs: 60_000 },
+    });
+
+    const turn = dialog.getByRole("spinbutton", { name: "单轮超时" });
+    await expect(turn).toHaveValue("60");
+    await turn.fill("30");
+    await turn.blur();
+
+    // The page refuses the pair itself: the draft stays where the reader can
+    // correct it, the field says why, and nothing is put on the wire.
+    await expect(turn).toHaveValue("30");
+    await expect(turn).toHaveAttribute("aria-invalid", "true");
+    await expect(dialog.locator(".row-note.is-error")).toContainText(ORDER_NOTE);
+    expect(mock.calls.some((call) => call.method === "PUT" && call.path === "/api/timeout-settings")).toBe(false);
+
+    // Correcting the draft writes the pair and clears the mark.
+    await turn.fill("240");
+    await turn.blur();
+    await expect
+      .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
+      .toMatchObject({ gatewayIdleTimeoutMs: 240_000, gatewayTurnTimeoutMs: 240_000 });
+    await expect(turn).not.toHaveAttribute("aria-invalid", "true");
+    await expect(dialog.locator(".row-note.is-error")).toHaveCount(0);
+  });
+
+  test("keeps the reader's edits when the service refuses the write", async ({ page }) => {
+    const { dialog, mock } = await openTimeouts(page, {
+      failOnce: {
+        message: "gatewayTurnTimeoutMs must be greater than or equal to gatewayIdleTimeoutMs when both timeouts are finite",
+        method: "PUT",
+        path: "/api/timeout-settings",
+      },
+      timeouts: { gatewayIdleTimeoutMs: 240_000, gatewayTurnTimeoutMs: 60_000 },
+    });
+
+    const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
+    const turn = dialog.getByRole("spinbutton", { name: "单轮超时" });
+    await idle.fill("30");
+    await idle.blur();
+
+    // The reader gets a sentence about their two timeouts, not the store's
+    // field names, and the field the refusal names is the one marked.
+    await expect(dialog.locator(".row-note.is-error")).toContainText(ORDER_NOTE);
+    await expect(dialog.getByText(/gatewayTurnTimeoutMs/u)).toHaveCount(0);
+    await expect(turn).toHaveAttribute("aria-invalid", "true");
+    // The idle edit was not what the refusal named, so it is still theirs.
+    await expect(idle).toHaveValue("30");
+
+    // The retry carries both edits: nothing the reader changed was reverted.
+    await turn.fill("240");
+    await turn.blur();
+    await expect
+      .poll(() => lastWriteCall(mock, "PUT", "/api/timeout-settings"))
+      .toMatchObject({ gatewayIdleTimeoutMs: 30_000, gatewayTurnTimeoutMs: 240_000 });
+    await expect(dialog.locator(".row-note.is-error")).toHaveCount(0);
+  });
+
+  for (const locale of [
+    { id: "zh-CN", group: "超时", idle: "网关空闲超时", rule: "两者都设置时，单轮时限不短于网关空闲时限", saved: "已保存", settings: "设置", turn: "单轮超时", unlimited: "不限" },
+    { id: "en", group: "Timeouts", idle: "Gateway idle timeout", rule: "When both are set, the turn limit is at least the idle limit", saved: "Saved", settings: "Settings", turn: "Turn timeout", unlimited: "Unlimited" },
+  ] as const) {
+    test(`the ordering note keeps its own line and leaves the hint its width (${locale.id})`, async ({ page }) => {
+      await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, locale.id]);
+      const mock = await installMockApi(page, {
+        models: MODELS,
+        timeouts: { gatewayIdleTimeoutMs: 120_000, gatewayTurnTimeoutMs: 0 },
+      });
+      await page.setViewportSize({ width: 1280, height: 900 });
+      const dialog = await openSettings(page, locale.group, locale.settings);
+      await expect(dialog.getByText(locale.rule)).toBeVisible();
+
+      // The turn limit starts unlimited; turning it off seeds the idle limit,
+      // and a shorter value produces the note under the row.
+      await dialog.getByRole("switch", { name: `${locale.turn} · ${locale.unlimited}` }).click();
+      const turn = dialog.getByRole("spinbutton", { name: locale.turn });
+      await expect(turn).toHaveValue("120");
+      await expect(dialog.locator(".settings-detail-meta")).toContainText(locale.saved);
+      await turn.fill("30");
+      await turn.blur();
+      await expect(turn).toHaveAttribute("aria-invalid", "true");
+
+      const row = dialog.locator(".settings-row").filter({ hasText: locale.turn });
+      const hint = row.locator(".row-title small");
+      const note = row.locator(".row-note.is-error");
+      await expect(note).toBeVisible();
+      expect(writeCall(mock, "PUT", "/api/timeout-settings")).toMatchObject({ gatewayTurnTimeoutMs: 120_000 });
+
+      for (const width of [1280, 960]) {
+        await page.setViewportSize({ width, height: 900 });
+        const [hintBox, noteBox] = await Promise.all([hint.boundingBox(), note.boundingBox()]);
+        if (hintBox === null || noteBox === null) {
+          throw new Error(`${locale.id}@${width}: expected hint and note boxes`);
+        }
+        // The hint column keeps a readable width instead of collapsing to the
+        // note's max-content width.
+        expect(hintBox.width, `${locale.id}@${width}: hint squeezed`).toBeGreaterThan(120);
+        // The note is a line under the row, not text across the hint.
+        expect(noteBox.y, `${locale.id}@${width}: note is not under the hint`).toBeGreaterThanOrEqual(
+          hintBox.y + hintBox.height - 1,
+        );
+        const overlaps = hintBox.x < noteBox.x + noteBox.width
+          && noteBox.x < hintBox.x + hintBox.width
+          && hintBox.y < noteBox.y + noteBox.height
+          && noteBox.y < hintBox.y + hintBox.height;
+        expect(overlaps, `${locale.id}@${width}: note overlaps the hint`).toBe(false);
+        // And the row itself does not overflow horizontally.
+        const overflow = await row.evaluate((element) => element.scrollWidth - element.clientWidth);
+        expect(overflow, `${locale.id}@${width}: row overflows`).toBeLessThanOrEqual(1);
+      }
+
+      // And the timestamp from the seed write no longer describes this draft.
+      await expect(dialog.locator(".settings-detail-meta")).not.toContainText(locale.saved);
+    });
+  }
+
+  test("a refused write says why and keeps the draft", async ({ page }) => {
+    const { dialog } = await openTimeouts(page, {
+      fail: { message: "quota exceeded", method: "PUT", path: "/api/timeout-settings" },
+    });
 
     const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
     await idle.fill("90");
     await idle.blur();
 
     await expect(dialog.locator(".row-note.is-error")).toHaveText("quota exceeded");
-    // The stored value is what the service still has, so that is what the
-    // field goes back to rather than leaving a value nobody saved.
-    await expect(idle).toHaveValue("240");
+    // A failure the page cannot attribute keeps the draft visible with the
+    // reason beside it, instead of silently restoring the stored values.
+    await expect(idle).toHaveValue("90");
   });
 
   test("leaving a pane keeps what was written, because there is no draft to drop", async ({ page }) => {
-    await installMockApi(page, { models: MODELS });
-    const dialog = await openSettings(page, "超时");
+    const { dialog } = await openTimeouts(page);
 
     const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
     await idle.fill("90");
@@ -586,22 +1082,74 @@ test.describe("技能", () => {
     await test.step("1. Open skills and identify JiuwenSwarm sources", async () => {
       dialog = await openSettings(page, "技能");
       await expect(dialog.locator(".settings-card")).toHaveCount(2);
-      await expect(dialog.locator(".settings-card").filter({ hasText: "xlsx" })).toContainText("JiuwenSwarm 内置");
-      await expect(dialog.locator(".settings-card").filter({ hasText: "local-tool" })).toContainText("JiuwenSwarm 安装");
+      await expect(dialog.locator(".settings-card").filter({ hasText: "xlsx" })).toContainText("内置");
+      await expect(dialog.locator(".settings-card").filter({ hasText: "local-tool" })).toContainText("外部");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」" })).toHaveAttribute("aria-checked", "true");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「local-tool」" })).toHaveAttribute("aria-checked", "false");
     });
     await test.step("2. Disable the built-in and enable the local skill", async () => {
       await dialog.getByRole("switch", { name: "启用或停用「xlsx」" }).click();
-      await expect(dialog.locator(".settings-card").filter({ hasText: "xlsx" })).toContainText("已停用");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」" })).toHaveAttribute("aria-checked", "false");
       await dialog.getByRole("switch", { name: "启用或停用「local-tool」" }).click();
-      await expect(dialog.locator(".settings-card").filter({ hasText: "local-tool" })).toContainText("已启用");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「local-tool」" })).toHaveAttribute("aria-checked", "true");
       await page.screenshot({ path: testInfo.outputPath("jiuwenswarm-skills.png") });
     });
     await test.step("3. Reload and verify both saved switches", async () => {
       await page.reload();
       dialog = await openSettings(page, "技能");
-      await expect(dialog.locator(".settings-card").filter({ hasText: "xlsx" })).toContainText("已停用");
-      await expect(dialog.locator(".settings-card").filter({ hasText: "local-tool" })).toContainText("已启用");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」" })).toHaveAttribute("aria-checked", "false");
+      await expect(dialog.getByRole("switch", { name: "启用或停用「local-tool」" })).toHaveAttribute("aria-checked", "true");
     });
+  });
+
+  test("a bulk press moves every row before the write answers", async ({ page }, testInfo) => {
+    const catalog = Array.from({ length: 4 }, (_, index) => skill({
+      description: `A catalog skill ${index + 1}`,
+      id: `skill-${index + 1}`,
+      name: `技能 ${index + 1}`,
+    }));
+    const mock = await installMockApi(page, {
+      // The write is held open: what the page shows while it is in flight is
+      // the thing the press promises, not something the answer painted.
+      hold: { method: "PUT", path: "/api/jiuwenswarm/skills-batch" },
+      models: MODELS,
+      skills: catalog,
+      jiuwenSwarmSkills: [
+        ...catalog.map((entry) => ({
+          description: entry.description,
+          enabled: true,
+          name: entry.id,
+          skillId: entry.id,
+          source: "sciencediscovery",
+        })),
+        { name: "xlsx", description: "Read spreadsheets", enabled: true, source: "builtin" },
+        { name: "pdf", description: "Read papers", enabled: true, source: "builtin" },
+      ],
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const dialog = await openSettings(page, "技能");
+    await expect(dialog.locator(".settings-card")).toHaveCount(6);
+    await expect(dialog.getByRole("switch", { checked: true })).toHaveCount(6);
+    // The whole list is in the shot: a screenshot of a scrolled pane would
+    // say "every switch moved" while showing a few rows.
+    await expect(dialog.locator(".settings-card").last()).toBeInViewport();
+
+    await dialog.getByRole("button", { name: "一键关闭", exact: true }).click();
+
+    // Still before the batch answers: every switch and tag already reads Off,
+    // both bulk buttons are busy, and no row accepts a second writable press.
+    await expect(dialog.getByRole("switch", { checked: true })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "一键启用", exact: true })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "一键关闭", exact: true })).toBeDisabled();
+    await expect(dialog.locator(".switch:disabled")).toHaveCount(6);
+    await dialog.locator(".settings-group-detail").screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("disable-all-in-flight.png"),
+    });
+
+    mock.release();
+    await expect(dialog.getByRole("button", { name: "一键关闭", exact: true })).toBeEnabled();
+    await expect(dialog.getByRole("switch", { checked: true })).toHaveCount(0);
   });
 
   test("same-named skills use separate switches and bulk actions include built-ins", async ({ page }) => {
@@ -616,33 +1164,53 @@ test.describe("技能", () => {
     const dialog = await openSettings(page, "技能");
     await expect(dialog.locator(".settings-card")).toHaveCount(2);
     await dialog.getByRole("switch", { name: "启用或停用「xlsx」", exact: true }).click();
-    await expect(dialog.locator(".settings-card").filter({ hasText: "Native spreadsheets" })).toContainText("已停用");
-    await expect(dialog.locator(".settings-card").filter({ hasText: "SD spreadsheets" })).toContainText("已启用");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」", exact: true })).toHaveAttribute("aria-checked", "false");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「SD spreadsheets」", exact: true })).toHaveAttribute("aria-checked", "true");
     expect(writeCall(mock, "PUT", /^\/api\/jiuwenswarm\/skills\/xlsx$/u)).toEqual({ enabled: false });
     await dialog.getByRole("button", { name: "一键关闭", exact: true }).click();
     await expect(dialog.getByRole("switch", { checked: true })).toHaveCount(0);
-    expect(writeCall(mock, "PUT", /^\/api\/jiuwenswarm\/skills-by-id\/xlsx$/u)).toEqual({ enabled: false });
+    // One write for both rows, not one per skill: the catalog row brings the
+    // JiuwenSwarm name it is installed as, and the built-in its own name.
+    expect(writeCall(mock, "PUT", "/api/jiuwenswarm/skills-batch")).toMatchObject({
+      enabled: false,
+      targets: [{ name: "sciencediscovery-xlsx", skillId: "xlsx" }, { name: "xlsx" }],
+    });
+    expect(mock.calls.some((call) => call.path.includes("skills-by-id"))).toBe(false);
     await dialog.getByRole("button", { name: "一键启用", exact: true }).click();
     await expect(dialog.getByRole("switch", { checked: true })).toHaveCount(2);
+    expect(lastWriteCall(mock, "PUT", "/api/jiuwenswarm/skills-batch")).toMatchObject({ enabled: true });
   });
 
-  test("a refused built-in switch keeps its saved state and reports the failure", async ({ page }) => {
-    await installMockApi(page, {
-      models: MODELS, skills, skillToggleFailures: ["xlsx"],
+  test("a refused built-in switch keeps its saved state and reports the failure", async ({ page }, testInfo) => {
+    const mock = await installMockApi(page, {
+      models: MODELS, skills, skillBatchFailures: ["xlsx"], skillToggleFailures: ["xlsx"],
       jiuwenSwarmSkills: [{ name: "xlsx", description: "Native spreadsheets", enabled: true, source: "builtin" }],
     });
+    await page.setViewportSize({ width: 1440, height: 900 });
     const dialog = await openSettings(page, "技能");
     await expect(dialog.locator(".settings-card")).toHaveCount(3);
     await dialog.getByRole("button", { name: "一键关闭", exact: true }).click();
-    await expect(dialog.locator(".settings-card").filter({ hasText: "xlsx" })).toContainText("已启用");
+    // The bulk answer is per target: only the refused row reports, and it is
+    // back at the value the server still holds while the rest moved.
+    await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」", exact: true })).toHaveAttribute("aria-checked", "true");
     await expect(dialog).toContainText("xlsx: Skill switch failed");
-    await expect(dialog.locator(".settings-card").filter({ hasText: "分子绘图" })).toContainText("已停用");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「分子绘图」", exact: true })).toHaveAttribute("aria-checked", "false");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「文献检索」", exact: true })).toHaveAttribute("aria-checked", "false");
+    expect(writeCall(mock, "PUT", "/api/jiuwenswarm/skills-batch")).toMatchObject({ enabled: false });
+    await dialog.locator(".settings-group-detail").screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("bulk-refused-row.png"),
+    });
     await dialog.getByRole("switch", { name: "启用或停用「xlsx」", exact: true }).click();
     await expect(dialog).toContainText("Skill switch failed");
     await expect(dialog.getByRole("switch", { name: "启用或停用「xlsx」", exact: true })).toBeChecked();
+    await dialog.locator(".settings-group-detail").screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("single-switch-refused.png"),
+    });
   });
 
-  test("a switch updates JiuwenSwarm globally and survives a reload", async ({ page }) => {
+  test("a bundled skill defaults on and its first disable survives a reload", async ({ page }) => {
     const mock = await installMockApi(page, {
       models: MODELS,
       jiuwenSwarmSkills: [{ skillId: "skill-1", name: "skill-1", description: "", enabled: true, source: "sciencediscovery" }],
@@ -651,12 +1219,12 @@ test.describe("技能", () => {
     const dialog = await openSettings(page, "技能");
 
     const card = dialog.locator(".settings-card").filter({ hasText: "分子绘图" });
-    await expect(card).toContainText("已停用");
+    await expect(card.getByRole("switch", { name: "启用或停用「分子绘图」" })).toHaveAttribute("aria-checked", "true");
     await card.getByRole("switch", { name: "启用或停用「分子绘图」" }).click();
-    await expect(card).toContainText("已启用");
+    await expect(card.getByRole("switch", { name: "启用或停用「分子绘图」" })).toHaveAttribute("aria-checked", "false");
 
-    expect(writeCall(mock, "PUT", /^\/api\/jiuwenswarm\/skills-by-id\/skill-2$/u)).toEqual({ enabled: true });
-    expect(mock.state.jiuwenSwarmSkills.find((skill) => skill.skillId === "skill-2")?.enabled).toBe(true);
+    expect(writeCall(mock, "PUT", /^\/api\/jiuwenswarm\/skills-by-id\/skill-2$/u)).toEqual({ enabled: false });
+    expect(mock.state.jiuwenSwarmSkills.find((skill) => skill.skillId === "skill-2")?.enabled).toBe(false);
     expect(mock.calls.some((call) => call.method === "PUT" && /\/projects\/[^/]+\/settings$/u.test(call.path))).toBe(false);
 
     await page.keyboard.press("Escape");
@@ -665,35 +1233,49 @@ test.describe("技能", () => {
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const reopened = page.getByRole("dialog", { name: "设置" });
     await reopened.getByRole("button", { name: "技能", exact: true }).click();
-    await expect(reopened.locator(".settings-card").filter({ hasText: "分子绘图" })).toContainText("已启用");
+    await expect(reopened.getByRole("switch", { name: "启用或停用「分子绘图」" })).toHaveAttribute("aria-checked", "false");
   });
 
   test("bulk enable continues after one skill fails and shows the saved state", async ({ page }) => {
     const mock = await installMockApi(page, {
-      models: MODELS, skills, skillToggleFailures: ["skill-1"],
+      models: MODELS, skills, skillBatchFailures: ["skill-1"],
+      jiuwenSwarmSkills: [{ skillId: "skill-1", name: "skill-1", description: "", enabled: false, source: "sciencediscovery" }],
     });
     const dialog = await openSettings(page, "技能");
     await expect(dialog.locator(".settings-card")).toHaveCount(2);
     await dialog.getByRole("button", { name: "一键启用", exact: true }).click();
-    await expect(dialog.locator(".settings-card").filter({ hasText: "分子绘图" })).toContainText("已启用");
-    await expect(dialog.locator(".settings-card").filter({ hasText: "文献检索" })).toContainText("已停用");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「分子绘图」" })).toHaveAttribute("aria-checked", "true");
+    await expect(dialog.getByRole("switch", { name: "启用或停用「文献检索」" })).toHaveAttribute("aria-checked", "false");
     await expect(dialog).toContainText("Skill switch failed");
+    expect(mock.state.jiuwenSwarmSkills.find((skill) => skill.skillId === "skill-1")?.enabled).toBe(false);
     expect(mock.state.jiuwenSwarmSkills.find((skill) => skill.skillId === "skill-2")?.enabled).toBe(true);
+    const batch = writeCall(mock, "PUT", "/api/jiuwenswarm/skills-batch") as { enabled: boolean; targets: unknown[] };
+    expect(batch.enabled).toBe(true);
+    // The second row had no JiuwenSwarm name yet, so the bulk write carries
+    // only its id; the server imports it because the action enables it.
+    expect(batch.targets).toEqual([{ name: "skill-1", skillId: "skill-1" }, { skillId: "skill-2" }]);
+    expect(mock.calls.some((call) => call.path.includes("skills-by-id"))).toBe(false);
   });
 
-  test("a card opens to the skill's source, version and file count", async ({ page }) => {
+  test("a card opens to the skill's source and instructions", async ({ page }) => {
     await installMockApi(page, {
       models: MODELS,
       projectSettings: { effective: { enabledSkillIds: [] }, overrides: {}, sources: {} },
       skills,
     });
+    await page.route("**/api/skills/skill-2", route => route.fulfill({ json: {
+      ...skills[1], frontmatter: { license: "Apache-2.0" }, instructions: "读取分子结构并生成图像。", resources: [],
+    } }));
     const dialog = await openSettings(page, "技能");
     const card = dialog.locator(".settings-card").filter({ hasText: "分子绘图" });
 
     await card.locator(".settings-card-main").click();
-    // The count is the package's own files plus its SKILL.md, and the version
-    // is the one the package declared rather than the revision number.
-    await expect(card.locator(".settings-detail")).toContainText("内置 · v1.0.0 · 4 个文件");
+    // The card opens the Skill's own page: the source sits beside its name,
+    // and the package's instructions are the page, not a folded box.
+    const detail = dialog.locator(".skill-detail-page");
+    await expect(detail).toBeVisible();
+    await expect(detail.locator(".skill-detail-page-tag")).toContainText("内置");
+    await expect(detail.locator(".skill-detail-doc")).toContainText("读取分子结构并生成图像。");
   });
 
   test("switching back paints the remembered list before the refresh answers", async ({ page }) => {
@@ -757,7 +1339,7 @@ test.describe("技能", () => {
 });
 
 test.describe("模型", () => {
-  test("a failed probe prints the endpoint's own reason", async ({ page }) => {
+  test("a failed probe says what to fix and keeps the endpoint's own reason", async ({ page }) => {
     await installMockApi(page, {
       modelTest: { category: "authorization", message: "invalid api key", ok: false },
       models: MODELS,
@@ -765,7 +1347,53 @@ test.describe("模型", () => {
     const dialog = await openSettings(page, "模型");
 
     await dialog.getByRole("button", { name: "测试连接" }).click();
-    await expect(dialog.locator(".model-row-probe")).toContainText("✕ invalid api key");
+    // The category decides the sentence — a zh-CN reader gets the action, not
+    // the API's English diagnosis — and the diagnosis follows it, still visible.
+    await expect(dialog.locator(".model-row-probe")).toContainText("✕ 密钥被拒绝，请确认这串 Key 与所选服务商匹配。");
+    await expect(dialog.locator(".model-row-probe")).toContainText("· invalid api key");
+  });
+
+  test("an unreachable address is explained in Chinese with the API's sentence under it", async ({ page }) => {
+    await installMockApi(page, {
+      modelTest: {
+        category: "network",
+        message: "Could not connect to model provider; support is unknown",
+        ok: false,
+      },
+      models: MODELS,
+    });
+    const dialog = await openSettings(page, "模型");
+    await dialog.getByRole("button", { name: "添加模型" }).click();
+    const modal = page.getByRole("dialog", { name: "添加模型" });
+    await modal.getByLabel("基础URL").fill("http://127.0.0.1:9/v1");
+    await modal.getByLabel("API key").fill("sk-anything");
+    await modal.getByPlaceholder("例如 deepseek-chat").fill("probe-model");
+    await modal.getByRole("button", { name: "测试连接" }).click();
+
+    // The sentence the reader acts on names the field and the action; the API's
+    // diagnosis stays visible underneath for anyone reading it with support.
+    await expect(modal.locator(".test-result")).toContainText("连不上这个地址，请检查网络或自定义地址是否可达。");
+    await expect(modal.locator(".test-result-detail")).toHaveText(
+      "Could not connect to model provider; support is unknown",
+    );
+  });
+
+  test("a category this client does not know keeps the API's own sentence", async ({ page }) => {
+    await installMockApi(page, {
+      modelTest: { category: "some_new_category", message: "The gateway answered in an unknown dialect", ok: false },
+      models: MODELS,
+    });
+    const dialog = await openSettings(page, "模型");
+    await dialog.getByRole("button", { name: "添加模型" }).click();
+    const modal = page.getByRole("dialog", { name: "添加模型" });
+    await modal.getByLabel("基础URL").fill("https://gateway.example/v1");
+    await modal.getByLabel("API key").fill("sk-anything");
+    await modal.getByPlaceholder("例如 deepseek-chat").fill("probe-model");
+    await modal.getByRole("button", { name: "测试连接" }).click();
+
+    await expect(modal.locator(".test-result")).toContainText("The gateway answered in an unknown dialect");
+    // Nothing to add under it when the API sentence is the only one there is.
+    await expect(modal.locator(".test-result-detail")).toHaveCount(0);
   });
 
   test("the add form creates the provider, its model and the default in one chain", async ({ page }) => {
@@ -792,6 +1420,128 @@ test.describe("模型", () => {
     expect(writeCall(mock, "PUT", "/api/settings")).toMatchObject({ modelId: "model-2" });
   });
 
+  test("a fetched model list opens over the dialog and scrolls to every entry", async ({ page }) => {
+    const listed = Array.from({ length: 30 }, (_, index) => ({
+      displayName: `Model ${index}`,
+      id: `model-${index}`,
+    }));
+    await installMockApi(page, { models: MODELS });
+    // Registered after the fixture, so it answers first for this one route: a
+    // provider that reports a listing long enough to need scrolling.
+    await page.route("**/api/providers/preview-models", (route) => route.fulfill({
+      body: JSON.stringify({ models: listed }),
+      contentType: "application/json",
+      status: 200,
+    }));
+
+    const dialog = await openSettings(page, "模型");
+    await dialog.getByRole("button", { name: "添加模型" }).click();
+    const modal = page.getByRole("dialog", { name: "添加模型" });
+    await modal.getByLabel("基础URL").fill("https://gateway.example/v1");
+    await modal.getByLabel("API key").fill("sk-test");
+    await modal.getByRole("button", { name: "刷新列表" }).click();
+
+    // The click asked for the listing, so it opens without another click.
+    const listbox = page.getByRole("listbox", { name: "模型名称" });
+    await expect(listbox).toBeVisible();
+    // Portalled to <body> (through the square anchor that backs its rounded
+    // corners): the dialog's `overflow-y: auto` used to clip the menu after
+    // its first row, which is what made the list hard to use.
+    const anchor = page.locator(".field-combo-anchor");
+    expect(await anchor.evaluate((element) => element.parentElement === document.body)).toBe(true);
+    const box = await page.locator(".field-combo-menu").boundingBox();
+    expect(box?.height ?? 0).toBeGreaterThan(200);
+
+    // Scrolling the list — including a wheel over it — must not close the
+    // menu the way the old input `onBlur` did.
+    await listbox.hover();
+    await page.mouse.wheel(0, 900);
+    await expect(listbox).toBeVisible();
+    await listbox.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    await expect(listbox.locator(".field-combo-option").last()).toContainText("model-29");
+
+    // The last entry is reachable and choosing it fills the field.
+    await listbox.locator(".field-combo-option").last().click();
+    await expect(modal.getByPlaceholder("例如 deepseek-chat")).toHaveValue("model-29");
+    await expect(listbox).toHaveCount(0);
+
+    // A click on the field itself reopens the listing (not only the caret).
+    await modal.getByPlaceholder("例如 deepseek-chat").click();
+    await expect(listbox).toBeVisible();
+
+    // The caret closes the list it opened. A real pointer sequence is what
+    // catches the old order: the capture-phase outside handler closed the menu
+    // on the button's pointerdown, and the click that followed reopened it.
+    const caret = modal.locator(".field-combo-toggle");
+    await caret.click();
+    await expect(listbox).toHaveCount(0);
+    await caret.click();
+    await expect(listbox).toBeVisible();
+
+    // Escape still belongs to the list when focus is not in the input: a click
+    // on the list's own padding leaves focus on the page, where the input's
+    // keydown handler never sees the key. Only the list may close.
+    const menuBox = await page.locator(".field-combo-menu").boundingBox();
+    if (!menuBox) throw new Error("the listing has no box");
+    await page.mouse.click(menuBox.x + 2, menuBox.y + 2);
+    await page.keyboard.press("Escape");
+    await expect(listbox).toHaveCount(0);
+    await expect(modal).toBeVisible();
+
+    // Tab also closes the empty filtered state, so leaving the field does not
+    // leave the 没有匹配 popup over the form. The empty state renders instead
+    // of the listbox, so the assertion has to watch the portal itself.
+    await caret.click();
+    const modelInput = modal.getByPlaceholder("例如 deepseek-chat");
+    await modelInput.fill("no-such-model");
+    await expect(page.locator(".field-combo-empty")).toBeVisible();
+    await modelInput.press("Tab");
+    await expect(page.locator(".field-combo-anchor")).toHaveCount(0);
+    await expect(page.locator(".field-combo-empty")).toHaveCount(0);
+  });
+
+  test("the provider chooser picks a preset and closes one Escape at a time", async ({ page }) => {
+    const presets = [
+      { baseUrl: "https://api.deepseek.com", id: "deepseek", name: "DeepSeek" },
+      { baseUrl: "https://api.moonshot.cn/v1", id: "kimi", name: "Moonshot Kimi" },
+    ];
+    await installMockApi(page, { models: MODELS });
+    await page.route("**/api/providers", (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      return route.fulfill({
+        body: JSON.stringify({ presets, providers: [] }),
+        contentType: "application/json",
+        status: 200,
+      });
+    });
+
+    const dialog = await openSettings(page, "模型");
+    await dialog.getByRole("button", { name: "添加模型" }).click();
+    const modal = page.getByRole("dialog", { name: "添加模型" });
+    const trigger = modal.getByRole("button", { name: "服务商类型" });
+    await trigger.click();
+    const listbox = page.getByRole("listbox", { name: "服务商类型" });
+    await expect(listbox).toBeVisible();
+
+    // The list is drawn by the app, not by the OS, so it can carry the same
+    // rows as the model listing: a check on the current value and no native
+    // blue selection bar.
+    await page.getByRole("option", { name: "DeepSeek" }).click();
+    await expect(modal.getByLabel("基础URL")).toHaveValue("https://api.deepseek.com");
+
+    // Escape closes the list only. The dialog and the settings surface both
+    // listen for the key; the list claims it in the capture phase so only the
+    // list closes.
+    await trigger.click();
+    await expect(listbox).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(listbox).toHaveCount(0);
+    await expect(modal).toBeVisible();
+    await expect(dialog).toBeVisible();
+  });
+
   test("a profile that fails its test is saved but never becomes the default", async ({ page }) => {
     const mock = await installMockApi(page, {
       modelTest: { category: "authorization", message: "key rejected", ok: false },
@@ -807,9 +1557,19 @@ test.describe("模型", () => {
     await modal.getByRole("button", { name: "保存", exact: true }).click();
 
     await expect(modal).toBeVisible();
-    // The form prints the provider's message as it came; it only adds the
-    // category fallback when the message is empty.
-    await expect(modal.locator(".test-result")).toHaveText("key rejected");
+    // The form states the category in the reader's language first and keeps the
+    // provider's own sentence under it: the category alone would lose which of
+    // the several causes behind `authorization` this was.
+    await expect(modal.locator(".test-result")).toContainText("密钥被拒绝，请确认这串 Key 与所选服务商匹配。");
+    await expect(modal.locator(".test-result-detail")).toHaveText("key rejected");
+    // The marker is scoped to this surface: the first-run wizard draws its own
+    // `✗`, and a shared rule would print both there. It is drawn on the message
+    // line, so the `✕` and the sentence share a line.
+    expect(
+      await modal
+        .locator(".test-result.is-fail > div")
+        .evaluate((node) => getComputedStyle(node, "::before").content),
+    ).toBe('"✕ "');
     expect(mock.calls.some((call) => call.method === "PUT" && call.path === "/api/settings")).toBe(false);
   });
 
@@ -830,5 +1590,143 @@ test.describe("模型", () => {
 
     await expect(row).toHaveCount(0);
     expect(mock.calls.some((call) => call.method === "DELETE" && call.path === "/api/models/model-1")).toBe(true);
+  });
+});
+
+/**
+ * The two heavy settings panes, read as first paints rather than as write
+ * paths: what they show while the read is outstanding, and what a revisit
+ * paints before the next read answers. The durations themselves (`/api/runners`
+ * probes the Runner, `/api/usage/analytics` aggregates) are endpoint work, so
+ * these cases hold the responses instead of measuring them.
+ */
+function localRunner(): JsonRecord {
+  return {
+    alias: "local",
+    connectionKind: "direct",
+    createdAt: "2026-10-01T08:00:00.000Z",
+    id: "local",
+    location: "local",
+    runnerCommand: "sciencediscovery-runner",
+    runnerStatus: { hostId: "local", state: "ready" },
+    status: "ready",
+    updatedAt: "2026-10-01T08:00:00.000Z",
+  };
+}
+
+function usageSummary(): JsonRecord {
+  const reporting = {
+    invocationCount: 1, reportedInputCount: 1, reportedOutputCount: 1, reportedTotalCount: 1,
+  };
+  return {
+    dailyByModel: [{
+      cacheReadTokens: 60, cacheWriteTokens: 0, date: "2026-11-18", estimatedCosts: [],
+      inputTokens: 80, model: "shared-model", modelProfileId: "profile-a",
+      modelProfileName: "Model A", outputTokens: 20, reporting, totalTokens: 100,
+    }],
+    filters: { timeZone: "Asia/Shanghai" },
+    generatedAt: "2026-11-18T04:05:00Z",
+    overview: {
+      cacheReadTokens: 60, cacheWriteTokens: 0, estimatedCosts: [], inputTokens: 80,
+      outputTokens: 20, reporting, totalTokens: 100,
+    },
+  };
+}
+
+/** A route gate the spec opens and closes itself; `undefined` passes through. */
+function routeGate() {
+  let release: () => void = () => {};
+  let gate: Promise<void> | undefined;
+  return {
+    hold: () => { gate = new Promise<void>((resolve) => { release = resolve; }); },
+    pass: () => { gate = undefined; },
+    wait: async () => {
+      const waiting = gate;
+      if (waiting) await waiting;
+    },
+    release: () => release(),
+  };
+}
+
+test.describe("the heavy settings panes' first paint", () => {
+  test("运行环境 paints Runner cards first, then the remembered catalog on a revisit", async ({ page }) => {
+    const mock = await installMockApi(page, { runners: [localRunner()] });
+    const gate = routeGate();
+    await page.route("**/api/runners", async (route) => {
+      await gate.wait();
+      await route.fallback();
+    });
+    gate.hold();
+
+    const dialog = await openSettings(page, "运行环境");
+    const skeleton = dialog.locator(".settings-skeleton");
+    const card = dialog.locator(".settings-card").filter({ hasText: "内置 Runner" });
+
+    // The header and the section around the Runner list are drawn while the
+    // catalog is still outstanding; only the values are missing.
+    await expect(skeleton).toBeVisible();
+    await expect(dialog.getByText("执行机器", { exact: true })).toBeVisible();
+    await expect(dialog.locator(".settings-card.settings-skeleton-card")).toHaveCount(2);
+    await expect(card).toHaveCount(0);
+
+    const reads = () => mock.calls.filter((call) => call.method === "GET" && call.path === "/api/runners").length;
+    const firstRead = reads();
+    gate.release();
+    gate.pass();
+    await expect(card).toBeVisible();
+    await expect(skeleton).toHaveCount(0);
+
+    // A revisit is not a first visit: the catalog is painted from the cache,
+    // the refresh still goes out, and the skeleton never returns.
+    gate.hold();
+    await dialog.getByRole("button", { name: "通用", exact: true }).click();
+    await dialog.getByRole("button", { name: "运行环境", exact: true }).click();
+    await expect(card).toBeVisible();
+    await expect(skeleton).toHaveCount(0);
+
+    gate.release();
+    await expect.poll(reads).toBeGreaterThan(firstRead);
+    await expect(card).toBeVisible();
+  });
+
+  test("模型用量 paints its metric and table skeleton first, then the remembered summary on a revisit", async ({ page }) => {
+    await installMockApi(page, { models: MODELS });
+    const gate = routeGate();
+    let reads = 0;
+    await page.route("**/api/usage/analytics*", async (route) => {
+      reads += 1;
+      await gate.wait();
+      await route.fulfill({
+        body: JSON.stringify(usageSummary()), contentType: "application/json", status: 200,
+      });
+    });
+    gate.hold();
+
+    const dialog = await openSettings(page, "模型用量");
+    const skeleton = dialog.locator(".settings-skeleton");
+
+    await expect(skeleton).toBeVisible();
+    await expect(dialog.locator(".settings-skeleton-block.is-usage-metric-label")).toHaveCount(3);
+    await expect(dialog.locator(".settings-skeleton-row")).toHaveCount(4);
+    // The pane no longer falls back to a one-line loading placeholder.
+    await expect(dialog.getByText("正在读取…", { exact: true })).toHaveCount(0);
+
+    const firstRead = reads;
+    gate.release();
+    gate.pass();
+    await expect(dialog.locator(".usage-settings-metric dd")).toHaveCount(3);
+    await expect(dialog.getByText("Model A", { exact: true })).toBeVisible();
+    await expect(skeleton).toHaveCount(0);
+
+    // A revisit paints the last summary while the next read is still held.
+    gate.hold();
+    await dialog.getByRole("button", { name: "通用", exact: true }).click();
+    await dialog.getByRole("button", { name: "模型用量", exact: true }).click();
+    await expect(dialog.getByText("Model A", { exact: true })).toBeVisible();
+    await expect(skeleton).toHaveCount(0);
+
+    gate.release();
+    await expect.poll(() => reads).toBeGreaterThan(firstRead);
+    await expect(dialog.getByText("Model A", { exact: true })).toBeVisible();
   });
 });

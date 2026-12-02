@@ -18,7 +18,7 @@ import type { AddressInfo } from "node:net";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import { setTimeout as delay } from "node:timers/promises";
-import type { streamModelTurn } from "@sciencediscovery/model";
+import type { ModelUsage, streamModelTurn } from "@sciencediscovery/model";
 
 import type { AgentEvent } from "@sciencediscovery/orchestration";
 import { Type } from "typebox";
@@ -58,6 +58,31 @@ async function fakeAdapter(
 }
 
 const line = (value: unknown) => JSON.stringify(value) + "\n";
+
+test("the JiuwenSwarm adapter receives the platform base and the selected Specialist role", async () => {
+  const adapter = await fakeAdapter((_request, response) => {
+    response.writeHead(200);
+    response.end(line({ done: { finalText: "Checked." } }));
+  });
+  try {
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url })(options({
+      specialist: {
+        name: "Data quality reviewer",
+        description: "Checks supplied records.",
+        instructions: "Only inspect the supplied records for missing values.",
+      },
+    })).execute("Check these records.");
+    const prompt = adapter.requests[0]?.body.systemPrompt;
+    assert.equal(typeof prompt, "string");
+    assert.match(prompt, /Only inspect the supplied records for missing values/);
+    assert.match(prompt, /request_direct_execution/);
+    assert.match(prompt, /declare_artifact/);
+    assert.doesNotMatch(prompt, /You are a local science analysis agent/);
+    assert.doesNotMatch(prompt, /Inspect data before analyzing it/);
+  } finally {
+    await adapter.close();
+  }
+});
 
 test("platform tool failure before reaching the bridge remains visible to users", async () => {
   const adapter = await fakeAdapter((_request, response) => {
@@ -308,23 +333,38 @@ test("plugin-contributed tools (update_plan) are offered to the adapter and run 
   }
 });
 
-test("reported token usage becomes model_usage events and one summed usage event at the end", async () => {
-  const adapter = await fakeAdapter((_request, response) => {
+test("gateway usage is recorded once and SDK defaults cannot replace missing provider reasoning", async () => {
+  const usages: ModelUsage[] = [
+    { inputTokens: 700, outputTokens: 80, totalTokens: 780, cacheReadTokens: 0, cacheWriteTokens: null, reasoningTokens: 71 },
+    { inputTokens: 31, outputTokens: 7, totalTokens: 38, cacheReadTokens: 10, cacheWriteTokens: null },
+  ];
+  const adapter = await fakeAdapter(async ({ body }, response) => {
     response.writeHead(200);
-    response.write(line({ event: { type: "model.usage", usage: { inputTokens: 700, outputTokens: 80, totalTokens: 780, cacheReadTokens: 0, cacheWriteTokens: null }, reasoningTokens: 71 } }));
-    response.write(line({ event: { type: "model.usage", usage: { inputTokens: 31, outputTokens: 7, totalTokens: 38, cacheReadTokens: 10, cacheWriteTokens: null } } }));
+    for (const usage of usages) {
+      const result = await fetch(`${body.model.baseUrl}/chat/completions`, {
+        method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` }, body: JSON.stringify({ messages: [] }),
+      });
+      assert.equal(result.status, 200); await result.text();
+      response.write(line({ event: { type: "model.usage", usage, reasoningTokens: 0 } }));
+    }
+    response.write(line({ event: { type: "model.usage", usage: usages[0], reasoningTokens: 0 } }));
     response.end(line({ done: { finalText: "" } }));
   });
   try {
-    const agent = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url })(options());
+    let call = 0;
+    const agent = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, modelStreamer: async () => ({
+      assistantMessage: { role: "assistant", content: "ok" }, toolCalls: [], usage: usages[call++],
+    }) })(options());
     const events = collect(agent);
     await agent.execute("go");
-    assert.deepEqual(events.map((event) => event.type), ["model_usage", "model_usage", "usage"]);
-    assert.deepEqual(events[0], {
+    const accounting = events.filter(event => event.type === "model_usage" || event.type === "usage");
+    assert.deepEqual(accounting.map(event => event.type), ["model_usage", "model_usage", "usage"]);
+    assert.deepEqual(accounting[0], {
       type: "model_usage", usageReported: true,
       usage: { inputTokens: 700, outputTokens: 80, totalTokens: 780, cacheReadTokens: 0, cacheWriteTokens: null, reasoningTokens: 71 },
     });
-    const summary = (events[2] as { usage: unknown }).usage;
+    assert.deepEqual(accounting[1], { type: "model_usage", usageReported: true, usage: { ...usages[1], reasoningTokens: null } });
+    const summary = accounting[2]?.type === "usage" ? accounting[2].usage : undefined;
     assert.deepEqual(summary, { cacheReadTokens: 10, cacheWriteTokens: null, inputTokens: 731, outputTokens: 87, reasoningTokens: 71, totalTokens: 818 });
     // The same key order the native agent's summary has: it is serialised into subagent results.
     assert.deepEqual(Object.keys(summary as object), ["inputTokens", "outputTokens", "reasoningTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens"]);
@@ -343,6 +383,62 @@ test("a run that reported no usage emits no usage summary", async () => {
   } finally {
     await adapter.close();
   }
+});
+
+test("main and child gateways keep provider reasoning isolated, preserve true zero, and ignore SDK-filled zeros", async () => {
+  const adapter = await fakeAdapter(async ({ body }, response) => {
+    response.writeHead(200);
+    const result = await fetch(`${body.model.baseUrl}/chat/completions`, {
+      method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` },
+      body: JSON.stringify({ stream: true, messages: [] }),
+    });
+    assert.equal(result.status, 200); await result.text();
+    response.write(line({ event: { type: "model.usage", usage: { inputTokens: 1000, outputTokens: 1000, totalTokens: 2000 }, reasoningTokens: 0 } }));
+    response.end(line({ done: { finalText: "ok" } }));
+  });
+  try {
+    const factory = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, modelStreamer: async endpoint => ({
+      assistantMessage: { role: "assistant", content: "ok" }, toolCalls: [],
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15,
+        reasoningTokens: endpoint.model === "main" ? 4 : endpoint.model === "child-zero" ? 0 : null },
+    }) });
+    const create = (model: string) => {
+      const config = options().config;
+      const agent = factory(options({ config: { ...config, model } }));
+      return { agent, events: collect(agent) };
+    };
+    const main = create("main"), childZero = create("child-zero"), childUnknown = create("child-unknown");
+    await Promise.all([main.agent.execute("main task"), childZero.agent.execute("child task"), childUnknown.agent.execute("child task")]);
+    for (const [run, expected] of [[main, 4], [childZero, 0], [childUnknown, null]] as const) {
+      const calls = run.events.filter(event => event.type === "model_usage");
+      const totals = run.events.filter(event => event.type === "usage");
+      assert.equal(calls.length, 1); assert.equal(totals.length, 1);
+      assert.equal(calls[0]?.usage?.reasoningTokens, expected);
+      assert.equal(totals[0]?.usage.reasoningTokens, expected);
+      assert.equal(totals[0]?.usage.totalTokens, 15, "SDK repeats and reasoning do not increase the provider total");
+    }
+  } finally { await adapter.close(); }
+});
+
+test("an unreported gateway call remains unknown even if the SDK sends fabricated zero usage", async () => {
+  const adapter = await fakeAdapter(async ({ body }, response) => {
+    response.writeHead(200);
+    const result = await fetch(`${body.model.baseUrl}/chat/completions`, {
+      method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` }, body: JSON.stringify({ messages: [] }),
+    });
+    assert.equal(result.status, 200); await result.text();
+    response.write(line({ event: { type: "model.usage", usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, reasoningTokens: 0 } }));
+    response.end(line({ done: { finalText: "ok" } }));
+  });
+  try {
+    const agent = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, modelStreamer: async () => ({
+      assistantMessage: { role: "assistant", content: "ok" }, toolCalls: [],
+    }) })(options());
+    const events = collect(agent);
+    await agent.execute("go");
+    assert.deepEqual(events.filter(event => event.type === "model_usage"), [{ type: "model_usage", usageReported: false }]);
+    assert.equal(events.some(event => event.type === "usage"), false);
+  } finally { await adapter.close(); }
 });
 
 test("a tool call from the adapter runs the real tool here and is reported as tool events", async () => {
@@ -2119,12 +2215,13 @@ test("with the desktop launcher an empty staging leaves global skill switches un
 });
 
 for (const desktop of [false, true]) for (const fresh of [false, true]) {
-  test(`first-use import ${fresh ? "with an empty installed list " : ""}${desktop ? "keeps Desktop catalog explicit and imports Library references" : "imports non-Desktop skills"}`, async () => {
+  test(`first-use import ${fresh ? "with an empty installed list " : ""}${desktop ? "imports bundled skills and Library references while keeping managed Desktop catalog explicit" : "imports non-Desktop skills"}`, async () => {
     const adapter = await fakeAdapter(async ({ body, method, url }, response) => {
       response.writeHead(200);
       if (method === "GET" && url === "/agent/skills") {
         response.end(JSON.stringify({ skills: fresh ? [] : [
           { name: "disabled", enabled: false, skillId: "disabled", source: "sciencediscovery" },
+          { name: "literature-searcher", enabled: false, skillId: "literature-searcher", source: "sciencediscovery" },
         ] }));
       } else if (body.skills) {
         response.end(JSON.stringify({ skills: Object.fromEntries(body.skills.map(({ id }: { id: string }) => [id, { name: id }])) }));
@@ -2132,25 +2229,29 @@ for (const desktop of [false, true]) for (const fresh of [false, true]) {
     });
     try {
       await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, ...(desktop ? { skillSelection: "desktop" as const } : {}) })(skillOptions({
-        skills: [skill("catalog"), { ...skill("library"), importOnRun: true }, ...(fresh ? [] : [{ ...skill("disabled"), importOnRun: true }])],
+        skills: [skill("evolve-design"), skill("catalog"), { ...skill("library"), importOnRun: true },
+          ...(fresh ? [] : [skill("literature-searcher"), { ...skill("disabled"), importOnRun: true }])],
       })).execute("go");
       const imports = adapter.requests.filter((request) => request.body.skills);
       assert.equal(imports.length, 1);
-      assert.deepEqual(imports[0]?.body.skills.map(({ id }: { id: string }) => id), desktop ? ["library"] : ["catalog", "library"]);
+      assert.deepEqual(imports[0]?.body.skills.map(({ id }: { id: string }) => id), desktop ? ["evolve-design", "library"] : ["evolve-design", "catalog", "library"]);
       assert.equal(adapter.requests.some((request) => request.url.includes("/enabled")), false);
       const run = adapter.requests.find((request) => request.body.tools)?.body;
       const reader = run.tools.find((tool: { name: string }) => tool.name === "read_skill");
       assert.doesNotMatch(JSON.stringify(reader.inputSchema), /disabled/);
+      assert.match(JSON.stringify(reader.inputSchema), /evolve-design/);
+      assert.doesNotMatch(JSON.stringify(reader.inputSchema), /literature-searcher/);
       if (desktop) assert.doesNotMatch(JSON.stringify(reader.inputSchema), /catalog/);
     } finally { await adapter.close(); }
   });
 }
 
-test("with the desktop selection missing skill packages still respects global switches", async () => {
+test("with the desktop selection missing skill packages defaults bundled readers on but respects saved disables", async () => {
   const adapter = await fakeAdapter(async ({ method, url }, response) => {
     response.writeHead(200);
     response.end(method === "GET" && url === "/agent/skills"
-      ? JSON.stringify({ skills: [] }) : line({ done: { finalText: "ok" } }));
+      ? JSON.stringify({ skills: [{ name: "evolve-design", skillId: "evolve-design", enabled: false, source: "sciencediscovery" }] })
+      : line({ done: { finalText: "ok" } }));
   });
   try {
     const config = { ...jiuwenSwarmConfigFromEnv({ SCIENCE_AGENT_EXECUTOR: "jiuwenswarm", SCIENCE_AGENT_ADAPTER_URL: adapter.url, SCIENCE_AGENT_SKILL_SELECTION: "desktop" })! };
@@ -2158,7 +2259,10 @@ test("with the desktop selection missing skill packages still respects global sw
     assert.equal(adapter.requests.filter((request) => request.url.startsWith("/agent/skills")).length, 1);
     const run = adapter.requests.find((request) => request.body.tools)?.body;
     assert.ok(run);
-    assert.equal(run.tools.some((tool: { name: string }) => tool.name === "read_skill"), false);
+    const reader = run.tools.find((tool: { name: string }) => tool.name === "read_skill");
+    assert.ok(reader);
+    assert.match(JSON.stringify(reader.inputSchema), /skill-creator/);
+    assert.doesNotMatch(JSON.stringify(reader.inputSchema), /evolve-design/);
   } finally {
     await adapter.close();
   }
@@ -2197,7 +2301,10 @@ test("a JiuwenSwarm approval question is put to the user as ours and the answer 
     const requestApproval = async (request: unknown) => { asked.push(request); return "allow_matching" as const; };
     await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url })(options({ requestApproval } as never)).execute("go");
     await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.deepEqual(asked, [{ resource: "run_shell: rm -rf out", summary: "run_shell: rm -rf out", toolCallId: "q1" }]);
+    // The card is composed from `description`; `summary` stays the canonical
+    // English sentence, and the tool name is absent from this question.
+    assert.deepEqual(asked, [{ description: { kind: "tool-call" },
+      resource: "run_shell: rm -rf out", summary: "run_shell: rm -rf out", toolCallId: "q1" }]);
     assert.deepEqual(answered, { decision: "allow_matching" });
     assert.equal(adapter.requests.at(-1).body.decision, "allow_matching");
   } finally {
@@ -2222,6 +2329,8 @@ test("an approval question names run_shell's stable resource, so a standing gran
     // the per-call "run_shell: rm -rf out" text, which a standing/session grant would never match.
     assert.equal(asked.resource, "workspace-code");
     assert.equal(asked.summary, "run_shell: rm -rf out");
+    // The approved resource says nothing about the command, so the description carries it.
+    assert.deepEqual(asked.description, { detail: "rm -rf out", kind: "tool-call", toolName: "run_shell" });
   } finally {
     await adapter.close();
   }
@@ -2245,6 +2354,8 @@ test("an approval question for another tool is named by the tool, not by JiuwenS
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(asked.resource, "mcp__custom-1__to_kelvin");
     assert.equal(asked.summary, 'mcp__custom-1__to_kelvin: {"celsius": -40}');
+    // The user approves these arguments, not just the tool: the card shows them verbatim.
+    assert.deepEqual(asked.description, { detail: '{"celsius": -40}', kind: "tool-call", toolName: "mcp__custom-1__to_kelvin" });
   } finally {
     await adapter.close();
   }

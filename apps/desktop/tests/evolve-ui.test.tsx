@@ -17,6 +17,7 @@ const { test } = createTest(import.meta.url, {
   tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"],
 });
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 // The test runner compiles JSX with the classic runtime, so React has to be in
 // scope even though the app itself is built with the automatic one.
 import React from "react";
@@ -27,8 +28,9 @@ import type { ApiClient } from "../src/api/client.js";
 import type { EvolveStatus } from "../src/api/evolve.js";
 import type { EvolveCandidateView, EvolveRunView } from "../src/evolve/model.js";
 import { emptyRunView } from "../src/evolve/model.js";
-import { TEXT } from "../src/text.js";
+import { getLanguage, setLanguage, TEXT } from "../src/text.js";
 import { CandidateInspector } from "../src/views/evolve/CandidateInspector.js";
+import { DirectionInput } from "../src/views/evolve/DirectionInput.js";
 import { EvolveCreateDialog } from "../src/views/evolve/EvolveCreateDialog.js";
 import { EvolveDetail, lastGain, RoundProgress } from "../src/views/evolve/EvolveDetail.js";
 import { EvolveNodeList } from "../src/views/evolve/EvolveNodeList.js";
@@ -38,6 +40,22 @@ import { EvolveTree, layoutTree, zoomToward } from "../src/views/evolve/EvolveTr
 import type { TreeView } from "../src/views/evolve/EvolveTree.js";
 import { ScoreChart, collectSeries } from "../src/views/evolve/ScoreChart.js";
 import { act, create } from "./support/dom-renderer.js";
+
+// `EvolveDetail` and `EvolveRuns` run their elapsed clocks on window timers,
+// and this renderer has no window of its own. The static renders below never
+// reach the effects; the mounted cases do.
+Object.assign(globalThis, {
+  window: {
+    clearInterval: (timer: ReturnType<typeof setInterval>) => clearInterval(timer),
+    setInterval: (callback: () => void, ms: number) => {
+      const timer = setInterval(callback, ms);
+      // A case that fails before its unmount must not leave the test process
+      // waiting on a one-second clock.
+      (timer as unknown as { unref?: () => void }).unref?.();
+      return timer;
+    },
+  },
+});
 
 const client = {} as ApiClient;
 
@@ -183,6 +201,176 @@ test("a live card says it is working rather than repeating its status", () => {
   assert.match(html, /evolve-run-spin/);
 });
 
+test("a failed card explains the interruption, in the user's language, and offers retry", () => {
+  const failure = {
+    code: "service_restart" as const,
+    message: "the control plane restarted and this search was interrupted",
+  };
+  const html = renderToStaticMarkup(
+    <EvolveRuns
+      onOpen={() => {}}
+      onRetry={() => {}}
+      runs={[run({ error: failure.message, failure, status: "failed" })]}
+    />,
+  );
+  assert.match(html, /evolve-run-state is-bad">失败/);
+  assert.match(html, /服务已重启，搜索被中断/);
+  // The explanation is part of the opening button, so clicking the reason
+  // still opens the run; retry remains the only sibling action.
+  assert.match(html, /<button[^>]*class="evolve-run-open"[\s\S]*?服务已重启，搜索被中断[\s\S]*?<\/button>/);
+  assert.match(html, /evolve-run-retry/);
+  assert.match(html, />重试</);
+  // The persisted message is English prose; a zh card renders the translated
+  // category instead of leaking it.
+  assert.doesNotMatch(html, /the control plane restarted/);
+
+  const previous = getLanguage();
+  try {
+    setLanguage("en");
+    const english = renderToStaticMarkup(
+      <EvolveRuns
+        onOpen={() => {}}
+        onRetry={() => {}}
+        runs={[run({ failure, status: "failed" })]}
+      />,
+    );
+    assert.match(english, /The service restarted and interrupted the search/);
+    assert.match(english, />Retry</);
+  } finally {
+    setLanguage(previous);
+  }
+});
+
+test("an unavailable sidecar has its own translated reason", () => {
+  const failure = { code: "sidecar_unavailable" as const, message: "Evolve service is unavailable or authentication failed" };
+  const zh = renderToStaticMarkup(
+    <EvolveRuns onOpen={() => {}} runs={[run({ failure, status: "failed" })]} />,
+  );
+  assert.match(zh, /搜索进程暂时不可用/);
+  assert.doesNotMatch(zh, /Evolve service is unavailable/);
+
+  const previous = getLanguage();
+  try {
+    setLanguage("en");
+    const en = renderToStaticMarkup(
+      <EvolveRuns onOpen={() => {}} runs={[run({ failure, status: "failed" })]} />,
+    );
+    assert.match(en, /The search process is temporarily unavailable/);
+  } finally {
+    setLanguage(previous);
+  }
+});
+
+test("only the failed evolve card grows; the shared idea card stays one line", async () => {
+  const css = await readFile(new URL("../src/styles/evolve.css", import.meta.url), "utf8");
+  const rule = (selector: string) => {
+    const start = css.indexOf(`${selector} {`);
+    assert.ok(start >= 0, `${selector} exists`);
+    return css.slice(start, css.indexOf("}", start));
+  };
+  const base = rule(".evolve-run-card");
+  assert.doesNotMatch(base, /flex-wrap/);
+  assert.doesNotMatch(base, /min-height/);
+  assert.doesNotMatch(base, /padding:\s*8px/);
+
+  // The inner open target also lives inside the 60px card. Wrapping there
+  // pushed the status chip below the border on long titles even after the
+  // outer rule was restored, so only the failed card may wrap it.
+  const open = rule(".evolve-run-open");
+  assert.doesNotMatch(open, /flex-wrap:\s*wrap/);
+
+  const failed = rule(".evolve-run-card.is-evolve-failed");
+  assert.match(failed, /flex-wrap:\s*wrap/);
+  assert.match(failed, /min-height:\s*60px/);
+  assert.match(failed, /padding:\s*8px 16px/);
+
+  const failedOpen = rule(".evolve-run-card.is-evolve-failed .evolve-run-open");
+  assert.match(failedOpen, /flex-wrap:\s*wrap/);
+});
+
+test("a read-only failed card keeps the reason but offers no retry", () => {
+  const html = renderToStaticMarkup(
+    <EvolveRuns
+      onOpen={() => {}}
+      runs={[run({
+        failure: { code: "service_restart", message: "interrupted" },
+        status: "failed",
+      })]}
+    />,
+  );
+  assert.match(html, /服务已重启，搜索被中断/);
+  assert.equal(html.includes("evolve-run-retry"), false);
+});
+
+test("a failed record without a reason falls back instead of guessing or leaking prose", () => {
+  const unknown = renderToStaticMarkup(
+    <EvolveRuns onOpen={() => {}} runs={[run({ status: "failed" })]} />,
+  );
+  assert.match(unknown, /未记录失败原因/);
+
+  // A pre-field record carries only free text. It is classified, not printed:
+  // the message is diagnostic, not UI copy.
+  const legacy = renderToStaticMarkup(
+    <EvolveRuns
+      onOpen={() => {}}
+      runs={[run({ error: "something went wrong inside the evaluator", status: "failed" })]}
+    />,
+  );
+  assert.match(legacy, /搜索或评估失败/);
+  assert.doesNotMatch(legacy, /something went wrong inside the evaluator/);
+});
+
+test("the retry button starts a retry for the failed run's id", async () => {
+  const retried: string[] = [];
+  const opened: string[] = [];
+  let card: ReturnType<typeof create> | undefined;
+  await act(async () => {
+    card = create(
+      <EvolveRuns
+        onOpen={(id) => { opened.push(id); }}
+        onRetry={(id) => { retried.push(id); }}
+        runs={[run({
+          failure: { code: "sidecar_disconnected", message: "the sidecar disconnected" },
+          id: "broken",
+          status: "failed",
+        })]}
+      />,
+    );
+  });
+  const button = card!.root.findAll((node) =>
+    typeof node.props.className === "string" && node.props.className === "evolve-run-retry")[0];
+  assert.ok(button, "the failed card has a retry action");
+  await act(async () => { (button.props.onClick as () => void)(); });
+  assert.deepEqual(retried, ["broken"]);
+  assert.deepEqual(opened, [], "retry is a sibling, not the opening target");
+  await act(async () => { card!.unmount(); });
+});
+
+test("clicking the failure reason opens the run", async () => {
+  const opened: string[] = [];
+  let card: ReturnType<typeof create> | undefined;
+  await act(async () => {
+    card = create(
+      <EvolveRuns
+        onOpen={(id) => { opened.push(id); }}
+        onRetry={() => {}}
+        runs={[run({
+          failure: { code: "sidecar_disconnected", message: "the sidecar disconnected" },
+          id: "broken",
+          status: "failed",
+        })]}
+      />,
+    );
+  });
+  const reason = card!.root.findAll((node) =>
+    typeof node.props.className === "string" && node.props.className === "evolve-run-reason")[0];
+  assert.ok(reason, "the failed card explains itself");
+  assert.equal(reason.parent?.props.className, "evolve-run-open", "the reason sits inside the opening target");
+  await act(async () => { (reason.parent!.props.onClick as () => void)(); });
+  assert.deepEqual(opened, ["broken"]);
+  await act(async () => { card!.unmount(); });
+});
+
 test("the transcript shows the running search first and folds the rest", () => {
   const runs = [
     run({ createdAt: "2026-10-01T08:00:00.000Z", id: "old", status: "succeeded" }),
@@ -220,6 +408,132 @@ test("the task panel names the search and offers a stop while it is live", () =>
   assert.equal(html.includes("evolve-overlay"), false);
   assert.equal(html.includes('role="dialog"'), false);
   assert.equal(html.includes("evolve-task-status"), false);
+});
+
+test("a long goal reads back in full from the panel that truncates its title", () => {
+  const goal = "写一对标准库 Python 函数 pack(text: str) -> bytes 与 unpack(blob: bytes) -> str，两者都必须无损往返，并拒绝损坏的输入";
+  const html = renderToStaticMarkup(
+    <EvolveDetail
+      client={client}
+      onError={() => {}}
+      onRunChanged={() => {}}
+      run={run({ goal: { ...run().goal, statement: goal } })}
+    />,
+  );
+  // The panel says what it is, and not only which group of the column it is in.
+  assert.match(html, /evolve-task-eyebrow[^>]*>程序演进</);
+  // The title is the one-line reading; the goal itself is one disclosure away.
+  assert.match(html, /<summary>查看完整目标<\/summary>/);
+  assert.ok(
+    html.replaceAll("&gt;", ">").includes(`<p>${goal}</p>`),
+    "the full goal is in the panel",
+  );
+  assert.match(html, /evolve-task-fullscreen/);
+  assert.match(html, />全屏</);
+});
+
+test("a short goal is not copied into a second reading", () => {
+  const html = renderToStaticMarkup(
+    <EvolveDetail
+      client={client}
+      onError={() => {}}
+      onRunChanged={() => {}}
+      run={run()}
+    />,
+  );
+  assert.equal(html.includes("查看完整目标"), false);
+  // Full screen is about the panel, not about a goal that happens to be long.
+  assert.match(html, /evolve-task-fullscreen/);
+});
+
+test("the task panel's new controls speak the interface language", () => {
+  const previous = getLanguage();
+  const goal = "Write standard-library Python functions pack(text: str) -> bytes and unpack(blob: bytes) -> str that round-trip losslessly and reject corrupted input";
+  try {
+    setLanguage("en");
+    const html = renderToStaticMarkup(
+      <EvolveDetail
+        client={client}
+        onError={() => {}}
+        onRunChanged={() => {}}
+        run={run({ goal: { ...run().goal, statement: goal } })}
+      />,
+    );
+    assert.match(html, /evolve-task-eyebrow[^>]*>Program evolution</);
+    assert.match(html, /<summary>Show the full goal<\/summary>/);
+    assert.match(html, />Full screen</);
+  } finally {
+    setLanguage(previous);
+  }
+});
+
+test("full screen fills the window, and Escape returns to the column with the run intact", async () => {
+  // A React effect needs the document the app actually has in the browser;
+  // this file has no DOM, so the listeners are recorded and pressed here.
+  type KeyEvent = { defaultPrevented: boolean; key: string; preventDefault: () => void };
+  const listeners = new Set<(event: KeyEvent) => void>();
+  const scope = globalThis as { document?: unknown };
+  const originalDocument = scope.document;
+  scope.document = {
+    addEventListener: (type: string, listener: (event: KeyEvent) => void) => {
+      if (type === "keydown") listeners.add(listener);
+    },
+    removeEventListener: (type: string, listener: (event: KeyEvent) => void) => {
+      if (type === "keydown") listeners.delete(listener);
+    },
+  };
+  const mounted: Array<ReturnType<typeof create>> = [];
+  try {
+    await act(async () => {
+      mounted.push(create(<EvolveDetail
+        client={client}
+        onError={() => {}}
+        onRunChanged={() => {}}
+        run={run()}
+      />));
+    });
+    const view = mounted[0];
+    assert.ok(view, "the task panel mounted");
+    const button = () => {
+      const [toggle] = view.root.findAllByProps({ className: "evolve-task-fullscreen" });
+      assert.ok(toggle, "the full-screen toggle is drawn");
+      return toggle;
+    };
+    assert.equal(button().props["aria-pressed"], false);
+    assert.deepEqual(button().children, ["全屏"]);
+
+    await act(async () => { button().props.onClick?.(); });
+    assert.equal(view.root.findAllByProps({ className: "evolve-detail is-fullscreen" }).length, 1);
+    assert.equal(button().props["aria-pressed"], true);
+    assert.deepEqual(button().children, ["退出全屏"]);
+    assert.equal(listeners.size, 1, "full screen owns Escape while it is open");
+
+    const escape: KeyEvent = {
+      defaultPrevented: false,
+      key: "Escape",
+      preventDefault: () => { escape.defaultPrevented = true; },
+    };
+    await act(async () => { for (const listener of [...listeners]) listener(escape); });
+
+    assert.equal(escape.defaultPrevented, true);
+    assert.equal(listeners.size, 0, "the listener leaves with the mode");
+    assert.equal(view.root.findAllByProps({ className: "evolve-detail" }).length, 1);
+    assert.equal(button().props["aria-pressed"], false);
+    assert.deepEqual(button().children, ["全屏"]);
+    // Leaving full screen is not a new panel: the same reading is still there.
+    assert.equal(view.root.findAllByProps({ className: "evolve-overview" }).length, 1);
+    const title = view.root.findAllByProps({ id: "evolve-panel-title" })[0];
+    assert.ok(title, "the task title is drawn");
+    assert.deepEqual(title.children, ["让压缩比更高"]);
+    assert.equal(view.root.findAll((node) => node.props.className === "evolve-task-stop").length, 1);
+  } finally {
+    const view = mounted[0];
+    if (view) await act(async () => { view.unmount(); });
+    // The file's own window stub is shared with the other mounted cases, so
+    // only the document this case replaced is put back.
+    if (originalDocument === undefined) delete scope.document;
+    else scope.document = originalDocument;
+  }
 });
 
 test("the task panel leads with the totals, the chart, the tree and the budget", () => {
@@ -267,6 +581,235 @@ test("a finished run drops the stop button and keeps the panel", () => {
   );
   assert.match(html, /evolve-detail/);
   assert.equal(html.includes(">停止<"), false);
+});
+
+/**
+ * A client whose event stream the test writes to frame by frame.
+ *
+ * The stop cases have to watch the panel while the run is between "stop asked"
+ * and "run settled": a static render cannot press the button, and a stub that
+ * closes the stream at once cannot feed a realistic PUCT log into the panel.
+ */
+function controlledStream() {
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const body = new ReadableStream<Uint8Array>({
+    start(start) { controller = start; },
+  });
+  const encoder = new TextEncoder();
+  const client = {
+    fetchStream: () => Promise.resolve(new Response(body)),
+    request: () => Promise.resolve({ stopping: true }),
+  } as unknown as ApiClient;
+  return {
+    client,
+    send(sequence: number, event: unknown) {
+      controller?.enqueue(encoder.encode(
+        `id: ${sequence}\ndata: ${JSON.stringify({
+          createdAt: "2026-10-01T09:00:00.000Z",
+          event,
+          sequence,
+        })}\n\n`,
+      ));
+    },
+  };
+}
+
+/** Let the stream's reader fold the frames just written, inside `act`. */
+async function settle() {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+}
+
+function stopButton(detail: ReturnType<typeof create>) {
+  return detail.root.findAll((node) =>
+    node.type === "button" && node.props.className === "evolve-task-stop")[0];
+}
+
+function stopBar(detail: ReturnType<typeof create>) {
+  return detail.root.findAll((node) =>
+    node.props.className === "evolve-stop-bar")[0];
+}
+
+test("pressing stop is busy and disabled until the run settles, not until the request returns", async () => {
+  const stream = controlledStream();
+  const errors: string[] = [];
+  let detail!: ReturnType<typeof create>;
+  await act(async () => {
+    detail = create(<EvolveDetail
+      client={stream.client}
+      onError={(message) => errors.push(message)}
+      onRunChanged={() => {}}
+      run={run()}
+    />);
+  });
+
+  assert.equal(nodeText(stopButton(detail)!).trim(), "停止");
+  assert.equal(stopButton(detail)!.props.disabled, false);
+
+  await act(async () => { (stopButton(detail)!.props.onClick as () => void)(); });
+  // The stop request resolved inside `act`, and the record still says the run
+  // is running. The old code cleared its flag in `finally`, which is exactly
+  // the 4.6-second silent window the issue measured; the control has to stay
+  // busy until the status lands.
+  assert.equal(nodeText(stopButton(detail)!).trim(), "正在停止…");
+  assert.equal(stopButton(detail)!.props.disabled, true);
+  assert.equal(stopButton(detail)!.props["aria-busy"], true);
+  const bar = stopBar(detail)!;
+  assert.match(nodeText(bar), /正在结束进行中的候选…/);
+  // The line is outside the scrolling body, so it cannot scroll out of view:
+  // it comes before .evolve-detail-scroll and is not one of its descendants.
+  assert.equal(
+    bar.findAll((node) => node.props.className === "evolve-detail-scroll").length,
+    0,
+  );
+  const scroll = detail.root.findAll((node) =>
+    node.props.className === "evolve-detail-scroll")[0]!;
+  assert.equal(
+    scroll.findAll((node) => node.props.className === "evolve-stop-bar").length,
+    0,
+  );
+  assert.deepEqual(
+    detail.root.findAll((node) =>
+      node.props.className === "evolve-stop-bar"
+      || node.props.className === "evolve-detail-scroll")
+      .map((node) => node.props.className),
+    ["evolve-stop-bar", "evolve-detail-scroll"],
+  );
+  assert.deepEqual(errors, []);
+
+  await act(async () => { detail.unmount(); });
+});
+
+test("a real PUCT log gets the honest winding-down line, not an invented candidate count", async () => {
+  const stream = controlledStream();
+  let detail!: ReturnType<typeof create>;
+  await act(async () => {
+    detail = create(<EvolveDetail
+      client={stream.client}
+      onError={() => {}}
+      onRunChanged={() => {}}
+      run={run()}
+    />);
+  });
+
+  // The PUCT sequence: `selected` names the parent being expanded, and the
+  // child only appears in `expanded` already scored. Counting null-score
+  // candidate rows would therefore read zero while a proposal is in flight,
+  // so the panel deliberately says what is ending without claiming a number.
+  await act(async () => {
+    stream.send(1, { algorithm: "puct", scorecardHash: "sha256:card", type: "search_started" });
+    stream.send(2, { baselineScore: 0.41, codeHash: "sha256:root", nodeIndex: 0, type: "seeded" });
+    stream.send(3, { ancestorVisits: [{ nodeIndex: 0, visits: 1 }], nodeIndex: 0, type: "selected" });
+    stream.send(4, {
+      depth: 1,
+      nodeIndex: 1,
+      parentIndex: 0,
+      score: 0.5,
+      type: "expanded",
+      valid: true,
+    });
+    stream.send(5, { ancestorVisits: [{ nodeIndex: 0, visits: 2 }], nodeIndex: 1, type: "selected" });
+  });
+  await settle();
+
+  await act(async () => { (stopButton(detail)!.props.onClick as () => void)(); });
+  assert.match(nodeText(stopBar(detail)!), /正在结束进行中的候选…/);
+  assert.doesNotMatch(nodeText(detail.root), /正在取消 \d/);
+
+  // The pending proposal lands while the stop is waiting; the line stays true
+  // rather than depending on a count that PUCT cannot supply.
+  await act(async () => {
+    stream.send(6, {
+      depth: 2,
+      nodeIndex: 2,
+      parentIndex: 1,
+      score: 0.62,
+      type: "expanded",
+      valid: true,
+    });
+    stream.send(7, { ancestorVisits: [{ nodeIndex: 1, visits: 1 }], nodeIndex: 2, type: "selected" });
+  });
+  await settle();
+  assert.match(nodeText(stopBar(detail)!), /正在结束进行中的候选…/);
+  assert.doesNotMatch(nodeText(detail.root), /正在取消 \d/);
+
+  // The run settles at 已停止: the stop control and the winding-down line go.
+  await act(async () => {
+    stream.send(8, {
+      bestNodeIndex: 1,
+      candidates: 3,
+      status: "stopped",
+      type: "search_finished",
+    });
+  });
+  await settle();
+  assert.equal(stopButton(detail), undefined);
+  assert.equal(stopBar(detail), undefined);
+  assert.doesNotMatch(nodeText(detail.root), /正在停止|正在取消|正在结束/);
+
+  await act(async () => { detail.unmount(); });
+});
+
+test("a refused stop puts the button back and reports why", async () => {
+  const errors: string[] = [];
+  const refused = {
+    fetchStream: () => Promise.resolve(new Response("")),
+    request: () => Promise.reject(new Error("stop refused")),
+  } as unknown as ApiClient;
+  let detail!: ReturnType<typeof create>;
+  await act(async () => {
+    detail = create(<EvolveDetail
+      client={refused}
+      onError={(message) => errors.push(message)}
+      onRunChanged={() => {}}
+      run={run()}
+    />);
+  });
+
+  await act(async () => { (stopButton(detail)!.props.onClick as () => void)(); });
+  assert.equal(nodeText(stopButton(detail)!).trim(), "停止");
+  assert.equal(stopButton(detail)!.props.disabled, false);
+  assert.deepEqual(errors, ["stop refused"]);
+
+  await act(async () => { detail.unmount(); });
+});
+
+test("the run card says its click opens the task panel, and still opens it", async () => {
+  const html = renderToStaticMarkup(<EvolveRuns onOpen={() => {}} runs={[run()]} />);
+  // Words on the card, not only a hover title: the affordance a reader acts on
+  // is the one they can see. The hint is a span inside main's opening button;
+  // .evolve-run-open is the button itself, so the two classes must stay apart.
+  assert.match(html, /evolve-run-panel-hint">打开任务面板</);
+  assert.match(html, /title="[^"]*打开任务面板/);
+  assert.match(html, /<button[^>]*class="evolve-run-open"[\s\S]*?evolve-run-panel-hint/);
+
+  const opened: string[] = [];
+  let runs!: ReturnType<typeof create>;
+  await act(async () => {
+    runs = create(<EvolveRuns onOpen={(id) => opened.push(id)} runs={[run()]} />);
+  });
+  const card = runs.root.findAll((node) =>
+    node.type === "button" && node.props.className === "evolve-run-open")[0]!;
+  await act(async () => { (card.props.onClick as () => void)(); });
+  assert.deepEqual(opened, ["run-1"]);
+
+  await act(async () => { runs.unmount(); });
+});
+
+test("the card hint yields to the clock, and the stop line is outside the scroller", async () => {
+  const css = await readFile(new URL("../src/styles/evolve.css", import.meta.url), "utf8");
+  // The card width follows the conversation column, which the open task panel
+  // narrows: below 400px the hint and the auto badge fold away so the elapsed
+  // clock keeps its width, while the title/accessible name still say both.
+  assert.match(css, /\.evolve-runs \{ container-type: inline-size; \}/);
+  const narrow = css.slice(css.indexOf("@container (max-width: 400px)"));
+  assert.match(narrow.slice(0, 240), /\.evolve-run-panel-hint,[\s\S]*?\.evolve-chip-auto \{ display: none; \}/);
+  // The opening button must never be hidden on a narrow card.
+  assert.doesNotMatch(narrow.slice(0, 240), /\.evolve-run-open\s*[,{]/);
+  // The hint is the AA-legible cue, not the faintest text on the card.
+  assert.match(css, /\.evolve-run-panel-hint \{[^}]*color: var\(--text-secondary\);/);
+  assert.match(css, /\.evolve-run-elapsed \{[^}]*min-width: 0;/);
+  // A fixed bar between the header and the scroll body cannot scroll away.
+  assert.match(css, /\.evolve-stop-bar \{[^}]*flex: 0 0 auto;/);
 });
 
 test("the overview's delta is the last step of the best staircase", () => {
@@ -320,17 +863,53 @@ test("a run past its clock budget marks the row rather than clipping the bar", (
   assert.match(html, /class="is-over"/);
 });
 
-test("a failed record states its error above the totals", () => {
+test("a legacy failed record is translated in the panel, with its detail only in English", () => {
+  const legacy = run({ error: "sidecar exited", status: "failed" });
+  const zh = renderToStaticMarkup(
+    <EvolveDetail
+      client={client}
+      onError={() => {}}
+      onRunChanged={() => {}}
+      run={legacy}
+    />,
+  );
+  assert.match(zh, /evolve-notice is-error/);
+  assert.match(zh, /搜索或评估失败/);
+  assert.doesNotMatch(zh, /sidecar exited/);
+
+  const previous = getLanguage();
+  try {
+    setLanguage("en");
+    const en = renderToStaticMarkup(
+      <EvolveDetail
+        client={client}
+        onError={() => {}}
+        onRunChanged={() => {}}
+        run={legacy}
+      />,
+    );
+    assert.match(en, /The search or its evaluation failed/);
+    assert.match(en, /sidecar exited/);
+  } finally {
+    setLanguage(previous);
+  }
+});
+
+test("a structured failure is translated in the panel too", () => {
   const html = renderToStaticMarkup(
     <EvolveDetail
       client={client}
       onError={() => {}}
       onRunChanged={() => {}}
-      run={run({ error: "sidecar exited", status: "failed" })}
+      run={run({
+        error: "the control plane restarted and this search was interrupted",
+        failure: { code: "service_restart", message: "the control plane restarted and this search was interrupted" },
+        status: "failed",
+      })}
     />,
   );
-  assert.match(html, /evolve-notice is-error/);
-  assert.match(html, /sidecar exited/);
+  assert.match(html, /服务已重启，搜索被中断/);
+  assert.doesNotMatch(html, /the control plane restarted/);
 });
 
 test("the chart draws a rising line and says what its axes mean", () => {
@@ -738,13 +1317,14 @@ test("the create dialog collects the task, the search and the pace on one form",
   assert.match(html, /OpenEvolve算法/);
   // Each search is one chip; its description is the illustrated card that
   // floats under the row, so the form stays short and the reading is on demand.
-  assert.equal((html.match(/class="evolve-algorithm-chip/g) ?? []).length, 2);
-  assert.equal((html.match(/evolve-algorithm-art is-/g) ?? []).length, 2);
+    assert.equal((html.match(/class="evolve-algorithm-chip/g) ?? []).length, 3);
+    assert.equal((html.match(/evolve-algorithm-art is-/g) ?? []).length, 3);
   // Neither card is laid out until a pointer or the keyboard asks for one;
-  // both stay in the DOM so `aria-describedby` resolves for both chips.
-  assert.equal((html.match(/class="evolve-algorithm-detail/g) ?? []).length, 2);
+    // all stay in the DOM so `aria-describedby` resolves for all three chips.
+    assert.equal((html.match(/class="evolve-algorithm-detail/g) ?? []).length, 3);
   assert.equal(html.includes("evolve-algorithm-detail is-open"), false);
   assert.match(html, /id="evolve-algorithm-detail-puct"/);
+    assert.match(html, /id="evolve-algorithm-detail-cdr"/);
   assert.match(html, /逐步改进/);
   assert.match(html, /搜索空间窄/);
   assert.match(html, /基于PUCT策略，优先扩展高潜力节点/);
@@ -1030,4 +1610,202 @@ test("a deployment that will not install says so instead of offering a dead butt
   );
   assert.match(html, /请联系管理员/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>准备运行时<\/button>/);
+});
+
+
+test("the parameter panel states the run limits without claiming to change them", () => {
+  // The panel edits the program's starting JSON. The same words name run-budget
+  // fields, so the dialog states the real limits and the budget arithmetic as a
+  // reference — and nothing more (#1346).
+  const html = renderToStaticMarkup(
+    <DirectionInput
+      chinese
+      onChange={() => {}}
+      value={{ baseline: JSON.stringify({ expansions: 40, maxSeconds: 30, ratio: 2 }), editable: ["ratio"] }}
+    />,
+  );
+
+  assert.match(html, /运行限制参考（不是本面板的设置）/);
+  assert.match(html, /检查点 3/);
+  assert.match(html, /助手/);
+  assert.match(html, /不会改变运行预算/);
+  // Folded at rest: the editor is what the panel is for, so the reference
+  // must not push it off the first screen. The summary still carries the
+  // bounds while closed.
+  const details = html.match(/<details[^>]*class="evolve-json-budget"[^>]*>/)?.[0] ?? "";
+  assert.equal(details.includes("open"), false);
+  assert.match(html, /expansions 1–40 次 · workers 1–8 个 · maxTokens 上限 600000 tokens · maxSeconds 固定 7200 秒/);
+  // Every limit is the server's own: the tool bound, the defaults and the
+  // per-call ceilings.
+  assert.match(html, /data-budget-field="expansions"/);
+  assert.match(html, /整数 1–40 次，步长 1/);
+  assert.match(html, /超出会被拒绝/);
+  assert.match(html, /data-budget-field="workers"/);
+  assert.match(html, /整数 1–8 个/);
+  assert.match(html, /expansions ≥ 4 × workers/);
+  assert.match(html, /data-budget-field="maxTokens"/);
+  assert.match(html, /上限 600000 tokens（服务端固定上限）/);
+  assert.match(html, /data-budget-field="maxTokensPerCall"/);
+  assert.match(html, /不可设置/);
+  assert.match(html, /PUCT 96000/);
+  assert.match(html, /OpenEvolve 128000/);
+  assert.match(html, /data-budget-field="maxSeconds"/);
+  assert.match(html, /服务端固定 7200 秒，不可设置/);
+
+  // The per-call ceiling leaves a different number of whole expansions, and the
+  // dialog shows all three derivations instead of one promised value.
+  assert.match(html, /data-budget-derivation="expansions"/);
+  assert.match(html, /关闭思考 16000 × n ≤ 600000，最多 37 次/);
+  assert.match(html, /PUCT 思考 96000，最多 6 次/);
+  assert.match(html, /OpenEvolve 思考 128000，最多 4 次/);
+  assert.match(html, /由检查点 3 的模型与思考设置决定/);
+
+  // A field with a budget name is described as a program field, not as a
+  // setting this dialog would rewrite.
+  assert.match(html, /data-param-field="expansions"/);
+  assert.match(html, /程序字段「expansions」/);
+  assert.match(html, /data-param-field="maxSeconds"/);
+  assert.match(html, /程序字段「maxSeconds」/);
+  assert.equal(html.includes("实际生效"), false);
+  assert.equal(html.includes("data-param-effective"), false);
+  assert.equal(html.includes("data-param-problem"), false);
+  // Internal tool names and literal translations stay out of the dialog.
+  for (const wording of ["checkpoint", "get_evolve_budget", "create_evolve_run", "工具边界", "花费闸门", "服务端默认值", "设计对话"]) {
+    assert.equal(html.includes(wording), false, `the panel must not say ${wording}`);
+  }
+  // An ordinary program field keeps the generic editor.
+  assert.equal(html.includes('data-param-field="ratio"'), false);
+
+  // Each budget-named row's hint is the description of that row's value input,
+  // and the reference block is labelled by its own heading rather than an
+  // aria-label that repeats it.
+  const described = html.match(/<input aria-describedby="([^"]+)" aria-label="expansions"/)?.[1];
+  assert.ok(described);
+  assert.match(html, new RegExp(`<p class="evolve-json-param-hint" data-param-field="expansions" id="${described}"`));
+  const titleId = html.match(/<h4 id="([^"]+-budget-title)">/)?.[1];
+  assert.ok(titleId);
+  assert.match(html, new RegExp(`aria-labelledby="${titleId}"`));
+  assert.equal((html.match(new RegExp(`id="${titleId}"`, "g")) ?? []).length, 1);
+});
+
+test("an object-valued budget name is described like a scalar one", () => {
+  // A candidate may hold an object under a budget-shaped name. The description
+  // has to reach the control that opens it, not only a scalar input.
+  const html = renderToStaticMarkup(
+    <DirectionInput
+      chinese
+      onChange={() => {}}
+      value={{ baseline: JSON.stringify({ expansions: { count: 41 } }), editable: [] }}
+    />,
+  );
+  const described = html.match(/<summary aria-describedby="([^"]+)">/)?.[1];
+  assert.ok(described, "the object summary must carry aria-describedby");
+  assert.match(html, new RegExp(`id="${described}"`));
+  assert.match(html, /程序字段「expansions」/);
+  assert.equal(html.includes("实际生效"), false);
+});
+
+test("a program field called expansions is honoured exactly as typed", async () => {
+  const sent: Array<string | undefined> = [];
+  let panel: ReturnType<typeof create> | undefined;
+  await act(async () => {
+    panel = create(
+      <DirectionInput
+        chinese
+        onChange={(direction) => sent.push(direction?.baseline)}
+        value={{ baseline: JSON.stringify({ expansions: 41 }), editable: ["expansions"] }}
+      />,
+    );
+  });
+  try {
+    // 41 is a legal field of an evolved program even though the run budget
+    // would refuse it; the panel neither rewrites nor blocks it.
+    assert.equal((panel!.root.findAllByProps({ "aria-label": "expansions" })).length, 1);
+    assert.equal(panel!.root.findAllByProps({ "aria-label": "expansions" })[0].props.value, "41");
+    assert.match(nodeText(panel!.toJSON()), /程序字段「expansions」/);
+    assert.equal(panel!.root.findAll((node) => String(node.props.className).includes("param-problem")).length, 0);
+
+    const field = () => panel!.root.findByProps({ "aria-label": "expansions" });
+    await act(async () => {
+      (field().props.onChange as (event: { target: { value: string } }) => void)({ target: { value: "42" } });
+    });
+    // The typed value is what the design conversation receives; the run budget
+    // is decided there, not here.
+    assert.equal(JSON.parse(sent.at(-1) ?? "{}").expansions, 42);
+    assert.equal((field().props.value as string), "42");
+    assert.equal(nodeText(panel!.toJSON()).includes("实际生效"), false);
+
+    // Folded at rest; opening it shows every limit and the derivation.
+    const details = panel!.root.findByType("details");
+    assert.equal(details.props.open, false);
+    await act(async () => {
+      (details.props.onToggle as (event: { currentTarget: { open: boolean } }) => void)({ currentTarget: { open: true } });
+    });
+    assert.equal(panel!.root.findByType("details").props.open, true);
+    const opened = nodeText(panel!.toJSON());
+    for (const text of ["整数 1–40 次", "整数 1–8 个", "上限 600000 tokens", "固定 7200 秒", "最多 37 次", "最多 6 次", "最多 4 次"]) {
+      assert.equal(opened.includes(text), true, `the opened reference must show ${text}`);
+    }
+  } finally {
+    await act(async () => { panel!.unmount(); });
+  }
+});
+
+test("a budget-named program field does not stop the design from starting", async () => {
+  let dialog: ReturnType<typeof create> | undefined;
+  await act(async () => {
+    dialog = create(
+      <EvolveCreateDialog
+        archived={false}
+        initialGoal="压缩并解压文本，往返完全无损"
+        initializing={false}
+        onClose={() => {}}
+        onInitialize={() => {}}
+        onSend={() => {}}
+        running={false}
+        status={{ canInitialize: true, state: "ready" }}
+      />,
+    );
+  });
+  const submit = () => dialog!.root.findAllByType("button")
+    .find((node) => node.props.className === "evolve-create-submit")!;
+  const byText = (text: string) => dialog!.root.findAllByType("button")
+    .find((node) => nodeText(node).includes(text))!;
+  try {
+    // The custom-parameters switch is the second one on the form.
+    const switches = dialog!.root.findAllByProps({ role: "switch" });
+    await act(async () => {
+      (switches[1]!.props.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+    });
+    await act(async () => { (byText("添加参数").props.onClick as () => void)(); });
+    const nameField = () => dialog!.root.findAllByProps({ "aria-label": "参数名" }).at(-1)!;
+    await act(async () => {
+      (nameField().props.onChange as (event: { target: { value: string } }) => void)({ target: { value: "expansions" } });
+    });
+    const scope = dialog!.root.findAll((node) => typeof node.props["aria-label"] === "string"
+      && String(node.props["aria-label"]).startsWith("参与搜索")).at(-1)!;
+    await act(async () => {
+      (scope.props.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+    });
+    const field = () => dialog!.root.findAll((node) => node.props["aria-label"] === "expansions").at(-1)!;
+    // A run budget would refuse 41 at the tool boundary; a program field may
+    // carry it, so the form stays sendable and the value stays as typed.
+    await act(async () => {
+      (field().props.onChange as (event: { target: { value: string } }) => void)({ target: { value: "41" } });
+    });
+    assert.equal(submit().props.disabled, false);
+    assert.equal(field().props.value, "41");
+    assert.match(nodeText(dialog!.toJSON()), /程序字段「expansions」/);
+    // The reference the panel adds is inside the dialog, with all three caps
+    // and the zh-CN terminology the rest of the surface uses.
+    assert.match(nodeText(dialog!.toJSON()), /最多 37 次/);
+    assert.match(nodeText(dialog!.toJSON()), /最多 6 次/);
+    assert.match(nodeText(dialog!.toJSON()), /最多 4 次/);
+    assert.match(nodeText(dialog!.toJSON()), /检查点 3/);
+    assert.equal(nodeText(dialog!.toJSON()).includes("checkpoint"), false);
+    assert.equal(nodeText(dialog!.toJSON()).includes("实际生效"), false);
+    assert.equal(nodeText(dialog!.toJSON()).includes("请先改正"), false);
+  } finally {
+    await act(async () => { dialog!.unmount(); });
+  }
 });

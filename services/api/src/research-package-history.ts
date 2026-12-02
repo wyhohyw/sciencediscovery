@@ -95,7 +95,7 @@ export function remapRunStreamId(streamId: string, ids: ResearchPackageIds): str
 
 /** Rewrite structured routing keys while leaving paths and textual evidence intact. */
 export function remapRunEvent<T>(value: T, ids: ResearchPackageIds): T {
-  const routing = new Set(["sessionId", "runId", "turnId", "parentTurnId", "parentRunId", "subagentId", "toolCallId", "executionId", "executionRunId", "workspaceId", "artifactId", "artifactVersionId", "environmentRevisionId", "messageId", "userMessageId", "assistantMessageId", "checkpointMessageId", "retryOfRunId", "promptManifestId", "reviewRunId", "claimId", "evidenceItemId"]);
+  const routing = new Set(["sessionId", "runId", "turnId", "parentTurnId", "parentRunId", "subagentId", "toolCallId", "executionId", "executionRunId", "workspaceId", "artifactId", "artifactVersionId", "environmentRevisionId", "messageId", "userMessageId", "assistantMessageId", "checkpointMessageId", "retryOfRunId", "wakeAfterRunId", "promptManifestId", "reviewRunId", "claimId", "evidenceItemId"]);
   for (const key of ["taskId", "checkpointId", "supersededBy", "reusedFromReviewId", "invocationId", "connectorInvocationId", "remoteJobId", "fileId", "parentRevisionId", "currentRevisionId", "projectId", "attachedMessageId"]) routing.add(key);
   const identityArrays = new Set(["annotationIds", "executionRunIds", "inputArtifactVersionIds", "artifactVersionIds", "reviewIds"]);
   const visit = (item: unknown, context = ""): unknown => {
@@ -103,6 +103,15 @@ export function remapRunEvent<T>(value: T, ids: ResearchPackageIds): T {
     if (!item || typeof item !== "object") return item;
     if (context === "references") {
       const reference = item as ComposerReference;
+      // `references` is not the composer's alone: a tool call's own record keeps its
+      // citation list under that key (`{refsource, reftype, pmid, note}`), which has no
+      // `id` and no `kind`. Rewriting it as a ComposerReference called
+      // `ids.id(undefined)`, threw inside `source.match`, and the server answered a
+      // valid import with 400 and that raw TypeError (#1520). Only a reference that
+      // actually carries an id is rewritten; anything else is walked and left as it is.
+      if (typeof (reference as { id?: unknown }).id !== "string") {
+        return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child, key)]));
+      }
       return { ...reference, id: ["skill", "dbrecord"].includes(reference.kind) ? reference.id : ids.id(reference.id),
         ...(reference.sessionId ? { sessionId: ids.id(reference.sessionId) } : {}),
         ...(reference.projectId ? { projectId: ids.id(reference.projectId) } : {}) };

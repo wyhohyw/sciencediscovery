@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { commitsOnEnter } from "../app/ime-enter.js";
 import { projectWithName } from "../app/project-name.js";
@@ -20,12 +20,15 @@ import type { WorkspaceActions } from "../app/use-workspace.js";
 import { byRecency, untitled } from "../app/session-order.js";
 import { formatStars, REPO_URL, useGithubStars } from "../app/use-github-stars.js";
 import { openFeedback } from "../feedback/open.js";
-import type { Project, Session } from "../api/types.js";
+import type { Project, Session, WorkbenchSearchResponse, WorkbenchSearchResult } from "../api/types.js";
+import { SearchDialog, type SearchKindFilter } from "./SearchDialog.js";
 import { TEXT } from "../text.js";
 import { PromptDialog } from "./PromptDialog.js";
 import { RowMenu, type MenuState } from "./RowMenu.js";
 import { sessionTitle } from "../app/session-title.js";
 import { SidebarToggle } from "./SidebarToggle.js";
+
+const migrationIcon = new URL("../assets/icons/migration.svg", import.meta.url).href;
 
 /** One rename in progress, whichever kind of row it started from. A Project
  *  and a Session both rename from a double-click and from their `⋯` menu, and
@@ -36,6 +39,12 @@ type Renaming =
 
 interface Props {
   actions: WorkspaceActions;
+  /** The field asks the workspace to run `GET /api/search`. The field is drawn
+   *  only when this is given: a column rendered without a workspace has nothing
+   *  to search. */
+  onSearch?: (query: string) => void;
+  /** A result was chosen: a Session opens, a Project switches, an artifact opens. */
+  onSearchOpen?: (result: WorkbenchSearchResult) => void;
   onExportSession?: (session: Session) => void;
   onImportSession?: () => void;
   /** The Project of the open Session, for the fold's highlight. */
@@ -49,28 +58,89 @@ interface Props {
   recent: Session[];
   /** Whether the open Session is running a task, which its row shows. */
   running?: boolean;
+  /** What `GET /api/search` answered for the current query, if anything. */
+  searchResults?: WorkbenchSearchResponse;
+  /** Why the last search failed, when it did. */
+  searchError?: string;
+  /** The query the results belong to; the field is controlled from the workspace. */
+  searchQuery?: string;
   sessionsByProject: Record<string, Session[]>;
+}
+
+/**
+ * What the row's menu offers for archiving, and what has to be said before the
+ * click.
+ *
+ * Kept as a function of the Session and the run state rather than inline in the
+ * menu, because "an archived Session offers 恢复", "a running one offers
+ * neither", and "archiving is not fully undone by 恢复" are the three rules a
+ * reviewer will check, and a portal is a poor place to check them.
+ */
+export function archiveActionFor(
+  session: Pick<Session, "archivedAt">,
+  running: boolean,
+): { disabled: boolean; hint?: string; label: string; note?: string } {
+  if (running) return { disabled: true, label: TEXT.menu.archive, note: TEXT.errors.archiveBlockedByRun };
+  // Archiving tears the Session's scientific-environment kernels down and drops
+  // persistent memory that was not written to disk; 恢复 clears `archivedAt` and
+  // nothing else. The confirmation dialog was removed on purpose — archiving is
+  // reversible enough to need no gate — so the consequence is a `hint`: shown
+  // while the pointer is on 归档, not left sitting in the menu.
+  if (session.archivedAt !== undefined) return { disabled: false, label: TEXT.menu.restore };
+  return { disabled: false, label: TEXT.menu.archive, hint: TEXT.errors.archiveTearsDownKernel };
 }
 
 function basename(session: Session): string {
   return sessionTitle(session.title);
 }
 
-/** The handoff's relative stamp: 15:46 today, then 1天前, 3天前, 1周前. */
-function stamp(session: Session): string {
+/** The local calendar date of an instant, as a whole-day index. Reading the
+ *  local components and normalizing them to UTC keeps a DST change from turning
+ *  one calendar day into 23 or 25 hours. */
+function calendarDay(time: number): number {
+  const date = new Date(time);
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+/** The row's relative stamp: 15:46 today, then 昨天, 1天前, 3天前, 1周前. */
+export function stamp(
+  session: Pick<Session, "createdAt" | "updatedAt">,
+  now = Date.now(),
+): string {
   const raw = session.updatedAt ?? session.createdAt;
   const time = Date.parse(raw);
   if (Number.isNaN(time)) return "";
-  const now = Date.now();
-  const minutes = Math.round((now - time) / 60000);
-  if (minutes < 60) return new Date(time).toLocaleTimeString(TEXT.languageTag, { hour: "2-digit", minute: "2-digit" });
-  const days = Math.floor(minutes / 60 / 24);
-  if (days < 1) return new Date(time).toLocaleTimeString(TEXT.languageTag, { hour: "2-digit", minute: "2-digit" });
+  const days = Math.round((calendarDay(now) - calendarDay(time)) / 86_400_000);
+  // "Today" is the same local calendar date, not "under 24 hours": 22:00
+  // yesterday and 15:46 today must not both read as a bare clock time.
+  if (days <= 0) return new Date(time).toLocaleTimeString(TEXT.languageTag, { hour: "2-digit", minute: "2-digit" });
+  if (days === 1) return TEXT.workspace.yesterday;
   if (days < 7) return TEXT.workspace.daysAgo(days);
   return TEXT.workspace.weeksAgo(Math.floor(days / 7));
 }
 
 const PAGE_SIZE = 6;
+
+/**
+ * The rows a folded list shows: its first page, plus the open Session when
+ * that one sits deeper in the list.
+ *
+ * The open Session is the row the reader is already using, so folding it away
+ * would make the column disagree with the page beside it. It is appended
+ * rather than inserted, which leaves the first page in its recency order and
+ * never pushes a newer row out to make room.
+ */
+function foldPage(sessions: readonly Session[], activeSessionId: string | undefined): readonly Session[] {
+  const first = sessions.slice(0, PAGE_SIZE);
+  if (activeSessionId === undefined || first.some((session) => session.id === activeSessionId)) return first;
+  const active = sessions.find((session) => session.id === activeSessionId);
+  return active === undefined ? first : [...first, active];
+}
+
+/** How many rows a folded list holds back; zero means it fits on one page. */
+function hiddenCount(sessions: readonly Session[], activeSessionId: string | undefined): number {
+  return sessions.length - foldPage(sessions, activeSessionId).length;
+}
 
 /**
  * The session column: 科研会话, one way in, then two lists that say what a
@@ -99,6 +169,11 @@ export function Sidebar({
   projects,
   recent,
   running,
+  searchError,
+  searchQuery = "",
+  searchResults,
+  onSearch,
+  onSearchOpen,
   sessionsByProject,
 }: Props) {
   const [menu, setMenu] = useState<MenuState>();
@@ -113,6 +188,38 @@ export function Sidebar({
    *  others. */
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const stars = useGithubStars();
+  /** Whether the dialog is open. The column spends no row on search any more:
+   *  the magnifier in the title row opens it over the page. */
+  const [searchOpen, setSearchOpen] = useState(false);
+  /** 全部 groups every hit by kind; a kind shows only that kind. */
+  const [searchKind, setSearchKind] = useState<SearchKindFilter>("all");
+  /** The magnifier that opened the dialog, so closing it returns the focus. */
+  const magnifier = useRef<HTMLButtonElement>(null);
+
+  /** Closing is one gesture wherever it starts — ×, the overlay, Escape: the
+   *  query clears and the focus goes back to what opened the dialog. Picking a
+   *  hit is not closing, because the app is about to move the reader somewhere. */
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchKind("all");
+    onSearch?.("");
+    magnifier.current?.focus();
+  };
+
+  useEffect(() => {
+    // The shortcut is bound to the window, and a renderer that has none (the
+    // component tests render on react-test-renderer) has nothing to bind to.
+    if (typeof document === "undefined") return;
+    // The palette shortcut every editor uses: Cmd+K on macOS, Ctrl+K elsewhere.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const anchor = (event: { clientX: number; clientY: number }) => ({
     x: event.clientX,
@@ -207,6 +314,33 @@ export function Sidebar({
                     label: TEXT.menu.rename,
                     onSelect: () => setRenaming({ kind: "session", session, value: sessionTitle(session.title) }),
                   },
+                  // Archiving is reversible — the Session waits in 设置 → 会话管理
+                  // and can be restored — so it runs without a confirmation
+                  // dialog. What it does *not* give back is a hint on this entry,
+                  // shown while the pointer is on it; a run in progress is refused
+                  // by the service with a 409, and that one is the menu's `note`,
+                  // because it is why the entry is inert.
+                  {
+                    disabled: archiveActionFor(session, running === true && active).disabled,
+                    ...(archiveActionFor(session, running === true && active).hint !== undefined
+                      ? { hint: archiveActionFor(session, running === true && active).hint as string }
+                      : {}),
+                    // A box with its lid, the same "put it away, it can come
+                    // back" idea as the 会话管理 page it lands on. Drawn inline
+                    // like the export glyph: the design has no icon font.
+                    icon: (
+                      <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="15">
+                        <rect height="4" rx="1" width="18" x="3" y="4" />
+                        <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8" />
+                        <path d="M10 12h4" />
+                      </svg>
+                    ),
+                    label: archiveActionFor(session, running === true && active).label,
+                    onSelect: () => {
+                      if (session.archivedAt === undefined) actions.archiveSession(session);
+                      else actions.restoreSession(session);
+                    },
+                  },
                   ...(onExportSession ? [{ icon: <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4" /></svg>, label: TEXT.researchPackage.export, onSelect: () => onExportSession(session) }] : []),
                   {
                     icon: "🗑",
@@ -214,6 +348,9 @@ export function Sidebar({
                     onSelect: () => void actions.deleteSession(session),
                   },
                 ],
+                ...(archiveActionFor(session, running === true && active).note !== undefined
+                  ? { note: archiveActionFor(session, running === true && active).note as string }
+                  : {}),
               })
             }
             title={TEXT.sessionBar.sessionMenu}
@@ -226,17 +363,20 @@ export function Sidebar({
     );
   };
 
-  /** A page of Sessions, then 显示更多 — the rule in every list here, so a
-   *  Project with a year of history cannot bury the one below it. */
+  /** A page of Sessions, then the number still behind it — the rule in every
+   *  list here, so a Project with a year of history cannot bury the one below
+   *  it. The control names what pressing it adds, so the cut cannot read as
+   *  Sessions that were deleted (Issue #1348). */
   const sessionList = (key: string, sessions: readonly Session[]) => {
-    const open = expanded.has(key);
-    const shown = open ? sessions : sessions.slice(0, PAGE_SIZE);
+    const ordered = byRecency(sessions);
+    const shown = expanded.has(key) ? ordered : foldPage(ordered, activeSessionId);
+    const hidden = ordered.length - shown.length;
     return (
       <>
         {shown.map((session) => sessionRow(session))}
-        {!open && sessions.length > PAGE_SIZE ? (
+        {hidden > 0 ? (
           <button className="side-more" onClick={() => showAll(key)} type="button">
-            {TEXT.sidebar.showMore}
+            {TEXT.sidebar.showMore(hidden)}
           </button>
         ) : null}
       </>
@@ -244,9 +384,26 @@ export function Sidebar({
   };
 
   return (
-    <aside className="sidebar">
+    <>
+      <aside className="sidebar">
       <div className="side-head">
         <span className="side-title">{TEXT.sidebar.title}</span>
+        {onSearch === undefined ? null : (
+          <button
+            aria-label={TEXT.sidebar.searchLabel}
+            className="side-head-button"
+            onClick={() => setSearchOpen(true)}
+            ref={magnifier}
+            title={TEXT.sidebar.searchLabel}
+            type="button"
+          >
+            <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round"
+              strokeWidth="1.8" viewBox="0 0 24 24" width="16">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m16.5 16.5 4 4" />
+            </svg>
+          </button>
+        )}
         {onToggleSidebar ? <SidebarToggle onClick={onToggleSidebar} open /> : null}
       </div>
 
@@ -256,12 +413,9 @@ export function Sidebar({
         </svg>
         <span>{TEXT.sidebar.newTask}</span>
       </button>
-        <div className="side-import-dropdown">
-          <button className="side-import-trigger" aria-label={TEXT.researchPackage.newOptions} aria-haspopup="menu" type="button">
-            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
-          </button>
-          <div className="side-import-menu" role="menu"><button className="ctx-item" role="menuitem" onClick={() => onImportSession?.()} type="button"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4" /></svg><span>{TEXT.researchPackage.import}</span></button></div>
-        </div>
+        <button className="side-new side-import-button" onClick={() => onImportSession?.()} type="button">
+          <img alt="" aria-hidden="true" src={migrationIcon} /><span>{TEXT.researchPackage.import}</span>
+        </button>
       </div>
 
       <div className="side-scroll">
@@ -280,7 +434,11 @@ export function Sidebar({
         {projects.length === 0 ? <div className="side-empty">{TEXT.sidebar.noProjects}</div> : null}
         {projects.map((project) => {
           const open = !folded.has(project.id);
-          const sessions = byRecency(sessionsByProject[project.id] ?? []);
+          const sessions = sessionsByProject[project.id] ?? [];
+          // A folded Project says its own rule above the page, so the size of
+          // the cut is visible before the control is pressed. Once expanded
+          // there is no rule to state.
+          const foldedPage = open && !expanded.has(project.id) && hiddenCount(sessions, activeSessionId) > 0;
           const editing = renaming?.kind === "project" && renaming.project.id === project.id;
           return (
             <div key={project.id}>
@@ -305,9 +463,10 @@ export function Sidebar({
                       <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
                     </svg>
                     <span className="label">{project.name}</span>
-                    <svg aria-hidden="true" className="chev" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" viewBox="0 0 24 24" width="14">
-                      <path d="M6 9l6 6 6-6" />
-                    </svg>
+                    {/* No chevron beside the name: the name itself is the fold
+                        control. `aria-expanded` above carries the state, so a
+                        `^`/`v` glyph beside it would only repeat what the row
+                        already says — and fold the name's own reading. */}
                   </button>
                 )}
                 <div className="side-actions">
@@ -347,11 +506,17 @@ export function Sidebar({
                   </button>
                 </div>
               </div>
-              {open
-                ? sessions.length === 0
-                  ? <div className="side-empty">{TEXT.sidebar.noTasks}</div>
-                  : sessionList(project.id, sessions)
-                : null}
+              {open ? (
+                <>
+                  {/* The fold's rule sits above the page it describes, on its own
+                      line: in the Project row it would squeeze the name on a
+                      narrow column each time the row's actions appear. */}
+                  {foldedPage ? <div className="side-project-rule">{TEXT.sidebar.pageRule(PAGE_SIZE)}</div> : null}
+                  {sessions.length === 0
+                    ? <div className="side-empty">{TEXT.sidebar.noTasks}</div>
+                    : sessionList(project.id, sessions)}
+                </>
+              ) : null}
             </div>
           );
         })}
@@ -422,6 +587,27 @@ export function Sidebar({
       ) : null}
 
       <RowMenu menu={menu} onClose={() => setMenu(undefined)} />
-    </aside>
+      </aside>
+
+      {searchOpen && onSearch !== undefined ? (
+        <SearchDialog
+          error={searchError}
+          kind={searchKind}
+          onClose={closeSearch}
+          onKind={setSearchKind}
+          onPick={(result) => {
+            setSearchOpen(false);
+            setSearchKind("all");
+            onSearchOpen?.(result);
+          }}
+          onQuery={(query) => {
+            onSearch(query);
+          }}
+          onRetry={() => onSearch(searchQuery.trim())}
+          query={searchQuery}
+          results={searchResults}
+        />
+      ) : null}
+    </>
   );
 }

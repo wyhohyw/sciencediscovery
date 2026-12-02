@@ -38,6 +38,9 @@ export interface ServerConfig {
   authToken: string;
   /** How `authToken` was obtained; startup output only echoes a managed token. */
   authTokenSource?: BootstrapTokenSource;
+  /** Account service used to verify the bearer on the loopback token route.
+   *  Empty means the route fails closed instead of handing out the token. */
+  accountsBaseUrl?: string;
   dataDir: string;
   host: string;
   /** Model catalog snapshot written at packaging time. It is the offline
@@ -220,6 +223,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
   return {
     authToken: authToken.token,
     authTokenSource: authToken.source,
+    accountsBaseUrl: (env.SCIENCE_AGENT_ACCOUNTS_URL ?? "").trim().replace(/\/+$/u, ""),
     dataDir,
     gatewayIdleTimeoutMs,
     gatewayTurnTimeoutMs,
@@ -243,7 +247,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     runnerUrl: env.SCIENCE_AGENT_RUNNER_URL?.trim().replace(/\/$/, "") || "http://127.0.0.1:4311",
     sampleSession: parseBooleanFlag(env.SCIENCE_AGENT_SAMPLE_SESSION, true),
     sshConfigPath: resolve(env.SCIENCE_AGENT_SSH_CONFIG_PATH?.trim() || resolve(homedir(), ".ssh/config")),
-    staticDir: resolve(repositoryRoot, env.SCIENCE_AGENT_WEB_DIR?.trim() || "apps/web/dist"),
+    staticDir: resolve(repositoryRoot, env.SCIENCE_AGENT_WEB_DIR?.trim() || "apps/desktop/dist"),
     workspaceUpload: {
       maxFileBytes: parseByteLimit(
         "SCIENCE_AGENT_WORKSPACE_UPLOAD_MAX_FILE_BYTES",

@@ -25,7 +25,7 @@ import pytest
 pytestmark = pytest.mark.science_tags(category='ut', os='linux', arch=('amd64', 'arm64'))
 from fastapi.testclient import TestClient
 
-from sciencediscovery_memory_graph import backend
+from sciencediscovery_memory_graph import backend, persistence, research_package
 from sciencediscovery_memory_graph.local_backend import LocalHandle
 
 
@@ -396,13 +396,23 @@ def test_graph_survives_restart_as_plain_text(tmp_path: Path) -> None:
     assert {"n1"} <= live
 
 
-def test_torn_final_line_is_skipped(tmp_path: Path) -> None:
-    h = _handle(tmp_path)
-    h.session().run("CREATE (:Task {task_id: 'ok'})")
-    with (tmp_path / "graph" / "nodes.jsonl").open("a") as fh:
-        fh.write('{"id":"n99","labels":["Task"],"pr')
-    rows = list(_handle(tmp_path).session().run("MATCH (n:Task) RETURN n.task_id AS id"))
-    assert [r["id"] for r in rows] == ["ok"]
+@pytest.mark.parametrize("tail", [b'{"id":"torn', b'{"id":"torn","props":{"name":"\xe4\xb8', b""])
+def test_repairs_tail_before_committing_more_nodes_and_edges(tmp_path: Path, tail: bytes) -> None:
+    with _handle(tmp_path).session() as s:
+        s.run("CREATE (a:Task {task_id: 'a'})-[:next]->(:Task {task_id: 'b'})")
+
+    for name in ("nodes.jsonl", "edges.jsonl"):
+        path = tmp_path / "graph" / name
+        data = path.read_bytes()
+        path.write_bytes(data + tail if tail else data.rstrip(b"\r\n"))
+
+    with _handle(tmp_path).session() as s:
+        assert s.run("MATCH ()-[r:next]->() RETURN count(r) AS c").single()["c"] == 1
+        s.run("MATCH (b:Task {task_id: 'b'}) CREATE (b)-[:next]->(:Task {task_id: 'c'})")
+
+    with _handle(tmp_path).session() as s:
+        rows = list(s.run("MATCH (a:Task)-[:next]->(b:Task) RETURN a.task_id AS src, b.task_id AS dst ORDER BY src"))
+        assert [(r["src"], r["dst"]) for r in rows] == [("a", "b"), ("b", "c")]
 
 
 def test_backend_is_a_setting_that_defaults_to_local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -472,3 +482,32 @@ def test_call_subquery_union_removes_duplicates(tmp_path: Path) -> None:
         "CALL { RETURN 1 AS x UNION RETURN 1 AS x UNION RETURN 2 AS x } RETURN x ORDER BY x"
     ))
     assert [r["x"] for r in rows] == [1, 2]
+
+
+def test_research_package_preserves_records_with_the_same_id_from_different_sources(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    router = backend.BackendRouter(local=_handle(tmp_path))
+    router.set_backend("local")
+    monkeypatch.setattr(backend, "_router", router)
+    for source in ("catalog-a", "catalog-b"):
+        persistence.upsert_tool_call(
+            task_id=f"tool-{source}", session_id="session", turn_id="turn",
+            tool_name="db_search", tool_type="mcp", result_count=1,
+            products=[{"product_type": "db_record", "source": source, "identifier": "REC-1"}],
+        )
+    snapshot = research_package.export_snapshot(["session"])
+
+    def check_records(graph: dict) -> None:
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        assert {nodes[edge["target"]]["properties"]["source"] for edge in graph["edges"]
+                if edge["type"] == "produces"} == {"catalog-a", "catalog-b"}
+        assert all(nodes[edge["source"]]["properties"]["task_id"] ==
+                   "tool-" + nodes[edge["target"]]["properties"]["source"]
+                   for edge in graph["edges"] if edge["type"] == "produces")
+
+    check_records(snapshot)
+    for node in snapshot["nodes"]:
+        node["properties"]["session_id"] = "imported"
+    research_package.import_snapshot(["imported"], **snapshot)
+    check_records(research_package.export_snapshot(["imported"]))
