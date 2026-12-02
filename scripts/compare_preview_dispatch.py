@@ -79,7 +79,9 @@ def run_sd(job):
         last = messages[-1]
         if last["role"] == "tool":
             assert last["tool_call_id"] == "preview-1"
-            return {"content": job.decide(json.loads(last["content"])).model_dump_json()}
+            received = json.loads(last["content"])
+            assert received["ok"]
+            return {"content": job.decide(received["result"]).model_dump_json()}
         assert last["role"] == "user" and tools[0]["function"]["name"] == TOOL
         return {"tool_calls": [{"type": "function", "id": "preview-1",
                  "function": {"name": TOOL, "arguments": "{}"}}]}

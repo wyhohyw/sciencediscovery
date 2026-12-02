@@ -1,6 +1,6 @@
 # CDR 与 OpenDDE Harness：当前流程对比
 
-2026-12-01。对应 `codex/cdr-sequence-search` 的 [v10 Design 交接](evolve-cdr.v10.md)。Harness 基准锁定 `fdab4f0ade76db41a300f1bab4c931540dc7a557`。下文的 72 次双流程对比记录来自 v9。
+2026-12-02。对应 `codex/cdr-sequence-search` 的 [v10 Design 交接](evolve-cdr.v10.md) 和 [v11 模型消息](evolve-cdr.v11.md)。Harness 基准锁定 `fdab4f0ade76db41a300f1bab4c931540dc7a557`。下文的 72 次双流程对比记录来自 v9。
 
 ## 当前共同流程
 
@@ -28,6 +28,8 @@ flowchart TD
 图展示当前共同支持的默认路径；用户停止、Runner 丢失，以及显式关闭 `skip_failed_cycles` 的情况仍可提前终止。Quality 调用失败或无效 schema 仍在提交前重试，候选 ID 缺项本身不触发重折叠。起点折叠完全失败的处理、全部输入类型及可选终局流程不由此图证明等价。
 
 ## 本轮已经对齐
+
+模型先看到当前技能目录，通过 `use_skill` 获取正文，再提交回答。相同技能的目录与正文可以逐项比较。SD 的任务字段、工具参数及 Design 的分步返回契约仍按本地执行器组装，因此真实模型可能作出不同决定。
 
 | 情况 | ScienceDiscovery 当前行为 | Harness 基准 / 验证 |
 | --- | --- | --- |
@@ -76,5 +78,6 @@ SD 使用真实引擎、阶段执行器和种群逻辑；Harness 使用真实编
 - [v8：空种群路由与 Quality 缺项准入](evolve-cdr.v8.md)
 - [v9：失败轮跳过、后续恢复和终态边界](evolve-cdr.v9.md)
 - [v10：Design 路线提交与正式生成清单](evolve-cdr.v10.md)
+- [v11：模型按需读取技能与消息验证](evolve-cdr.v11.md)
 
 以前版本的差异描述与 mock 报告保留为历史。第 05 步的交接行为以 v10 为准。

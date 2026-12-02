@@ -1351,7 +1351,8 @@ def _proposals(
         "",
         '{"mutations": [[["<chain>", 0, "X"]]]}',
     ])
-    text = complete(prompt)
+    design = getattr(complete, "design_for_skill", None)
+    text = design(prompt, POINT_SKILL) if callable(design) else complete(prompt)
     try:
         start, end = text.find("{"), text.rfind("}")
         parsed = json.loads(text[start:end + 1] if start >= 0 and end > start else text)
@@ -1388,7 +1389,8 @@ def _proposals_full(
         "",
         '{"mutations": [[["<chain>", 0, "X"]]]}',
     ])
-    text = complete(prompt)
+    design = getattr(complete, "design_for_skill", None)
+    text = design(prompt, FULL_SKILL) if callable(design) else complete(prompt)
     try:
         start, end = text.find("{"), text.rfind("}")
         parsed = json.loads(text[start:end + 1] if start >= 0 and end > start else text)

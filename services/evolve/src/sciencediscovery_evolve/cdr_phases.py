@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from . import cdr_harness_prompts as prompts
 from .cdr_harness_reflection import ReflectOutput
+from .cdr_skill_session import USE_SKILL, catalog_prompt, load_skill
 
 
 class PhaseError(RuntimeError):
@@ -56,6 +57,10 @@ class ParentDecision(BaseModel):
 
 class ParentOutput(BaseModel):
     parent_selection: ParentDecision
+
+
+class RouteSubmission(BaseModel):
+    skill_id: str = Field(min_length=1)
 
 
 @dataclass(frozen=True)
@@ -104,18 +109,23 @@ class CdrPhaseRunner:
         self.context: dict[str, Any] = {}
 
     def run(self, role: str, prompt: str, schema: type[BaseModel] | None = None, *,
-            route_ids: tuple[str, ...] = ()) -> dict:
+            route_ids: tuple[str, ...] = (), skill_ids: tuple[str, ...] | None = None) -> dict:
         if self.should_stop():
             raise PhaseError("the search was stopped")
         profile = PROFILES[role]
-        instructions = [profile.system, "Use only tools registered for this phase."]
-        instructions.append("Tool adapter: select structures by candidate_ids from the verified catalog. "
-            "Do not send structure paths or candidate databases. Registered tool schemas are authoritative; "
-            "the listed skills are already loaded inline, so no use_skill call is needed.")
-        for name in profile.skills:
-            instructions.append(f"<skill id={json.dumps(name)}>\n{self.skills[name]}\n</skill>")
-        if schema is not None:
-            instructions.append("Return one JSON object matching this schema:\n" + json.dumps(schema.model_json_schema()))
+        menu = skill_ids if skill_ids is not None else route_ids or profile.skills
+        documents = {name: self.skills[name] for name in profile.skills if name in menu}
+        output_schema = schema.model_json_schema() if schema is not None else {"type": "object"}
+        instructions = [profile.system.rstrip(),
+            "# Output schema\nReturn one JSON object only. It must satisfy this JSON schema: "
+            + json.dumps(output_schema, ensure_ascii=False, sort_keys=True)]
+        if documents:
+            instructions.append("# Skill handling\nSkills are advertised by name and description only. "
+                "Call use_skill with an exact catalog id before applying that skill. "
+                "Load only skills needed for this request; do not load the entire catalog.")
+            prompt += "\n\n" + catalog_prompt(documents)
+        instructions.append("Use only tools registered for this phase. Select structures by candidate_ids "
+                            "from the verified catalog. Do not send structure paths or candidate databases.")
         if role == "design":
             instructions.append("ScienceDiscovery adapter: the exact JSON shape in the host request is authoritative. "
                 "For a mutations request return its mutations array using the supplied 1-based positions. "
@@ -131,10 +141,15 @@ class CdrPhaseRunner:
                 "description": "Read the route IDs that the executor accepts for this submission.",
                 "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
             }})
+        skill_tools = [USE_SKILL] if documents else []
+        loaded: set[str] = set()
+        skill_turns = 0
+        missing_replies = 0
         remaining = int(self.config.get("phase_token_budget", 65536))
         deadline = time.monotonic() + float(self.config.get("phase_timeout_seconds", 900))
         tree_calls = 0
         calls_used = 0
+        ordinary_calls = 0
         resynthesised = False
         turn = 0
         while turn <= profile.turns:
@@ -143,7 +158,7 @@ class CdrPhaseRunner:
             if remaining <= 0 or time.monotonic() >= deadline:
                 raise PhaseError(f"{role} phase budget exhausted")
             # At the tool-round limit one final synthesis turn is still allowed.
-            message = self.chat(messages, definitions if turn < profile.turns else [],
+            message = self.chat(messages, (definitions if turn < profile.turns else []) + skill_tools,
                 max_tokens=min(24576, remaining), timeout=max(0.01, deadline - time.monotonic()))
             usage = message.get("_usage") or {}
             usage = usage if isinstance(usage, dict) else {}
@@ -165,8 +180,7 @@ class CdrPhaseRunner:
                         result = schema.model_validate(result).model_dump(mode="json")
                 except (PhaseError, ValidationError) as error:
                     # The harness agent loop synthesises a final answer rather than
-                    # failing the task on one unusable turn. Ask once more, without
-                    # tools and without spending a tool turn, then give up.
+                    # failing the task on one unusable turn. Allow one JSON repair.
                     if resynthesised:
                         raise PhaseError(f"{role}: {error}") from error
                     resynthesised = True
@@ -175,15 +189,36 @@ class CdrPhaseRunner:
                         "That answer was not usable. Reply with the JSON object the schema describes "
                         "and nothing else: no prose, no markdown fence, no tool call."})
                     continue
+                selected = result.get("skill_id")
+                if documents and (not loaded or (isinstance(selected, str) and selected in documents and selected not in loaded)):
+                    missing_replies += 1
+                    if missing_replies >= 3:
+                        raise PhaseError(f"{role}: required skill was not loaded")
+                    messages.extend([assistant, {"role": "user", "content":
+                        "Before submitting final JSON, load the relevant skill with use_skill. "
+                        "If submitting a skill_id from the catalog, load that skill."}])
+                    continue
                 self.emit({"type": "log", "level": "info", "message": f"{role} phase completed ({calls_used} tool calls)"})
                 return result
-            if turn >= profile.turns or not isinstance(calls, list):
+            if not isinstance(calls, list):
                 raise PhaseError(f"{role} exceeded its tool-turn limit")
-            if calls_used + len(calls) > profile.turns * 4:
-                raise PhaseError(f"{role} exceeded its tool-call limit")
             ids = [call.get("id") for call in calls if isinstance(call, dict)]
             if len(ids) != len(calls) or any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
                 raise PhaseError("invalid tool call IDs")
+            if any(not isinstance(call.get("function"), dict) for call in calls):
+                raise PhaseError("invalid tool call function")
+            ordinary = sum(call["function"].get("name") != "use_skill" for call in calls)
+            if ordinary:
+                if turn >= profile.turns:
+                    raise PhaseError(f"{role} exceeded its tool-turn limit")
+                turn += 1
+            else:
+                skill_turns += 1
+                if skill_turns > len(documents) + 3:
+                    raise PhaseError(f"{role} exceeded its use_skill budget")
+            if len(calls) > max(1, profile.turns * 4) or ordinary_calls + ordinary > profile.turns * 4:
+                raise PhaseError(f"{role} exceeded its tool-call limit")
+            ordinary_calls += ordinary
             messages.append(assistant)
             for call in calls:
                 if self.should_stop() or time.monotonic() >= deadline:
@@ -192,7 +227,7 @@ class CdrPhaseRunner:
                 name = function.get("name")
                 # A tool outside the phase's registry is this engine's own wiring
                 # fault, not something the model can answer differently.
-                if name not in allowed:
+                if name not in allowed and not (name == "use_skill" and documents):
                     raise PhaseError(f"tool is not allowed in {role}: {name}")
                 try:
                     if name == "analyze_evolution_tree":
@@ -202,28 +237,30 @@ class CdrPhaseRunner:
                     args = json.loads(function.get("arguments") or "{}")
                     if not isinstance(args, dict):
                         raise PhaseError("tool arguments must be an object")
-                    if name == "get_design_routes":
+                    if name == "use_skill":
+                        result = load_skill(args, documents, loaded)
+                    elif name == "get_design_routes":
                         if args:
                             raise ValueError("get_design_routes takes no arguments")
                         result = {"allowed_skill_ids": list(route_ids)}
                     else:
                         result = self.tools.execute(name, args, timeout=max(0.01, deadline - time.monotonic()))
+                    receipt = result if name == "use_skill" else {"ok": True, "result": result}
                 except Exception as error:
                     # Every harness tool answers a bad call with its error text and
                     # lets the agent try again; none of them ends the task. A phase
                     # that died on one rejected argument list threw away the whole
                     # search, which is what an empty candidate_ids list once did.
-                    result = {"available": False, "reason": str(error)}
+                    result = receipt = {"ok": False, "error": str(error)}
                 calls_used += 1
-                unavailable = isinstance(result, dict) and result.get("available") is False
+                unavailable = isinstance(result, dict) and (result.get("available") is False or result.get("ok") is False)
                 # Harness backends report failure text as `reason` (ours) or `result` (PLIP); show either.
-                detail = str((result.get("reason") or result.get("result") or "")) if unavailable else ""
+                detail = str(result.get("error") or result.get("reason") or result.get("result") or "") if unavailable else ""
                 reason = f" ({detail[:300]})" if detail else ""
                 self.emit({"type": "log", "level": "info", "message": f"{role} tool {name}: " +
                     ("unavailable" + reason if unavailable else "completed")})
                 messages.append({"role": "tool", "tool_call_id": call["id"],
-                                 "content": json.dumps(result, ensure_ascii=False, default=str)})
-            turn += 1
+                                 "content": json.dumps(receipt, ensure_ascii=False, default=str)})
         raise PhaseError(f"{role} did not complete")
 
     def analyze(self, config: dict) -> str:
@@ -268,8 +305,11 @@ class CdrPhaseRunner:
     def design(self, prompt: str) -> str:
         return json.dumps(self.run("design", prompt))
 
+    def design_for_skill(self, prompt: str, skill_id: str) -> str:
+        return json.dumps(self.run("design", prompt, skill_ids=(skill_id,)))
+
     def submit_route(self, prompt: str, legal: list[str]) -> str:
-        return json.dumps(self.run("design", prompt, route_ids=tuple(legal)))
+        return json.dumps(self.run("design", prompt, RouteSubmission, route_ids=tuple(legal)))
 
     def parent_selection(self, population: list[dict]) -> str:
         return str(self.run("parent_selection", "Select a current population parent. Higher score is better (score = -loss):\n" +

@@ -46,11 +46,13 @@ def reading(payload, **extra):
 
 def test_CDR10_design_route_lookup_is_scoped_to_one_submission():
     def chat(messages, tools, **kwargs):
-        if not tools:
+        if "get_design_routes" not in [tool["function"]["name"] for tool in tools]:
+            if len(messages) == 2:
+                return {"tool_calls": [read_catalog_skill(messages)]}
             return {"content": "{}"}
         assert [tool["function"]["name"] for tool in tools] == ["get_design_routes"]
         if messages[-1]["role"] == "tool":
-            assert json.loads(messages[-1]["content"]) == {"allowed_skill_ids": ["route-a"]}
+            assert json.loads(messages[-1]["content"]) == {"ok": True, "result": {"allowed_skill_ids": ["route-a"]}}
             return {"content": '{"skill_id":"route-a"}'}
         return {"tool_calls": [{"id": "lookup", "type": "function", "function": {
             "name": "get_design_routes", "arguments": "{}"}}]}
@@ -178,10 +180,81 @@ def tool_call(name, arguments=None, call_id="t1"):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments or {})}}
 
 
+def read_catalog_skill(messages):
+    match = re.search(r"\[`(local/[^`]+)`\]", messages[1]["content"])
+    assert match
+    return tool_call("use_skill", {"skill_id": match[1]}, "read-skill")
+
+
+def test_CDR11_catalog_is_scoped_and_each_session_requires_its_own_receipt():
+    transcript = []
+    def chat(messages, definitions, **kwargs):
+        last = messages[-1]
+        if len(messages) == 2:
+            assert "local/cdr-point-mutation" in last["content"]
+            assert "local/cdr-full-redesign" not in last["content"]
+            return {"content": '{"skill_id":"cdr-point-mutation"}'}
+        if last["role"] == "user":
+            return {"tool_calls": [
+                tool_call("use_skill", {"skill_id": "local/cdr-full-redesign"}, "unknown"),
+                read_catalog_skill(messages),
+                tool_call("use_skill", {"skill_id": "cdr-point-mutation"}, "duplicate")]}
+        receipts = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        transcript.append(receipts)
+        return {"content": '{"skill_id":"cdr-point-mutation"}'}
+    runner = CdrPhaseRunner(chat, CdrTools({}, lambda _: pytest.fail("local read dispatched")),
+                            {}, should_stop=lambda: False, emit=lambda _: None)
+    for _ in range(2):
+        assert json.loads(runner.submit_route("submit", [cdr.POINT_SKILL]))["skill_id"] == cdr.POINT_SKILL
+    assert len(transcript) == 2
+    for rejected, read, duplicate in transcript:
+        assert not rejected["ok"] and "disallowed" in rejected["error"]
+        assert read["ok"] and read["instructions"] == runner.skills[cdr.POINT_SKILL]
+        assert not duplicate["ok"] and "already loaded" in duplicate["error"]
+
+
+def test_CDR11_repeated_skill_only_turns_are_bounded():
+    calls = []
+    def chat(messages, definitions, **kwargs):
+        calls.append(True)
+        return {"tool_calls": [read_catalog_skill(messages)]}
+    runner = CdrPhaseRunner(chat, CdrTools({}, lambda _: pytest.fail("local read dispatched")),
+                            {}, should_stop=lambda: False, emit=lambda _: None)
+    with pytest.raises(PhaseError, match="use_skill budget"):
+        runner.run("quality", "inspect one document")
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("role", ["analyze", "design", "quality", "reflect"])
+def test_CDR11_wire_catalog_and_skill_body_match_reference(role):
+    pytest.importorskip("opendde_harness")
+    from opendde_harness.plugin.protein_design.agents.session import OpenDDEHarnessStructuredSession
+    from opendde_harness.plugin.protein_design.agents.skills import ProteinDesignSkillCatalog
+    from opendde_harness.memory_engine.skill_forge.loader import SkillLoader
+    from sciencediscovery_evolve.cdr_phases import PROFILES
+
+    reference = ProteinDesignSkillCatalog.builtin()
+    documents = [reference.require(name) for name in PROFILES[role].skills]
+    expected = OpenDDEHarnessStructuredSession(None, "unused")._user_message("example", documents)
+    def chat(messages, definitions, **kwargs):
+        if len(messages) == 2:
+            assert messages[1]["content"] == expected
+            assert all(doc.content not in m["content"] for doc in documents for m in messages)
+            return {"tool_calls": [read_catalog_skill(messages)]}
+        receipt = json.loads(messages[-1]["content"])
+        source = SkillLoader(documents=documents).load(receipt["qualified_id"])
+        assert receipt["instructions"] == source.content
+        return {"content": "{}"}
+    runner = CdrPhaseRunner(chat, CdrTools({}, lambda _: pytest.fail("unexpected backend")),
+                            {}, should_stop=lambda: False, emit=lambda _: None)
+    assert runner.run(role, "example") == {}
+
+
 def test_CDR4_001_real_transport_preserves_roles_tools_and_provider_fields(monkeypatch):
     requests, usage = [], []
     responses = iter([
-        {"role": "assistant", "content": None, "tool_calls": [tool_call("analyze_evolution_tree")], "response_items": [{"type": "opaque"}]},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call("analyze_evolution_tree"),
+         tool_call("use_skill", {"skill_id": "local/evolutionary-analysis"}, "s1")], "response_items": [{"type": "opaque"}]},
         {"role": "assistant", "content": '{"downstream_header":"grounded"}'},
     ])
     def respond(request, **kwargs):
@@ -196,7 +269,9 @@ def test_CDR4_001_real_transport_preserves_roles_tools_and_provider_fields(monke
     result = phase.run("reflect", "only supplied evidence", AnalyzeOutput)
     assert result["downstream_header"] == "grounded"
     assert requests[0]["messages"][0]["role"] == "system"
-    assert "evolutionary-analysis" in requests[0]["messages"][0]["content"]
+    assert "local/evolutionary-analysis" in requests[0]["messages"][1]["content"]
+    assert all(phase.skills["evolutionary-analysis"] not in m["content"] for m in requests[0]["messages"])
+    assert json.loads(requests[1]["messages"][4]["content"])["instructions"] == phase.skills["evolutionary-analysis"]
     assert requests[1]["messages"][2]["response_items"] == [{"type": "opaque"}]
     assert requests[1]["messages"][3]["role"] == "tool"
     assert requests[1]["messages"][3]["tool_call_id"] == "t1"
@@ -218,7 +293,8 @@ def test_CDR4_002_reflection_tool_failure_is_explicit_and_tree_is_called_once():
     def chat(messages, definitions, **kwargs):
         snapshots.append(copy.deepcopy(messages))
         if len(snapshots) <= 2:
-            return {"role": "assistant", "content": None, "tool_calls": [tool_call("analyze_evolution_tree", call_id=str(len(snapshots)))]}
+            requests = [read_catalog_skill(messages)] if len(snapshots) == 1 else []
+            return {"role": "assistant", "content": None, "tool_calls": requests + [tool_call("analyze_evolution_tree", call_id=str(len(snapshots)))]}
         return {"content": '{"downstream_header":"uncertain"}'}
     def measure(payload):
         calls.append(payload)
@@ -344,6 +420,8 @@ def reflection_fixture():
 def test_CDR4_002_structured_reflection_is_used_by_the_next_design():
     designs, calls = [], []
     def chat(messages, definitions, **kwargs):
+        if len(messages) == 2:
+            return {"tool_calls": [read_catalog_skill(messages)]}
         system, prompt = messages[0]["content"], messages[1]["content"]
         calls.append(system)
         if "You are an antibody engineering analyst" in system:
@@ -461,6 +539,8 @@ def test_CDR4_002_a_prose_answer_is_asked_once_more_before_the_phase_fails():
     answers = iter(["ProTrek shows three homologs worth keeping.", '{"downstream_header":"recovered"}'])
 
     def chat(messages, definitions, **kwargs):
+        if len(messages) == 2:
+            return {"tool_calls": [read_catalog_skill(messages)]}
         prompts_seen.append(messages[-1]["content"])
         return {"content": next(answers)}
 
@@ -495,12 +575,12 @@ def test_CDR4_002_a_rejected_tool_call_is_answered_instead_of_ending_the_phase()
         if messages[-1]["role"] == "tool":
             answers.append(json.loads(messages[-1]["content"]))
             return {"content": '{"downstream_header":"recovered"}'}
-        return {"tool_calls": [tool_call("protrek_structure_search", {"candidate_ids": []})]}
+        return {"tool_calls": [read_catalog_skill(messages), tool_call("protrek_structure_search", {"candidate_ids": []})]}
     tools = CdrTools(cdr._config(baseline()), lambda p: pytest.fail("a rejected call must not reach the backend"))
     phase = CdrPhaseRunner(chat, tools, tools.config, should_stop=lambda: False, emit=lambda e: None)
     assert phase.run("analyze", "test", AnalyzeOutput)["downstream_header"] == "recovered"
-    assert answers[0]["available"] is False
-    assert "candidate_ids" in answers[0]["reason"]
+    assert answers[0]["ok"] is False
+    assert "candidate_ids" in answers[0]["error"]
 
 
 def test_CDR4_002_a_tool_loop_stops_at_the_harness_role_limit():
@@ -513,7 +593,7 @@ def test_CDR4_002_a_tool_loop_stops_at_the_harness_role_limit():
     with pytest.raises(PhaseError, match="tool-turn limit"):
         phase.run("analyze", "test", AnalyzeOutput)
     assert len(dispatched) == 4
-    assert turns[-1] == []
+    assert [tool["function"]["name"] for tool in turns[-1]] == ["use_skill"]
 
 
 def test_CDR4_001_http_round_trip_carries_tool_receipts_and_sums_usage():
@@ -523,7 +603,8 @@ def test_CDR4_001_http_round_trip_carries_tool_receipts_and_sums_usage():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             bodies.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
-            message = ({"role": "assistant", "tool_calls": [tool_call("protrek_sequence_search", {"entity": "target"})]}
+            message = ({"role": "assistant", "tool_calls": [read_catalog_skill(bodies[0]["messages"]),
+                       tool_call("protrek_sequence_search", {"entity": "target"})]}
                        if len(bodies) == 1 else {"role": "assistant", "content": '{"downstream_header":"verified"}'})
             payload = json.dumps({"choices": [{"message": message}],
                 "usage": {"total_tokens": 7, "completion_tokens": 3}}).encode()
@@ -542,7 +623,8 @@ def test_CDR4_001_http_round_trip_carries_tool_receipts_and_sums_usage():
         runner = CdrPhaseRunner(complete.chat, tools, tools.config, should_stop=lambda: False, emit=lambda e: None)
         assert runner.run("analyze", "test", AnalyzeOutput)["downstream_header"] == "verified"
         assert bodies[1]["messages"][-1]["role"] == "tool"
-        assert json.loads(bodies[1]["messages"][-1]["content"])["available"] is False
+        receipt = json.loads(bodies[1]["messages"][-1]["content"])
+        assert receipt["ok"] and receipt["result"]["available"] is False
         assert sum(cost.total for cost in costs) == 14
     finally:
         server.shutdown()
@@ -554,12 +636,16 @@ def test_CDR4_002_production_quality_role_uses_stub_evidence_and_commits_the_bat
     receipts = []
     def chat(messages, definitions, **kwargs):
         system = messages[0]["content"]
+        if len(messages) == 2 and "You are the Antibody Quality Agent" not in system:
+            return {"tool_calls": [read_catalog_skill(messages)]}
         if "You are an antibody engineering analyst" in system:
             result = {"downstream_header": "CDR1 configured"}
         elif "You are the Antibody Quality Agent" in system:
             if messages[-1]["role"] != "tool":
-                return {"tool_calls": [tool_call("check_antibody_developability", {"candidate_ids": ["c0", "c1"]})]}
-            receipts.append(json.loads(messages[-1]["content"]))
+                return {"tool_calls": [read_catalog_skill(messages), tool_call("check_antibody_developability", {"candidate_ids": ["c0", "c1"]})]}
+            receipt = json.loads(messages[-1]["content"])
+            assert receipt["ok"]
+            receipts.append(receipt["result"])
             result = {"results": {key: {"pass_check": True, "reasoning": "sequence-only check",
                 "overall_risk_level": "unknown"} for key in ("c0", "c1")}}
         else:
@@ -580,11 +666,13 @@ def test_CDR4_003_evolution_tool_receives_chain_local_cdr_history_and_skill_labe
     run_keys = []
     def chat(messages, definitions, **kwargs):
         system = messages[0]["content"]
+        if len(messages) == 2 and "You are the Antibody Reflection Agent" not in system:
+            return {"tool_calls": [read_catalog_skill(messages)]}
         if "You are an antibody engineering analyst" in system:
             result = {"downstream_header": "configured CDR"}
         elif "You are the Antibody Reflection Agent" in system:
             if messages[-1]["role"] != "tool":
-                return {"tool_calls": [tool_call("analyze_evolution_tree")]}
+                return {"tool_calls": [read_catalog_skill(messages), tool_call("analyze_evolution_tree")]}
             result = reflection_fixture()
         else:
             result = {"mutations": [[["D", 2, "W"]], [["D", 3, "F"]]]}
