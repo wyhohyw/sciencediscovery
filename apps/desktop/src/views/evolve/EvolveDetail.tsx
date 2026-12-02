@@ -424,6 +424,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
         <CandidateInspector
           best={best?.nodeIndex === selected.nodeIndex}
           candidate={selected}
+          cdr={run.algorithm === "cdr"}
           childCount={children}
           client={client}
           onClose={() => setSelectedIndex(undefined)}
@@ -529,6 +530,7 @@ function BudgetRow({ label, limit, text, value }: {
  *  score it beat. Undefined while nothing has beaten the baseline. Exported
  *  because it is the reading behind the delta and is testable without a DOM. */
 export function lastGain(view: EvolveRunView): number | undefined {
+  if (view.algorithm === "cdr") return undefined;
   let best = view.baselineScore ?? -Infinity;
   let previous = -Infinity;
   for (const candidate of view.candidates) {

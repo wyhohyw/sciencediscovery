@@ -130,7 +130,8 @@ def test_a_measured_gate_failure_keeps_its_score_off_the_population():
     evaluated = [event for event in events if event["type"] == "evaluated"]
     assert expanded["valid"] is True
     assert expanded["score"] == -2.2
-    assert evaluated[-1]["gateScore"] == -2.2
+    assert evaluated[-1]["reward"] == -2.2
+    assert "gateScore" not in evaluated[-1]
     assert all(event["accepted"] is False for event in events if event["type"] == "merged")
     assert events[-1]["bestNodeIndex"] is None
 

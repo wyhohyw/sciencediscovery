@@ -344,6 +344,9 @@ function placeholder(nodeIndex: number): EvolveCandidateView {
 /** The valid candidate with the highest acceptance-gate score. Failed nodes
  *  carry `null` and never win, even though they stay in the tree. */
 export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefined {
+  if (view.algorithm === "cdr") {
+    return view.candidates.find((candidate) => candidate.nodeIndex === view.bestNodeIndex);
+  }
   let best: EvolveCandidateView | undefined;
   let bestScore = -Infinity;
   for (const candidate of view.candidates) {
@@ -361,9 +364,9 @@ export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefi
 /** The headline score: what the run achieved, or the starting point while
  *  nothing has beaten it yet. */
 export function headlineScore(view: EvolveRunView): number | null {
-  return bestCandidate(view)?.gateScore
-    ?? bestCandidate(view)?.score
-    ?? view.baselineScore;
+  const best = bestCandidate(view);
+  if (view.algorithm === "cdr") return best?.score ?? null;
+  return best?.gateScore ?? best?.score ?? view.baselineScore;
 }
 
 export type Verdict = "accepted" | "cancelled" | "failed" | "rejected" | "violated";

@@ -2639,6 +2639,7 @@ export const EN: Text = {
       xAxis: "Expansions",
       best: "Best so far",
       significant: "Scored",
+      objective: "Objective score",
       test: "Test",
       failed: "Failed",
       belowBaseline: "Below baseline",
@@ -2648,6 +2649,8 @@ export const EN: Text = {
 
     inspector: {
       parent: "Parent",
+      sequenceChanges: "Substitutions from parent",
+      noSequenceChanges: "No substitutions were recorded for this candidate.",
       depth: "Depth",
       loading: "Reading source…",
       unavailable: "Source unavailable (it may have been pruned).",

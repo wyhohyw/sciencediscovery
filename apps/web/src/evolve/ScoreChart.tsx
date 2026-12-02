@@ -59,10 +59,12 @@ const PAD = { bottom: 22, left: 34, right: 12, top: 12 };
 
 export function ScoreChart({ view }: ScoreChartProps) {
   const { t } = useLocale();
+  const cdr = view.algorithm === "cdr";
   const series = collectSeries(view);
   const bounds = boundsOf(series, view);
 
-  if (!series.rollout.length && !series.gate.length) {
+  if (!series.rollout.length && !series.gate.length && !series.objective.length
+      && (!cdr || view.baselineScore === null && !series.failed.length)) {
     return <p className="evolve-chart-empty">{t("evolve.chart.empty")}</p>;
   }
 
@@ -120,7 +122,7 @@ export function ScoreChart({ view }: ScoreChartProps) {
           textAnchor="end">{t("evolve.chart.baseline")}</text>
       </>}
 
-      {bestPath
+      {!cdr && bestPath
         ? <path className="evolve-chart-line evolve-chart-best" d={bestPath} />
         : null}
 
@@ -139,18 +141,24 @@ export function ScoreChart({ view }: ScoreChartProps) {
         className="evolve-chart-dot evolve-chart-gate-dot"
         cx={x(point.index)} cy={y(point.value)} key={`g${point.index}`} r={3.5}
       />)}
-      {view.bestTestScore === undefined ? null : <circle
+      {series.objective.map((point) => <circle
+        className="evolve-chart-dot evolve-chart-gate-dot" cx={x(point.index)} cy={y(point.value)}
+        key={point.index} r={3.5}
+      ><title>{`#${point.index} · ${t("evolve.chart.objective")} ${point.value.toFixed(4)}`}</title></circle>)}
+      {cdr || view.bestTestScore === undefined ? null : <circle
         className="evolve-chart-test" cx={x(bounds.maxIndex)} cy={y(view.bestTestScore)} r={5}
       />}
     </svg>
     <figcaption className="evolve-chart-legend">
-      <span className="evolve-chart-key evolve-chart-key-best">{t("evolve.chart.best")}</span>
-      <span className="evolve-chart-key evolve-chart-key-gate">{t("evolve.chart.gate")}</span>
-      <span className="evolve-chart-key evolve-chart-key-rollout">{t("evolve.chart.rollout")}</span>
-      <span className="evolve-chart-key evolve-chart-key-test">
-        {t("evolve.chart.test")}
-        {view.bestTestScore === undefined ? "" : ` ${view.bestTestScore.toFixed(4)}`}
-      </span>
+      {cdr ? <span className="evolve-chart-key evolve-chart-key-gate">{t("evolve.chart.objective")}</span> : <>
+        <span className="evolve-chart-key evolve-chart-key-best">{t("evolve.chart.best")}</span>
+        <span className="evolve-chart-key evolve-chart-key-gate">{t("evolve.chart.gate")}</span>
+        <span className="evolve-chart-key evolve-chart-key-rollout">{t("evolve.chart.rollout")}</span>
+        <span className="evolve-chart-key evolve-chart-key-test">
+          {t("evolve.chart.test")}
+          {view.bestTestScore === undefined ? "" : ` ${view.bestTestScore.toFixed(4)}`}
+        </span>
+      </>}
       <span className="evolve-chart-key evolve-chart-key-failed">{t("evolve.chart.failed")}</span>
     </figcaption>
   </figure>;
@@ -160,14 +168,22 @@ export function ScoreChart({ view }: ScoreChartProps) {
 export function collectSeries(view: EvolveRunView): {
   failed: number[];
   gate: Point[];
+  objective: Point[];
   rollout: Point[];
 } {
   const gate: Point[] = [];
+  const objective: Point[] = [];
   const rollout: Point[] = [];
   const failed: number[] = [];
   for (const candidate of view.candidates) {
     if (!candidate.valid) {
       failed.push(candidate.nodeIndex);
+      continue;
+    }
+    if (view.algorithm === "cdr") {
+      if (candidate.score !== null && Number.isFinite(candidate.score)) {
+        objective.push({ index: candidate.nodeIndex, value: candidate.score });
+      }
       continue;
     }
     // `gateScore` is absent on an engine that measures once and ranks on the
@@ -181,27 +197,29 @@ export function collectSeries(view: EvolveRunView): {
       rollout.push({ index: candidate.nodeIndex, value: rolloutValue });
     }
   }
-  return { failed, gate, rollout };
+  return { failed, gate, objective, rollout };
 }
 
 function boundsOf(
-  series: { gate: Point[]; rollout: Point[] },
+  series: ReturnType<typeof collectSeries>,
   view: EvolveRunView,
 ): { max: number; maxIndex: number; min: number } {
-  const values = [...series.gate, ...series.rollout].map((point) => point.value);
+  const cdr = view.algorithm === "cdr";
+  const values = [...series.gate, ...series.rollout, ...series.objective].map((point) => point.value);
   if (view.baselineScore !== null) values.push(view.baselineScore);
-  if (view.bestTestScore !== undefined) values.push(view.bestTestScore);
+  if (!cdr && view.bestTestScore !== undefined) values.push(view.bestTestScore);
   // The floor is the baseline, not zero: the story of the chart is the climb
   // above the starting point, and one dead candidate at 0 was compressing that
   // climb into the top tenth of the plot. Below-baseline dots clamp to the
   // floor in `y`. Without a baseline (old runs) fall back to the data range.
-  const min = view.baselineScore ?? (values.length ? Math.min(...values) : 0);
+  const low = values.length ? Math.min(...values) : 0;
+  const min = cdr ? low : view.baselineScore ?? low;
   const max = values.length ? Math.max(...values) : 1;
   // A flat run would otherwise divide by zero and draw every point on the axis.
   const pad = (max - min) * 0.1 || 0.05;
   return {
     max: max + pad,
     maxIndex: Math.max(1, ...view.candidates.map((candidate) => candidate.nodeIndex)),
-    min: Math.max(0, min - pad * 0.4),
+    min: cdr ? min - pad * 0.4 : Math.max(0, min - pad * 0.4),
   };
 }

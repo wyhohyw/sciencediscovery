@@ -946,6 +946,22 @@ test("the chart keeps the gate and the failures apart", () => {
   assert.match(html, /0\.6200/);
 });
 
+test("the CDR chart plots only the objective, including historical gate records", () => {
+  const cdr = {
+    ...view(), algorithm: "cdr", baselineScore: -0.4, bestNodeIndex: 1, bestTestScore: 0.2,
+    candidates: [
+      candidate({ nodeIndex: 1, score: -0.3, gateScore: -0.3 }),
+      candidate({ nodeIndex: 2, score: -0.2, accepted: false }),
+      candidate({ nodeIndex: 3, score: -0.8 }),
+    ],
+  };
+  assert.deepEqual(collectSeries(cdr).significant.map(point => point.value), [-0.3, -0.2, -0.8]);
+  const html = renderToStaticMarkup(<ScoreChart view={cdr} />);
+  assert.match(html, /目标分数/);
+  assert.doesNotMatch(html, /evolve-chart-test|class="evolve-chart-line"/);
+  assert.match(html, /#1 · 最优产物/);
+});
+
 test("pointing at a node names it, its generation and its score", async () => {
   let chart;
   await act(async () => { chart = create(<ScoreChart view={view()} />); });
@@ -1273,6 +1289,20 @@ test("the inspector explains a root instead of diffing it against nothing", () =
   );
   assert.match(html, /这是起点，没有父代/);
   assert.match(html, /evolve-drawer-meta">起点/);
+});
+
+test("CDR candidate details use the recorded substitutions", () => {
+  const html = renderToStaticMarkup(<CandidateInspector
+    cdr
+    candidate={candidate({ changeSummary: "D2CW", codeHash: "sha256:child" })}
+    childCount={0}
+    client={client}
+    onClose={() => {}}
+    runId="run-1"
+  />);
+  assert.match(html, /相对父代的替换/);
+  assert.match(html, /D2CW/);
+  assert.doesNotMatch(html, /代码变更|读取源码/);
 });
 
 test("the node drawer shows the score, the parent and one way to expand the diff", () => {

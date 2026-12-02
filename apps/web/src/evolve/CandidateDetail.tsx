@@ -35,6 +35,7 @@ import { collapseContext, diffLines, type DiffRow } from "./text-diff.js";
 
 export interface CandidateDetailProps {
   candidate: EvolveCandidateView;
+  cdr?: boolean;
   client: ApiClient;
   onClose: () => void;
   parent?: EvolveCandidateView;
@@ -43,11 +44,12 @@ export interface CandidateDetailProps {
 
 type Sources = { after: string; before: string } | "missing" | "loading";
 
-export function CandidateDetail({ candidate, client, onClose, parent, runId }: CandidateDetailProps) {
+export function CandidateDetail({ candidate, cdr = false, client, onClose, parent, runId }: CandidateDetailProps) {
   const { t } = useLocale();
   const [sources, setSources] = useState<Sources>("loading");
 
   useEffect(() => {
+    if (cdr) return;
     let cancelled = false;
     const own = candidate.codeHash;
     const from = parent?.codeHash;
@@ -71,7 +73,7 @@ export function CandidateDetail({ candidate, client, onClose, parent, runId }: C
       }
     })();
     return () => { cancelled = true; };
-  }, [candidate.codeHash, client, parent?.codeHash, runId]);
+  }, [candidate.codeHash, cdr, client, parent?.codeHash, runId]);
 
   const rows = typeof sources === "object"
     ? collapseContext(diffLines(sources.before, sources.after))
@@ -87,7 +89,7 @@ export function CandidateDetail({ candidate, client, onClose, parent, runId }: C
           {candidate.parentIndex === null ? "" : ` · ${t("evolve.stream.parent")} #${candidate.parentIndex}`}
           {` · d${candidate.depth}`}
         </p>
-        <h3 className="evolve-detail-title">{candidate.changeSummary || "—"}</h3>
+        {cdr ? null : <h3 className="evolve-detail-title">{candidate.changeSummary || "—"}</h3>}
       </div>
       <button className="evolve-detail-close" onClick={onClose} type="button">
         {t("evolve.detail.close")}
@@ -95,8 +97,10 @@ export function CandidateDetail({ candidate, client, onClose, parent, runId }: C
     </header>
 
     <dl className="evolve-detail-scores">
-      <div><dt>{t("evolve.chart.gate")}</dt><dd>{format(candidate.gateScore)}</dd></div>
-      <div><dt>{t("evolve.chart.rollout")}</dt><dd>{format(candidate.rolloutScore ?? candidate.score)}</dd></div>
+      {cdr ? <div><dt>{t("evolve.chart.objective")}</dt><dd>{format(candidate.score)}</dd></div> : <>
+        <div><dt>{t("evolve.chart.gate")}</dt><dd>{format(candidate.gateScore)}</dd></div>
+        <div><dt>{t("evolve.chart.rollout")}</dt><dd>{format(candidate.rolloutScore ?? candidate.score)}</dd></div>
+      </>}
       <div><dt>visits</dt><dd>{candidate.visits}</dd></div>
       {/* Only when a judged prior actually rated this one. Rendering a dash for
           every run without the factor would put an empty column in front of
@@ -111,6 +115,8 @@ export function CandidateDetail({ candidate, client, onClose, parent, runId }: C
         : null}
     </dl>
 
+    {cdr && candidate.valid && candidate.accepted === false && candidate.reason
+      ? <p className="evolve-detail-note">{candidate.reason}</p> : null}
     {candidate.valid ? null : <section className="evolve-detail-error">
       <h4>{t("evolve.detail.error")}</h4>
       {/* The full text, not a truncation: the tail of a traceback is usually
@@ -120,6 +126,12 @@ export function CandidateDetail({ candidate, client, onClose, parent, runId }: C
 
     {candidate.parentIndex === null
       ? <p className="evolve-detail-note">{t("evolve.detail.noParent")}</p>
+      : cdr ? <section className="evolve-detail-diff">
+        <h4>{t("evolve.detail.sequenceChanges")}</h4>
+        <p className="evolve-detail-note">{candidate.changeSummary
+          ? <code style={{ overflowWrap: "anywhere" }}>{candidate.changeSummary}</code>
+          : t("evolve.detail.noSequenceChanges")}</p>
+      </section>
       : directed ? <section className="evolve-fields">
         <h4>{t("evolve.detail.fields")}</h4>
         {changes.length === 0

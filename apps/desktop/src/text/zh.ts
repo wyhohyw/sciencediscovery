@@ -2691,6 +2691,7 @@ export const ZH = {
       xAxis: "扩展次数",
       best: "最优产物",
       significant: "得分节点",
+      objective: "目标分数",
       test: "测试",
       failed: "失败",
       belowBaseline: "低于基线",
@@ -2700,6 +2701,8 @@ export const ZH = {
 
     inspector: {
       parent: "父代",
+      sequenceChanges: "相对父代的替换",
+      noSequenceChanges: "这次运行未记录该候选的替换。",
       depth: "深度",
       loading: "正在读取源码…",
       unavailable: "源码不可用（可能已被清理）。",

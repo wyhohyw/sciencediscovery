@@ -160,7 +160,7 @@ class CdrEngine:
             code_chars=len(seed.sequence),
         ))
         if seed_measured:
-            emit(events.evaluated(0, float(seed_score), {}, gate_score=float(seed_score)))
+            emit(events.evaluated(0, float(seed_score), {}))
         if not seed_admitted:
             emit(events.log("warn", seed_error or "the starting sequence was not scored"))
 
@@ -284,7 +284,7 @@ class CdrEngine:
             backbone=seed_reading.get("backbone_pdb"), metrics=seed_reading.get("metrics") or {}, gate=seed_error)
         emit(events.seeded(0, seed.score, code_hash=_digest(seed.sequence), code_chars=len(seed.sequence)))
         if seed_measured:
-            emit(events.evaluated(0, seed.score, {}, gate_score=seed.score))
+            emit(events.evaluated(0, seed.score, {}))
         if not seed_admitted:
             emit(events.log("warn", seed_error or "the starting sequence was not scored"))
         population = [seed] if seed_admitted else []
@@ -945,7 +945,7 @@ def _publish(
         error=None if measured and not why else (why or "not scored"),
     ))
     if measured:
-        emit(events.evaluated(node, float(value), {}, gate_score=float(value)))
+        emit(events.evaluated(node, float(value), {}))
     return measured and not why
 
 

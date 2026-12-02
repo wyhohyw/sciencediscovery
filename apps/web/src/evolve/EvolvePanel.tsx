@@ -59,7 +59,7 @@ export interface EvolvePanelProps {
 
 export function EvolvePanel({ client, onClose, onError, onRunChanged, run }: EvolvePanelProps) {
   const { t } = useLocale();
-  const [view, setView] = useState<EvolveRunView>(() => ({ ...emptyRunView(), status: run.status }));
+  const [view, setView] = useState<EvolveRunView>(() => ({ ...emptyRunView(), algorithm: run.algorithm, status: run.status }));
   const [stopping, setStopping] = useState(false);
   // The canvas is the default and the table is a peer, not a fallback: a canvas
   // is unreachable to a keyboard and invisible to a screen reader, so the two
@@ -207,6 +207,7 @@ export function EvolvePanel({ client, onClose, onError, onRunChanged, run }: Evo
         </div>
         {selected ? <CandidateDetail
           candidate={selected}
+          cdr={run.algorithm === "cdr"}
           client={client}
           onClose={() => setSelectedIndex(undefined)}
           parent={selected.parentIndex === null

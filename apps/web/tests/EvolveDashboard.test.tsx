@@ -35,7 +35,9 @@ import { formatDuration } from "../src/evolve/BudgetBar.js";
 import { EvolveRunCard } from "../src/evolve/EvolveRunCard.js";
 import { LocaleProvider } from "../src/i18n/LocaleProvider.js";
 import { CandidateStream, verdictOf } from "../src/evolve/CandidateStream.js";
-import { collectSeries } from "../src/evolve/ScoreChart.js";
+import { CandidateDetail } from "../src/evolve/CandidateDetail.js";
+import { ScoreChart, collectSeries } from "../src/evolve/ScoreChart.js";
+import type { ApiClient } from "../src/api.js";
 import { collapseContext, diffLines } from "../src/evolve/text-diff.js";
 import { emptyRunView, type EvolveCandidateView, type EvolveRunView } from "../src/evolve/model.js";
 
@@ -83,6 +85,33 @@ test("a failed expansion is a point on the axis, not a gap in the line", () => {
   // was spent.
   assert.deepEqual(series.failed, [2]);
   assert.deepEqual(series.gate.map((point) => point.index), [1, 3]);
+});
+
+test("CDR renders historical and current measurements as one objective series", () => {
+  const state = view([
+    candidate({ score: -0.62, gateScore: -0.62 }),
+    candidate({ nodeIndex: 2, score: -0.8 }),
+  ], { algorithm: "cdr", baselineScore: -0.7 });
+  assert.deepEqual(collectSeries(state), {
+    failed: [], gate: [], rollout: [], objective: [
+      { index: 1, value: -0.62 }, { index: 2, value: -0.8 },
+    ],
+  });
+  const html = renderToStaticMarkup(createElement(ScoreChart, { view: state }));
+  assert.match(html, /Objective score -0\.8000/);
+  assert.doesNotMatch(html, /held-out gate|evolve-chart-key-rollout|evolve-chart-line/);
+});
+
+test("CDR candidate details show substitutions and the measured objective", () => {
+  const client = {} as ApiClient;
+  const html = renderToStaticMarkup(createElement(CandidateDetail, {
+    candidate: candidate({ changeSummary: "D2CW", score: -0.62, gateScore: -0.62 }),
+    cdr: true, client, onClose: () => {}, runId: "run",
+  }));
+  assert.match(html, /Substitutions from parent/);
+  assert.match(html, /D2CW/);
+  assert.match(html, /-0\.6200/);
+  assert.doesNotMatch(html, /held-out gate|Reading source/);
 });
 
 // --- ③ the stream --------------------------------------------------------------

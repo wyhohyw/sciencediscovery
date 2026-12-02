@@ -45,6 +45,7 @@ export interface CandidateInspectorProps {
   /** Whether this node is the best in the run. */
   best?: boolean;
   candidate: EvolveCandidateView;
+  cdr?: boolean;
   childCount: number;
   client: ApiClient;
   onClose: () => void;
@@ -55,6 +56,7 @@ export interface CandidateInspectorProps {
 export function CandidateInspector({
   best = false,
   candidate,
+  cdr = false,
   childCount,
   client,
   onClose,
@@ -66,6 +68,7 @@ export function CandidateInspector({
   const titleId = useId();
 
   useEffect(() => {
+    if (cdr) return;
     const own = candidate.codeHash;
     if (own === undefined) {
       setSources("missing");
@@ -92,7 +95,7 @@ export function CandidateInspector({
     return () => {
       cancelled = true;
     };
-  }, [candidate.codeHash, client, parent?.codeHash, runId]);
+  }, [candidate.codeHash, cdr, client, parent?.codeHash, runId]);
 
   // A new selection is a new node: the full-window source view of the old one
   // has nothing to do with it.
@@ -118,11 +121,14 @@ export function CandidateInspector({
     };
   }, [expanded]);
 
-  const rows = typeof sources === "object"
+  const rows = !cdr && typeof sources === "object"
     ? collapseContext(diffLines(sources.before, sources.after))
     : { hidden: 0, rows: [] };
-  const score = candidate.gateScore ?? candidate.score;
+  const score = cdr ? candidate.score : candidate.gateScore ?? candidate.score;
   const root = candidate.parentIndex === null;
+  const note = cdr
+    ? candidate.accepted === false && candidate.valid ? candidate.reason : undefined
+    : candidate.changeSummary || candidate.reason || candidate.error || (root ? TEXT.evolve.inspector.noParent : "—");
 
   return <div className="evolve-drawer">
     <header className="evolve-drawer-head">
@@ -154,7 +160,7 @@ export function CandidateInspector({
       <div className="evolve-drawer-tile is-score">
         <span aria-hidden="true" className="evolve-drawer-tile-icon"><TrophyGlyph size={20} /></span>
         <span className="evolve-drawer-tile-value">{candidate.valid ? formatScore(score) : "-"}</span>
-        <span className="evolve-drawer-tile-label">{TEXT.evolve.detail.score}</span>
+        <span className="evolve-drawer-tile-label">{cdr ? TEXT.evolve.chart.objective : TEXT.evolve.detail.score}</span>
       </div>
       <div className="evolve-drawer-tile is-children">
         <span aria-hidden="true" className="evolve-drawer-tile-icon"><ChildrenGlyph size={20} /></span>
@@ -163,12 +169,7 @@ export function CandidateInspector({
       </div>
     </div>
 
-    <p className="evolve-drawer-note">
-      {candidate.changeSummary
-        || candidate.reason
-        || candidate.error
-        || (root ? TEXT.evolve.inspector.noParent : "—")}
-    </p>
+    {note ? <p className="evolve-drawer-note">{note}</p> : null}
 
     {candidate.valid ? null : <section className="evolve-drawer-error">
       <h3>{TEXT.evolve.inspector.error}</h3>
@@ -177,7 +178,14 @@ export function CandidateInspector({
       <pre>{candidate.error || candidate.reason || "—"}</pre>
     </section>}
 
-    <section className="evolve-drawer-source">
+    {cdr ? <section className="evolve-drawer-source">
+      <header><h3>{TEXT.evolve.inspector.sequenceChanges}</h3></header>
+      <p className="evolve-drawer-note">
+        {root ? TEXT.evolve.inspector.noParent : candidate.changeSummary
+          ? <code style={{ overflowWrap: "anywhere" }}>{candidate.changeSummary}</code>
+          : TEXT.evolve.inspector.noSequenceChanges}
+      </p>
+    </section> : <section className="evolve-drawer-source">
       <header>
         <h3>{TEXT.evolve.detail.source}</h3>
         <button
@@ -195,7 +203,7 @@ export function CandidateInspector({
       {rows.hidden > 0 ? <p className="evolve-source-hidden">
         {TEXT.evolve.inspector.hidden(rows.hidden)}
       </p> : null}
-    </section>
+    </section>}
 
     {!expanded ? null : createPortal(
       <div
