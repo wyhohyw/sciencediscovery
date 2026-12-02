@@ -97,6 +97,9 @@ The validator reads every dependency and exact pin directly from
 If no environment passes, create or update one on the same Runner with
 `environment_create` / `environment_install`, then probe it again. For a remote
 Runner, push any workspace-local wheel before installing it.
+`typing-extensions` follows the same path as the other requirements. When it is
+missing, install it with `environment_install` using `manager="pip"` on the
+selected named environment, then rerun the probe.
 
 If `environment_list` or `environment_create` returns HTTP 400, stop calling
 those tools. Do not retry them and do not use `run_sandbox_pipeline.sh`, which
@@ -119,9 +122,9 @@ Do not pip-install into `/home/miniconda3`. `npus` stays `"0"` because the
 visible device is physical NPU 1. Do not select physical cards 0, 5, or 6.
 `target_pdb`, `framework_pdb`, and model paths in `config.json` must be
 workspace-relative. Copy model trees with `cp -a`; a symlink outside the
-workspace is rejected. `typing_extensions` is bundled in this skill's `vendor`
-directory; the manager and `run_full_antibody_pipeline.sh` put that directory
-on `PYTHONPATH` before importing `sharker`. Do not pip-install it. Keep the
+workspace is rejected. The fallback interpreter must already provide
+`typing_extensions`. If the dependency is missing, restore access to the
+managed environment tools before proceeding. Keep the
 existing CANN entries. For a short
 proof use `num_designs` 1, `protenix_n_sample` 1, `protenix_use_msa` false,
 `diffuser_t` 20, `final_step` 20, and seed `42`. Submit once, then wait with

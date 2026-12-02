@@ -307,29 +307,6 @@ class SandboxConfigTests(unittest.TestCase):
             errors = manager.sharker_import_errors(cfg)
             self.assertTrue(any("broken sharker" in item for item in errors), errors)
 
-    def test_sharker_import_uses_bundled_typing_extensions(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            app_dir = root / "mindscience" / "MindSPONGE" / "applications"
-            rf_dir = app_dir / "rf_diffusion"
-            package = rf_dir / "env" / "sharker"
-            package.mkdir(parents=True)
-            (package / "__init__.py").write_text(
-                "import pathlib\n"
-                "import typing_extensions\n"
-                "location = pathlib.Path(typing_extensions.__file__).resolve()\n"
-                "if 'vendor' not in location.parts:\n"
-                "    raise SystemExit('typing_extensions came from ' + str(location))\n",
-                encoding="utf-8",
-            )
-            cfg = {
-                "app_dir": app_dir,
-                "rf_diffusion_dir": rf_dir,
-                "python": os.fspath(Path(os.sys.executable).resolve()),
-            }
-            with mock.patch.dict(os.environ, {"PYTHONPATH": ""}, clear=False):
-                self.assertEqual(manager.sharker_import_errors(cfg), [])
-
     def test_selected_environment_python_precedes_legacy_aliases(self) -> None:
         with mock.patch.dict(os.environ, {
             "SCIENCE_ENV_PYTHON": "/opt/science-env/bin/python",

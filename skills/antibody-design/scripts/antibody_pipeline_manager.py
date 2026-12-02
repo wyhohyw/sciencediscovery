@@ -442,19 +442,6 @@ def validate_paths(cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def bundled_python_path() -> str:
-    """Directory shipped with this skill that holds pure-Python imports the host conda env lacks."""
-    return str(Path(__file__).resolve().parent.parent / "vendor")
-
-
-def prepend_bundled_python_path() -> None:
-    """Make the bundled imports visible to this process and every child it execs."""
-    vendor = bundled_python_path()
-    current = [item for item in os.environ.get("PYTHONPATH", "").split(os.pathsep) if item]
-    if vendor not in current:
-        os.environ["PYTHONPATH"] = os.pathsep.join([vendor, *current])
-
-
 def sharker_import_errors(cfg: dict[str, Any]) -> list[str]:
     """Verify that the selected Python resolves sharker through RFdiffusion env."""
     python_bin = str(cfg.get("python", "")).strip()
@@ -463,7 +450,7 @@ def sharker_import_errors(cfg: dict[str, Any]) -> list[str]:
     if not executable_file(python_bin) or not sharker_init.is_file():
         return []
     app_dir = Path(cfg.get("app_dir", ""))
-    python_path = [bundled_python_path(), str(app_dir.parent.parent), str(rf_diffusion_dir / "env")]
+    python_path = [str(app_dir.parent.parent), str(rf_diffusion_dir / "env")]
     inherited = os.environ.get("PYTHONPATH", "")
     if inherited:
         python_path.append(inherited)
@@ -986,7 +973,6 @@ def run_cmd(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     cmd = command_for_full_run(cfg)
-    prepend_bundled_python_path()
     print("Launching sandbox pipeline:", flush=True)
     print("  " + " ".join(shlex.quote(item) for item in cmd), flush=True)
     os.execvp(cmd[0], cmd)
