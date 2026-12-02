@@ -47,6 +47,9 @@ class OfflineCdrEngine:
     name = "cdr_offline"
     requires_sandbox = False
 
+    def __init__(self, preview_seconds: float = 2) -> None:
+        self.preview_seconds = preview_seconds
+
     def run(self, spec, emit, should_stop):
         # Construct a new spec so supplied endpoints, scripts, sequences and options
         # can never turn a fixture run into a model or remote execution.
@@ -64,7 +67,7 @@ class OfflineCdrEngine:
             sequence = payload["sequence"]
             # Leave time to inspect the live panel and press Stop. Each worker
             # observes the same stop gate as the outer engine.
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + self.preview_seconds
             while time.monotonic() < deadline and not should_stop():
                 time.sleep(.05)
             return {"sequence": sequence, "score": scores[sequence], "ok": True, "error": "",

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { designDigest, evolveSummaryMarkdown } from "./design-artifacts.js";
+import { designDigest, designResultDigests, evolveSummaryMarkdown } from "./design-artifacts.js";
 
 test("the design digest matches the evaluator's run directory", () => {
   // python: hashlib.sha256(json.dumps(..., sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
@@ -9,6 +10,14 @@ test("the design digest matches the evaluator's run directory", () => {
   assert.equal(designDigest(code), "531881c00993");
   assert.equal(designDigest("not json"), undefined);
   assert.equal(designDigest("[1]"), undefined);
+});
+
+test("a measured result uses its candidate content hash before the legacy JSON digest", () => {
+  const code = '{"label":"中","weight":1.0}';
+  const codeHash = `sha256:${createHash("sha256").update(code).digest("hex")}`;
+  assert.deepEqual(designResultDigests(code, codeHash), [codeHash.slice(7, 19), "fa70f462a6e5"]);
+  assert.deepEqual(designResultDigests(code, "legacy"), ["fa70f462a6e5"]);
+  assert.deepEqual(designResultDigests("not JSON", codeHash), []);
 });
 
 test("the evolve summary names each recorded change and the best node", () => {

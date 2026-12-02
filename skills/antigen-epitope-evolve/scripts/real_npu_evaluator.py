@@ -369,7 +369,8 @@ exit $?
         })
         return 0
     try:
-        stage_design(root, row, digest)
+        source_digest = globals().get("_EVOLVE_CANDIDATE_SHA256")
+        stage_design(root, row, source_digest[:12] if source_digest else digest)
     except OSError:
         pass
     emit({

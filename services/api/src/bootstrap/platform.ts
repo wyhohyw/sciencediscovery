@@ -449,6 +449,7 @@ export function createPlatformServices(
         if (code === undefined) return;
         await publishMeasuredDesign({
           code,
+          codeHash,
           notify: (input) => provenanceRecorder.notifyArtifactRegistered(input),
           put: (bytes) => evolveCas.put(bytes),
           remoteCompute,

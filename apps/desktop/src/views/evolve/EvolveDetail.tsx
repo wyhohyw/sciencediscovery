@@ -61,6 +61,7 @@ const RESUME_ATTEMPTS = 3;
 
 /** Between resumes: long enough for a restarting server to listen again. */
 const RESUME_DELAY_MS = 2_000;
+const REPLAY_POLL_MS = 2_000;
 
 export interface EvolveDetailProps {
   client: ApiClient;
@@ -78,6 +79,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
     status: run.status,
   }));
   const cursor = useRef(0);
+  const lastStreamEventAt = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number>();
   const [stopping, setStopping] = useState(false);
   /** The task column at the whole window, so a long search tree and its goal
@@ -98,6 +100,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
   useEffect(() => {
     const controller = new AbortController();
     cursor.current = 0;
+    lastStreamEventAt.current = 0;
     setView({ ...emptyRunView(), algorithm: run.algorithm, status: run.status });
     setSelectedIndex(undefined);
     // Open from 0: the log is the source of truth, and replaying it is how a
@@ -114,6 +117,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
         received += 1;
         if (record.sequence <= cursor.current) return;
         cursor.current = record.sequence;
+        lastStreamEventAt.current = Date.now();
         setView((current) => reduceEvolveRecord(current, record));
       }, controller.signal)
         .then(() => {
@@ -152,14 +156,15 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
     setView((current) => adoptRunStatus(current, run.status));
   }, [run.status]);
 
-  // Small SSE frames can sit behind the proxy. The JSON fallback shares the
-  // stream cursor and waits for each request to finish before polling again.
+  // Load the opening snapshot, then poll during SSE silence.
   // Read once more on a terminal status to pick up the last persisted events.
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const active = isEvolveRunActive(run.status);
     const pull = async () => {
       try {
+        if (active && Date.now() - lastStreamEventAt.current < REPLAY_POLL_MS) return;
         const rows = await client.request<EvolveEventRecord[]>(
           `/api/evolve/runs/${encodeURIComponent(run.id)}/events?after=${cursor.current}`,
           { signal: controller.signal },
@@ -171,8 +176,8 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
       } catch {
         // A transient read failure leaves the cursor in place for the next pull.
       } finally {
-        if (!controller.signal.aborted && isEvolveRunActive(run.status)) {
-          timer = setTimeout(() => void pull(), 2_000);
+        if (!controller.signal.aborted && active) {
+          timer = setTimeout(() => void pull(), REPLAY_POLL_MS);
         }
       }
     };

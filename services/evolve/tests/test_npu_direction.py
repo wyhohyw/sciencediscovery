@@ -193,6 +193,16 @@ def test_the_candidate_is_data_for_the_fixed_program_and_each_job_is_new():
         program_with_candidate(FIXED, "print('rewrite')")
 
 
+def test_candidate_binding_preserves_the_source_hash_for_artifact_lookup(tmp_path):
+    from sciencediscovery_evolve.candidates import CandidateStore
+
+    source = '{"label":"中","weight":1.0}'
+    namespace = {}
+    exec(program_with_candidate("pass", source), namespace)
+    code_hash = CandidateStore(tmp_path).put("run", source)
+    assert namespace["_EVOLVE_CANDIDATE_SHA256"] == code_hash.removeprefix("sha256:")
+
+
 def test_a_failed_job_keeps_the_interpreter_line():
     ok, _metrics, reason = interpret_npu_job(
         {"status": "failed", "detail": "SyntaxError: from __future__ imports must occur at the beginning of the file"},
@@ -472,6 +482,22 @@ def test_a_reply_that_is_not_json_is_asked_again_inside_the_same_call():
 
     redraw_known(stuck, memory, logs.append, direction=direction)("start", 1)
     assert len(prompts) == REDRAW_LIMIT + 1
+
+
+@pytest.mark.parametrize("last,expected", [('{"weight":2}', '{"weight":2}'), ("invalid", "")])
+def test_extra_empty_reply_retries_validate_every_nonempty_reply(last, expected):
+    from sciencediscovery_evolve.directed_memory import REDRAW_LIMIT, EditMemory, redraw_known
+
+    memory = EditMemory()
+    memory.note_seed('{"weight":1}', 0.2)
+    replies = iter([""] * (REDRAW_LIMIT + 1) + ["not json", '{"weight":1}', last])
+
+    def complete(_prompt, _iteration):
+        return next(replies), "", None
+
+    result = redraw_known(complete, memory, lambda _: None, direction={"editable": ["weight"]})("draft", 1)
+    assert result[0] == expected
+    assert next(replies, None) is None
 
 
 def test_a_measured_edit_is_not_sent_to_the_runner_again():

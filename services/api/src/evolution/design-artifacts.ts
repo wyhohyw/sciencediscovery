@@ -70,7 +70,7 @@ export interface RegisteredDesign {
   version: ScientificArtifactVersion;
 }
 
-/** Same 12-hex prefix the NPU evaluator uses for `antigen-runs/<digest>`. */
+/** Legacy result directory ID, used by older runners. */
 export function designDigest(code: string): string | undefined {
   let parsed: unknown;
   try {
@@ -80,6 +80,13 @@ export function designDigest(code: string): string | undefined {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   return createHash("sha256").update(canonicalJson(parsed)).digest("hex").slice(0, 12);
+}
+
+export function designResultDigests(code: string, codeHash: string): string[] {
+  const legacyDigest = designDigest(code);
+  if (!legacyDigest) return [];
+  const sourceDigest = /^sha256:([a-f0-9]{12})[a-f0-9]{52}$/.exec(codeHash)?.[1];
+  return sourceDigest && sourceDigest !== legacyDigest ? [sourceDigest, legacyDigest] : [legacyDigest];
 }
 
 function canonicalJson(value: unknown): string {
@@ -127,6 +134,7 @@ function kindOf(path: string): { kind: ScientificArtifactKind; mediaType: string
  */
 export async function publishMeasuredDesign(options: {
   code: string;
+  codeHash: string;
   notify: (input: RegisteredDesign) => void;
   put: (bytes: Buffer) => Promise<DesignContent>;
   remoteCompute: RemoteComputeClient;
@@ -134,26 +142,27 @@ export async function publishMeasuredDesign(options: {
   sessionId: string;
   store: SessionStore;
 }): Promise<void> {
-  const digest = designDigest(options.code);
-  if (!digest) return;
+  const digests = designResultDigests(options.code, options.codeHash);
+  if (!digests.length) return;
   const session = options.store.getSession(options.sessionId);
   if (!session) return;
   const project = options.store.getProject(session.projectId);
   if (!project) return;
   const hostId = options.store.effectiveRunnerIds(options.sessionId).find((id) => id !== "local");
   if (hostId) {
-    const indexPath = `antigen_epitope/results/${digest}/index.json`;
-    try {
-      await syncRemoteWorkspace({
-        hostId,
-        input: { conflict: "overwrite", direction: "pull", paths: [indexPath] },
-        runnerClient: options.remoteCompute.runnerClient(hostId),
-        sessionId: options.sessionId,
-        store: options.store,
-      });
-      const index = JSON.parse(await readFile(join(options.store.workspacePath(options.sessionId), indexPath), "utf8")) as unknown;
-      const paths = listedPaths(index, digest);
-      if (paths.length) {
+    for (const digest of digests) {
+      const indexPath = `antigen_epitope/results/${digest}/index.json`;
+      try {
+        await syncRemoteWorkspace({
+          hostId,
+          input: { conflict: "overwrite", direction: "pull", paths: [indexPath] },
+          runnerClient: options.remoteCompute.runnerClient(hostId),
+          sessionId: options.sessionId,
+          store: options.store,
+        });
+        const index = JSON.parse(await readFile(join(options.store.workspacePath(options.sessionId), indexPath), "utf8")) as unknown;
+        const paths = listedPaths(index, digest);
+        if (!paths.length) continue;
         await syncRemoteWorkspace({
           hostId,
           input: { conflict: "overwrite", direction: "pull", paths },
@@ -161,12 +170,15 @@ export async function publishMeasuredDesign(options: {
           sessionId: options.sessionId,
           store: options.store,
         });
+        break;
+      } catch (error) {
+        if (digest === digests.at(-1)) {
+          apiLog.warn("design_artifact_pull_failed", {
+            errorMessage: shortErrorMessage(error),
+            searchId: options.runId,
+          });
+        }
       }
-    } catch (error) {
-      apiLog.warn("design_artifact_pull_failed", {
-        errorMessage: shortErrorMessage(error),
-        searchId: options.runId,
-      });
     }
   }
   await registerStagedDesigns({

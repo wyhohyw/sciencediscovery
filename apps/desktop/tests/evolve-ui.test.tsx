@@ -1116,7 +1116,7 @@ test("a round with no score yet is a blank spinning node and a stage bar", () =>
 });
 
 test("the live panel pulls only new events and keeps an interrupted round closed", async (context) => {
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const currentRun = run();
   currentRun.goal.scorecard.criteria = [{
     direction: "maximize",
@@ -1161,12 +1161,16 @@ test("the live panel pulls only new events and keeps an interrupted round closed
   let panel!: ReturnType<typeof create>;
   try {
     await act(async () => { panel = create(<Harness />); });
+    await act(async () => { context.mock.timers.tick(1_000); });
     await act(async () => {
       stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(selected)}\n\n`));
     });
     assert.equal(panel.root.findByType(RoundProgress).props.stage, "draft");
     assert.ok(panel.root.findAllByProps({ className: "evolve-tree-spinner" }).length > 0);
 
+    await act(async () => { context.mock.timers.tick(1_000); });
+    assert.equal(panel.root.findByType(RoundProgress).props.stage, "draft");
+    assert.equal(paths.length, 1, "a recent SSE event suppresses the fallback request");
     await act(async () => { context.mock.timers.tick(2_000); });
     assert.equal(panel.root.findByType(RoundProgress).props.stage, "protenix");
 

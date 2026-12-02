@@ -8,6 +8,7 @@ import { resolveProxyForUrl } from "@sciencediscovery/data-source";
 import { completeChatRequest } from "@sciencediscovery/model";
 import { EVOLVE_EDITABLE_LIMIT, evolveBaselineFields, evolveFieldIsSelectable, type EvolveDirectionInput, type ModelProfile, type Session } from "@sciencediscovery/schema";
 
+import { workspaceFileMetadata } from "../artifacts/index.js";
 import { parseProviderUsage } from "../provider-usage.js";
 import type { SessionStore } from "../store.js";
 import { endpointCanDisableThinking } from "./model-thinking.js";
@@ -25,9 +26,13 @@ export function directionFromEvolveStart(text: string): EvolveDirectionInput | u
   return { baseline: JSON.stringify(Object.fromEntries(fields)), editable };
 }
 
-export async function readWorkspaceEvolveStart(store: SessionStore, sessionId: string): Promise<string | undefined> {
+export async function readWorkspaceEvolveDirection(store: SessionStore, sessionId: string): Promise<EvolveDirectionInput | undefined> {
+  const root = store.workspacePath(sessionId);
   try {
-    return await readFile(join(store.workspacePath(sessionId), ...WORKSPACE_EVOLVE_START.split("/")), "utf8");
+    const metadata = await workspaceFileMetadata(root, WORKSPACE_EVOLVE_START);
+    if (!metadata || metadata.size > 256 * 1024) return undefined;
+    const text = await readFile(join(root, WORKSPACE_EVOLVE_START), "utf8");
+    return directionFromEvolveStart(text);
   } catch {
     return undefined;
   }
@@ -61,8 +66,6 @@ export function parseEvolveDirectionDraft(content: string): EvolveDirectionInput
 export async function draftEvolveDirection(
   store: SessionStore, session: Session, model: ModelProfile, apiToken: string, task: string, signal: AbortSignal,
 ): Promise<EvolveDirectionInput | undefined> {
-  const existing = directionFromEvolveStart(await readWorkspaceEvolveStart(store, session.id) ?? "");
-  if (existing) return existing;
   const startedAt = new Date().toISOString();
   const reply = await completeChatRequest(
     { ...model, apiToken, proxy: resolveProxyForUrl(store.resolveProxy(model.proxyPolicy), model.baseUrl) },

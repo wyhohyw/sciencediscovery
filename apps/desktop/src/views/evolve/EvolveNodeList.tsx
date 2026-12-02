@@ -37,28 +37,16 @@ export interface EvolveNodeListProps {
 }
 
 export function EvolveNodeList({ bestIndex, candidates, onSelect, selectedIndex }: EvolveNodeListProps) {
-  const rows = [...candidates].sort((left, right) => {
-    if (left.running) return 1;
-    if (right.running) return -1;
-    return left.nodeIndex - right.nodeIndex;
-  });
+  const rows = [...candidates].sort((left, right) =>
+    Number(Boolean(left.running)) - Number(Boolean(right.running)) || left.nodeIndex - right.nodeIndex);
   return <div className="evolve-node-list">
     <header className="evolve-node-list-head">{TEXT.evolve.detail.nodeList}</header>
     {rows.length === 0
       ? <p className="evolve-tree-empty">{TEXT.evolve.detail.treeEmpty}</p>
       : <ol className="evolve-node-rows">
         {rows.map((candidate, at) => {
-          const best = candidate.nodeIndex === bestIndex && candidate.valid && !candidate.running;
-          const score = candidate.gateScore ?? candidate.score;
-          const tone = candidate.running
-            ? "running"
-            : !candidate.valid
-              ? "failed"
-              : best
-                ? "best"
-                : candidate.gateScore === undefined ? "quiet" : "significant";
           if (candidate.running) {
-            return <li key="running">
+            return <li key={candidate.nodeIndex}>
               <div aria-label={TEXT.evolve.detail.pendingNode} className="evolve-node-row is-running" role="status">
                 <span aria-hidden="true" className="evolve-node-rank" />
                 <span aria-hidden="true" className="evolve-node-dot" />
@@ -69,6 +57,13 @@ export function EvolveNodeList({ bestIndex, candidates, onSelect, selectedIndex 
               </div>
             </li>;
           }
+          const best = candidate.nodeIndex === bestIndex && candidate.valid;
+          const score = candidate.gateScore ?? candidate.score;
+          const tone = !candidate.valid
+            ? "failed"
+            : best
+              ? "best"
+              : candidate.gateScore === undefined ? "quiet" : "significant";
           return <li key={candidate.nodeIndex}>
             <button
               aria-pressed={candidate.nodeIndex === selectedIndex}

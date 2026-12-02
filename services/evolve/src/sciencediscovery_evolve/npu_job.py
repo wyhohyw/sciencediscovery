@@ -147,7 +147,9 @@ def program_with_candidate(fixed: str, candidate: str) -> str:
     if not isinstance(parsed, dict):
         raise NpuJobError("the candidate is not a JSON object")
     encoded = json.dumps(parsed, separators=(",", ":"), sort_keys=True)
-    binding = "_EVOLVE_CANDIDATE = __import__('json').loads(" + repr(encoded) + ")"
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    binding = ("_EVOLVE_CANDIDATE = __import__('json').loads(" + repr(encoded) + ")\n"
+               f"_EVOLVE_CANDIDATE_SHA256 = {digest!r}")
     # A future import has to stay at the top of the file. The CDR evaluator
     # starts with one, and putting the binding above it makes every job die
     # with SyntaxError before it folds.

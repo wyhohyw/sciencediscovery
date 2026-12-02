@@ -288,7 +288,7 @@ import {
 } from "../artifact-dashboard.js";
 import { MEMORY_GRAPH_UNAUTHORIZED, mgLog, type ObserveUploadFilePayload } from "@sciencediscovery/memory";
 import { resolveProxyForUrl } from "@sciencediscovery/data-source";
-import { draftEvolveDirection, WORKSPACE_EVOLVE_START } from "../evolution/direction-draft.js";
+import { draftEvolveDirection, readWorkspaceEvolveDirection, WORKSPACE_EVOLVE_START } from "../evolution/direction-draft.js";
 import { apiLog, runLog } from "../logging.js";
 import { createMemoryWatch } from "../memory-watch.js";
 import { heapBudget } from "../heap-budget.js";
@@ -4363,22 +4363,28 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         const body = await readJson<{ task?: unknown }>(request);
         const task = typeof body.task === "string" ? body.task.trim() : "";
         if (!task || task.length > 8000) return sendError(response, 400, "Enter a task of 1–8000 characters.");
-        const model = store.getModel(store.resolveRuntimeSettings(sessionId).effective.modelId);
-        const apiToken = model && store.getModelApiToken(model.id);
-        if (!model || !apiToken) return sendError(response, 409, "Configure a model for this session to generate a draft.");
         const abort = new AbortController();
         response.once("close", () => abort.abort());
         const project = store.getProject(session.projectId);
         const hostId = project ? store.effectiveRunnerIds(sessionId).find((id) => id !== "local") : undefined;
         if (hostId) {
-          await syncRemoteWorkspace({
-            hostId,
-            input: { conflict: "overwrite", direction: "pull", paths: [WORKSPACE_EVOLVE_START] },
-            runnerClient: remoteCompute.runnerClient(hostId),
-            sessionId,
-            store,
-          }).catch(() => undefined);
+          try {
+            await syncRemoteWorkspace({
+              hostId,
+              input: { conflict: "overwrite", direction: "pull", paths: [WORKSPACE_EVOLVE_START] },
+              runnerClient: remoteCompute.runnerClient(hostId),
+              sessionId,
+              store,
+            });
+          } catch {
+            // A disconnected runner does not invalidate a local packaged draft.
+          }
         }
+        const existing = await readWorkspaceEvolveDirection(store, sessionId);
+        if (existing) return sendJson(response, 200, existing);
+        const model = store.getModel(store.resolveRuntimeSettings(sessionId).effective.modelId);
+        const apiToken = model && store.getModelApiToken(model.id);
+        if (!model || !apiToken) return sendError(response, 409, "Configure a model for this session to generate a draft.");
         const draft = await draftEvolveDirection(store, session, model, apiToken, task, abort.signal);
         if (!draft) return sendError(response, 502, "The model did not return a usable JSON draft.");
         sendJson(response, 200, draft);

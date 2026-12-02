@@ -1,7 +1,9 @@
 import socket
+from types import SimpleNamespace
 
 import pytest
 
+from sciencediscovery_evolve import cdr_offline
 from sciencediscovery_evolve.cdr_offline import OfflineCdrEngine
 from sciencediscovery_evolve.engine import RunSpec
 
@@ -15,7 +17,7 @@ def test_offline_run_keeps_real_selection_and_quality(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", deny_network)
     events = []
     spec = RunSpec("offline-test", "cdr", 4, "fixture", baseline_code="unusable")
-    OfflineCdrEngine().run(spec, events.append, lambda: False)
+    OfflineCdrEngine(preview_seconds=0).run(spec, events.append, lambda: False)
     expanded = [(e["parentIndex"], e["score"]) for e in events if e["type"] == "expanded"]
     assert expanded == [(0, .6), (0, .8), (2, .9), (2, .95)]
     assert [e["accepted"] for e in events if e["type"] == "merged"] == [True, True, True, False]
@@ -28,3 +30,15 @@ def test_offline_stop():
     events = []
     OfflineCdrEngine().run(RunSpec("stop", "cdr", 4, "fixture"), events.append, lambda: True)
     assert events[-1]["status"] == "stopped" and events[-1]["candidates"] == 0
+
+
+def test_offline_stop_during_preview_wait(monkeypatch):
+    events = []
+    sleeps = []
+    clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=sleeps.append)
+    monkeypatch.setattr(cdr_offline, "time", clock)
+
+    spec = RunSpec("stop-during-preview", "cdr", 4, "fixture")
+    OfflineCdrEngine().run(spec, events.append, lambda: bool(sleeps))
+    assert len(sleeps) == 1
+    assert events[-1]["status"] == "stopped"

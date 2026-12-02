@@ -362,16 +362,25 @@ def redraw_known(
             emit_log(log_line)
             asked = asked.rstrip() + "\n\n" + reason + "\n"
             result = complete(asked, iteration)
-        # An empty reply is not a program. Returning it here is what made a
-        # planned search stop on `rounds`: the framework had already counted
-        # the proposal. Ask a few more times inside this same call.
+        # The branch gives empty replies a second, bounded retry window.
+        # Only a validated reply can replace its last empty result.
         code = result[0] if isinstance(result, tuple) and result else result
-        extra = 0
-        while not str(code or "").strip() and extra < limit:
-            emit_log("the model returned nothing, so it does not take a run; asking again")
-            extra += 1
-            result = complete(asked, iteration)
-            code = result[0] if isinstance(result, tuple) and result else result
+        if str(code or "").strip():
+            return result
+        empty_log = "the model returned nothing, so it does not take a run; asking again"
+        log_line = empty_log
+        for _ in range(limit):
+            emit_log(log_line)
+            reply = complete(asked, iteration)
+            code = reply[0] if isinstance(reply, tuple) and reply else reply
+            if not str(code or "").strip():
+                result = reply
+                log_line = empty_log
+                continue
+            log_line, reason = memory.hold(str(code), direction)
+            if not reason:
+                return reply
+            asked = asked.rstrip() + "\n\n" + reason + "\n"
         return result
 
     return call
