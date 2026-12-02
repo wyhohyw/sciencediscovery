@@ -4346,6 +4346,16 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         return;
       }
 
+      const offlineCdrMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/evolve\/offline-cdr$/);
+      if (offlineCdrMatch && request.method === "POST") {
+        const id = decodePathParam(offlineCdrMatch[1]!, "sessionId");
+        const session = store.assertSessionWritable(id);
+        if ((await evolveAvailability.refresh()).state !== "ready") return sendError(response, 503, "Evolve is unavailable.");
+        const result = await evolveOrchestrator.startOfflineCdr(id, session.projectId);
+        if ("refusedBecause" in result) return sendError(response, 409, result.refusedBecause);
+        return sendJson(response, 201, result.run);
+      }
+
       const evolveDraftMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/evolve\/draft$/);
       if (evolveDraftMatch && request.method === "POST") {
         const sessionId = decodePathParam(evolveDraftMatch[1]!, "sessionId");

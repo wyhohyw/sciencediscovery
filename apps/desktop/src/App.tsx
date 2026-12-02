@@ -94,7 +94,7 @@ import { CheckpointRefusedProvider, CheckpointReplyProvider, type CheckpointRepl
 import { Composer, type SeededCommand } from "./views/Composer.js";
 import { ConfirmDialog } from "./views/ConfirmDialog.js";
 import { Conversation } from "./views/Conversation.js";
-import { draftEvolveDirection, retryEvolveRun } from "./api/evolve.js";
+import { draftEvolveDirection, retryEvolveRun, startOfflineCdr } from "./api/evolve.js";
 import { EvolveCreateDialog } from "./views/evolve/EvolveCreateDialog.js";
 import { IdeaTreeOverrideDialog } from "./views/idea/IdeaTreeOverrideDialog.js";
 import { defersIdeaSend } from "./idea/send-gate.js";
@@ -1900,6 +1900,12 @@ export function App({ initialToken }: Props) {
             : undefined}
           onInitialize={() => void evolve.initialize()}
           onRefreshStatus={evolve.refreshStatus}
+          onOfflineCdr={state.detail && evolveRetryAllowed ? async () => {
+            const run = await startOfflineCdr(client, state.detail!.id);
+            closeEvolveCreate();
+            showEvolveRun(run.id);
+            await refreshEvolve();
+          } : undefined}
           onSend={(command, direction) => {
             closeEvolveCreate();
             // The flags become a token in the composer, the task the sentence

@@ -73,6 +73,7 @@ export interface EvolveCreateDialogProps {
    *  still work. */
   onGenerateDirection?: (task: string, signal: AbortSignal) => Promise<EvolveDirectionInput>;
   onInitialize: () => void;
+  onOfflineCdr?: () => Promise<void>;
   /** Re-read the runtime when the form opens. The dialog is handed the state
    *  the app read earlier; a sidecar that died since then would otherwise
    *  still show 就绪, hide the "runtime cannot run the search" banner and let
@@ -100,6 +101,7 @@ export function EvolveCreateDialog({
   onClose,
   onGenerateDirection,
   onInitialize,
+  onOfflineCdr,
   onRefreshStatus,
   onSend,
   running,
@@ -110,6 +112,8 @@ export function EvolveCreateDialog({
   // spends real model calls before the user has seen a single checkpoint.
   const [confirm, setConfirm] = useState(initialCheckpointMode !== "auto");
   const [goal, setGoal] = useState(initialGoal ?? "");
+  const [startingOffline, setStartingOffline] = useState(false);
+  const [offlineError, setOfflineError] = useState("");
   const [customScope, setCustomScope] = useState(false);
   const [direction, setDirection] = useState<EvolveDirectionInput>();
   const chinese = getLanguage() === "zh-CN";
@@ -432,6 +436,24 @@ export function EvolveCreateDialog({
               </div>
 
               {blocked === undefined ? null : <p className="evolve-create-blocked">{blocked}</p>}
+              {algorithm === "cdr" && onOfflineCdr && (
+                <div>
+                  <button type="button" className="evolve-create-cancel"
+                    disabled={!ready || archived || activeRun || running || startingOffline}
+                    onClick={async () => {
+                      setStartingOffline(true);
+                      setOfflineError("");
+                      try { await onOfflineCdr(); }
+                      catch (cause) { setOfflineError(cause instanceof Error ? cause.message : String(cause)); }
+                      finally { setStartingOffline(false); }
+                    }}>
+                    {chinese ? "离线试跑" : "Run offline example"}
+                  </button>
+                  <p>{chinese ? "内置样例跑两轮，每轮并行测试两个候选。无需填写任务或配置模型。"
+                    : "Run two rounds with two parallel candidates each. Includes fixed inputs and model replies."}</p>
+                  {offlineError && <p role="alert">{offlineError}</p>}
+                </div>
+              )}
             </div>
           </div>
 

@@ -51,6 +51,10 @@ export function getEvolveStatus(client: ApiClient): Promise<EvolveStatus> {
   return client.request<EvolveStatus>("/api/evolve/status");
 }
 
+export function startOfflineCdr(client: ApiClient, sessionId: string): Promise<EvolveRun> {
+  return client.request(`/api/sessions/${encodeURIComponent(sessionId)}/evolve/offline-cdr`, { method: "POST" });
+}
+
 /** The first-run install. It resolves when the runtime reports ready, which
  *  can take minutes; the caller keeps its own pending state rather than
  *  inferring one from a status poll that has not moved yet. */

@@ -56,6 +56,7 @@ from .engine import Engine, RunSpec
 from .events import HEARTBEAT, EventStream, encode_ndjson
 from .logging_config import get_logger
 from .cdr_engine import CdrEngine
+from .cdr_offline import OfflineCdrEngine
 from .openevolve_engine import OpenEvolveEngine
 from .puct_engine import PuctEngine
 from .stub_engine import StubEngine
@@ -108,6 +109,7 @@ ENGINES: dict[str, Engine] = {
     "era": PuctEngine(),
     "openevolve": OpenEvolveEngine(),
     "cdr": CdrEngine(),
+    OfflineCdrEngine.name: OfflineCdrEngine(),
     "stub": StubEngine(),
 }
 

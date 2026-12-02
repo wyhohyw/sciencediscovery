@@ -54,6 +54,7 @@ import type { MemoryGraphSink } from "@sciencediscovery/memory";
 import { DatasetStagingError, casHash, needsData, stageDataset, type DatasetSource } from "./dataset.js";
 import type { RunTokenRegistry } from "./llm-proxy.js";
 import { isolationIssues } from "./preflight.js";
+import { OFFLINE_CDR, offlineCdrGoal } from "./offline-cdr.js";
 import { probeEvolveSandbox, toSidecarCapability, type EvolveSandboxCapability } from "./sandbox.js";
 import { EvolveSidecarError, type EvolveSidecarClient, type EvolveStopReason } from "./sidecar.js";
 import type { EvolutionStore } from "./store.js";
@@ -602,6 +603,19 @@ export class EvolveOrchestrator {
     return run;
   }
 
+  async startOfflineCdr(sessionId: string, projectId: string): Promise<RetryEvolveRunResult> {
+    if (this.retriesInFlight.has(sessionId)) return { refusedBecause: "A search is starting in this session." };
+    this.retriesInFlight.add(sessionId);
+    try {
+      if ((await this.store.listRuns(sessionId)).some(run => isEvolveRunActive(run.status))) {
+        return { refusedBecause: "This session already has an active search." };
+      }
+      return { run: await this.start({ sessionId, projectId, goal: offlineCdrGoal() }) };
+    } finally {
+      this.retriesInFlight.delete(sessionId);
+    }
+  }
+
   /**
    * Start a fresh run from a failed run's persisted goal.
    *
@@ -637,7 +651,7 @@ export class EvolveOrchestrator {
             + "Wait for it to finish, or stop it, before retrying this one.",
         };
       }
-      const isolation = isolationIssues(run.goal, await this.sandboxCapability());
+      const isolation = run.goal.engine === OFFLINE_CDR ? [] : isolationIssues(run.goal, await this.sandboxCapability());
       if (isolation.length) return { refusedBecause: isolation[0]!.message };
       // The run this retry replaces may still be executing over there — a run
       // adopted at boot is failed in the store while the sidecar keeps going —
@@ -699,14 +713,15 @@ export class EvolveOrchestrator {
       // Issued here and revoked in `finally`: the token's lifetime is the
       // search's, so a leaked one cannot outlive the thing it was for. The
       // provider key stays in this process and is never part of the spec.
-      const llmToken = this.runTokens?.issue(run.id, run.sessionId, run.goal.modelId ?? "", {
+      const offline = run.goal.engine === OFFLINE_CDR;
+      const llmToken = offline ? undefined : this.runTokens?.issue(run.id, run.sessionId, run.goal.modelId ?? "", {
         thinkingMode: run.goal.thinking,
         thinkingEffort: run.goal.thinkingEffort,
       });
       // Staged before the stream opens: a search whose dataset cannot be built
       // has nothing to measure, and finding that out at the first expansion
       // costs a model call and tells the user their candidate failed.
-      const engine = this.options.engine ?? run.goal.engine ?? run.goal.algorithm;
+      const engine = offline ? OFFLINE_CDR : this.options.engine ?? run.goal.engine ?? run.goal.algorithm;
       const staged = await this.stage(run, engine);
       // A judged scorecard needs its own model, and the proxy pins one model
       // per token — so the grader gets a token of its own, issued for the same
@@ -971,6 +986,7 @@ export class EvolveOrchestrator {
         apiLog.info("evolve_publish_skipped", { bestNodeIndex, reason: "run_read_miss", runId });
         return;
       }
+      if (run.goal.engine === OFFLINE_CDR) return;
       const records = await this.store.readEvents(runId);
       // The winning node's own source. Node 0 winning means nothing beat the
       // seed, so the program artifact stays unpublished. The measured design
