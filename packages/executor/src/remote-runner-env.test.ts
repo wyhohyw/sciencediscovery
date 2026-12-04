@@ -22,3 +22,26 @@ test("remote runner launch env publishes OpenDDE settings and the remote bwrap p
   assert.equal(env.includes("/usr/bin/bwrap"), false);
   assert.equal(env.includes("OPENDDE_CHECKPOINT"), false);
 });
+
+test("a machine's own mounts and bwrap path replace the process environment", () => {
+  const env = remoteRunnerLaunchEnv(
+    {
+      SCIENCE_AGENT_SANDBOX_RO_BINDS: "/from/process",
+      SCIENCE_AGENT_REMOTE_BWRAP_PATH: "/usr/bin/bwrap",
+    },
+    {
+      readOnlyBinds: ["/data1/gs_agent/opendde", "/root/miniconda3/envs/protenix"],
+      bwrapPath: "/tmp/cdr-bwrap/bin/bwrap",
+    },
+  );
+  assert.match(env, / SCIENCE_AGENT_SANDBOX_RO_BINDS='\/data1\/gs_agent\/opendde:\/root\/miniconda3\/envs\/protenix'/);
+  assert.match(env, / SCIENCE_AGENT_BWRAP_PATH='\/tmp\/cdr-bwrap\/bin\/bwrap'/);
+  assert.equal(env.includes("/from/process"), false);
+  assert.equal(env.includes("/usr/bin/bwrap"), false);
+});
+
+test("a machine with no mounts of its own keeps the process environment's list", () => {
+  const env = remoteRunnerLaunchEnv({ SCIENCE_AGENT_SANDBOX_RO_BINDS: "/a:/b" });
+  assert.match(env, / SCIENCE_AGENT_SANDBOX_RO_BINDS='\/a:\/b'/);
+  assert.equal(env.includes("SCIENCE_AGENT_BWRAP_PATH"), false);
+});

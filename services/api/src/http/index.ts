@@ -1277,6 +1277,12 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       ...(body.port !== undefined ? { port: body.port } : importedPort !== undefined ? { port: importedPort } : {}),
       ...(privateKey !== undefined ? { privateKey } : {}),
       runnerCommand,
+      // Launch settings the settings page saves on their own. They are copied
+      // explicitly like every other field here; leaving them out made the save
+      // look successful (the probe below still ran) while dropping the mounts,
+      // so the next connect started the Runner without them.
+      ...(body.readOnlyBinds !== undefined ? { readOnlyBinds: body.readOnlyBinds } : {}),
+      ...(body.bwrapPath !== undefined ? { bwrapPath: body.bwrapPath } : {}),
       ...(body.trustHostKey ? { trustHostKey: body.trustHostKey } : {}),
       ...(body.username !== undefined
         ? { username: body.username }

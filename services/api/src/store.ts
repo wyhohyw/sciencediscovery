@@ -262,6 +262,7 @@ import {
   normalizeRemoteHostEndpoint,
   normalizeSshPort,
   remoteRunnerUnusableReason,
+  validateSandboxBinds,
   type RemoteHostSecretKind,
 } from "./store/remote-hosts.js";
 import { openSshPublicKey } from "@sciencediscovery/executor";
@@ -6361,6 +6362,10 @@ export class SessionStore {
     /** SSH port; undefined preserves an existing value, null clears it. */
     port?: number | null;
     runnerCommand?: string;
+    /** Absolute host paths mounted read-only into this machine's sandboxes. `[]` clears the list. */
+    readOnlyBinds?: string[];
+    /** `bwrap` binary for this machine's sandboxes; `null` clears it. */
+    bwrapPath?: string | null;
     /** Connection token of a self-deployed runner; `undefined` keeps the stored one. */
     token?: string;
     /** SSH login user; `undefined` keeps the stored one. */
@@ -6410,6 +6415,25 @@ export class SessionStore {
     if (runnerName !== undefined) host.runnerName = runnerName;
     if (input.description !== undefined) host.description = input.description.trim();
     host.runnerCommand = runnerCommand;
+    // Mounts and the bubblewrap override are launch settings, not credentials:
+    // they name places on the machine the operator already owns, and the Runner
+    // receives them when it is started. `undefined` keeps what is stored so a
+    // probe or a trust retry cannot drop them by not mentioning them.
+    if (input.readOnlyBinds !== undefined) {
+      const binds = validateSandboxBinds(input.readOnlyBinds);
+      if (binds.length) host.readOnlyBinds = binds;
+      else delete host.readOnlyBinds;
+    }
+    if (input.bwrapPath !== undefined) {
+      if (input.bwrapPath === null || !input.bwrapPath.trim()) delete host.bwrapPath;
+      else {
+        const bwrap = input.bwrapPath.trim();
+        if (!bwrap.startsWith("/") || bwrap.includes(":") || /[\u0000-\u001f]/.test(bwrap)) {
+          throw new Error("The bubblewrap path must be an absolute path without a colon");
+        }
+        host.bwrapPath = bwrap;
+      }
+    }
     if (endpoint) host.endpoint = endpoint;
     if (input.port !== undefined || connectionKind === "direct") {
       if (port === undefined) delete host.port;
