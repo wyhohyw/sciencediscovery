@@ -2623,6 +2623,8 @@ export const EN: Text = {
       gatePassed: "Passed",
       gateFailed: "Failed",
       gateAria: (passed: boolean): string => passed ? "Passed the gate check" : "Failed the gate check",
+      populationTag: "Population",
+      populationAria: "In the population now",
       budgetTitle: "Budget",
       score: "Score",
       children: "Children",

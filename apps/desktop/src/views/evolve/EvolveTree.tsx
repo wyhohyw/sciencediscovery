@@ -59,6 +59,8 @@ export interface EvolveTreeProps {
   /** A CDR run colours its nodes by the acceptance gate, not by measurement. */
   cdr?: boolean;
   onSelect: (index: number) => void;
+  /** Nodes the population holds now; drawn with a heavier ring. */
+  population?: ReadonlySet<number>;
   selectedIndex?: number;
 }
 
@@ -207,7 +209,7 @@ export function zoomToward(
   };
 }
 
-export function EvolveTree({ bestIndex, candidates, cdr = false, onSelect, selectedIndex }: EvolveTreeProps) {
+export function EvolveTree({ bestIndex, candidates, cdr = false, onSelect, population, selectedIndex }: EvolveTreeProps) {
   const layout = layoutTree(candidates);
   const box = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<TreeView>({ pan: { x: 0, y: 0 }, zoom: 0.6 });
@@ -401,14 +403,15 @@ export function EvolveTree({ bestIndex, candidates, cdr = false, onSelect, selec
               ? "running"
               : nodeTone(candidate, { bestIndex, cdr });
             const selected = candidate.nodeIndex === selectedIndex;
+            const member = population?.has(candidate.nodeIndex) === true;
             const cx = x(node.x);
             const cy = y(node.depth);
             return <g
               aria-label={candidate.running
                 ? TEXT.evolve.detail.pendingNode
-                : `${TEXT.evolve.detail.nodeTitle(candidate.nodeIndex)} ${formatScore(score)}`}
+                : `${TEXT.evolve.detail.nodeTitle(candidate.nodeIndex)} ${formatScore(score)}${member ? ` · ${TEXT.evolve.detail.populationTag}` : ""}`}
               aria-pressed={candidate.running ? undefined : selected}
-              className={`evolve-tree-node is-${tone}${selected && !candidate.running ? " is-selected" : ""}`}
+              className={`evolve-tree-node is-${tone}${member ? " is-population" : ""}${selected && !candidate.running ? " is-selected" : ""}`}
               key={candidate.nodeIndex}
               onClick={candidate.running ? undefined : () => onSelect(candidate.nodeIndex)}
               onKeyDown={candidate.running ? undefined : (event) => {

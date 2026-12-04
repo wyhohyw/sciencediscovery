@@ -2675,6 +2675,8 @@ export const ZH = {
       gatePassed: "通过",
       gateFailed: "未通过",
       gateAria: (passed: boolean): string => passed ? "已通过门槛检测" : "未通过门槛检测",
+      populationTag: "种群",
+      populationAria: "当前在种群中",
       budgetTitle: "预算",
       score: "优化分数",
       children: "子节点数",

@@ -43,6 +43,7 @@ import {
   headlineScore,
   isPlaceholderGoal,
   nodeTone,
+  populationMembers,
   reduceEvolveRecord,
   verdictOf,
   type EvolveCandidateView,
@@ -254,7 +255,7 @@ test("a finished search keeps its stop reason, planned count and test score", ()
 
 test("scores, tokens and spans are written for reading, not as raw numbers", () => {
   assert.equal(formatScore(0.51234), "0.5123");
-  assert.equal(formatScore(null), "鈥?);
+  assert.equal(formatScore(null), "閳?);
   assert.equal(formatTokens(999), "999");
   assert.equal(formatTokens(12_400), "12k");
   assert.equal(formatTokens(1_234_567), "1.23M");
@@ -264,10 +265,10 @@ test("scores, tokens and spans are written for reading, not as raw numbers", () 
 });
 
 test("a goal's title keeps the first sentence and cuts at the column budget", () => {
-  assert.equal(evolveShortTitle("浠诲姟锛氳鍘嬬缉姣旀洿楂樸€傚叾浣欑粏鑺傘€?), "璁╁帇缂╂瘮鏇撮珮");
+  assert.equal(evolveShortTitle("娴犺濮熼敍姘愁唨閸樺缂夊В鏃€娲挎妯糕偓鍌氬従娴ｆ瑧绮忛懞鍌樷偓?), "鐠佲晛甯囩紓鈺傜槷閺囨挳鐝?);
   assert.equal(evolveShortTitle("   "), "");
-  const long = "杩?.repeat(50);
-  assert.equal(evolveShortTitle(long).endsWith("鈥?), true);
+  const long = "鏉?.repeat(50);
+  assert.equal(evolveShortTitle(long).endsWith("閳?), true);
   assert.equal(evolveShortTitle(long).length, 33);
 });
 
@@ -290,7 +291,7 @@ test("a created search is counted as a reason to re-read the list, not as a mess
 test("a created research is counted too, so its card cannot be missed", () => {
   // The agent creates the research partway through the turn. Before this was
   // counted the event was deferred (i.e. swallowed), and the desktop only
-  // re-read the list while the command's waiting window was open 鈥?which a real
+  // re-read the list while the command's waiting window was open 閳?which a real
   // model's preparation outlasts, leaving the Idea Tree card missing.
   const event = {
     research: { id: "research-1" },
@@ -330,7 +331,7 @@ test("a draft opens the dialog with the words already written", () => {
   assert.equal(evolveDraftTask("/evolve-design --algorithm openevolve faster"), "faster");
   assert.equal(evolveDraftTask("/evolve-design"), undefined);
   // A sentence typed before the surface opened is the task, not noise.
-  assert.equal(evolveDraftTask("  璁╁帇缂╂瘮鏇撮珮  "), "璁╁帇缂╂瘮鏇撮珮");
+  assert.equal(evolveDraftTask("  鐠佲晛甯囩紓鈺傜槷閺囨挳鐝? "), "鐠佲晛甯囩紓鈺傜槷閺囨挳鐝?);
   // A bare slash query is a palette pick, not a task.
   assert.equal(evolveDraftTask("/evolve"), undefined);
   assert.equal(evolveDraftTask("   "), undefined);
@@ -360,19 +361,19 @@ test("the pace flag is read as a flag, not as part of the goal", () => {
   assert.equal(evolveCommandCheckpointMode("hello"), undefined);
 
   // The pace the Session is on is the latest design command's, including one
-  // still being sent 鈥?a continuation, a question and an earlier design are
+  // still being sent 閳?a continuation, a question and an earlier design are
   // not commands.
   const user = (content: string) => ({ content, role: "user" });
   const reply = (content: string) => ({ content, role: "assistant" });
   assert.equal(latestEvolveCheckpointMode([]), undefined);
   assert.equal(latestEvolveCheckpointMode([user("/evolve-design one")]), "confirm");
-  assert.equal(latestEvolveCheckpointMode([user("/evolve-design one"), reply("ok"), user("缁х画姝ラ 1/4")]), "confirm");
+  assert.equal(latestEvolveCheckpointMode([user("/evolve-design one"), reply("ok"), user("缂佈呯敾濮濄儵顎?1/4")]), "confirm");
   assert.equal(
     latestEvolveCheckpointMode([user("/evolve-design --no-confirm one"), user("/evolve-design two")]),
     "confirm",
   );
   assert.equal(latestEvolveCheckpointMode([user("/evolve-design one")], "/evolve-design --no-confirm two"), "auto");
-  assert.equal(latestEvolveCheckpointMode([user("/evolve-design --no-confirm one")], "缁х画姝ラ 1/4"), "auto");
+  assert.equal(latestEvolveCheckpointMode([user("/evolve-design --no-confirm one")], "缂佈呯敾濮濄儵顎?1/4"), "auto");
 
   assert.equal(evolveCommandAlgorithm("/evolve-design --algorithm openevolve faster"), "openevolve");
   assert.equal(evolveCommandAlgorithm("/evolve-design --no-confirm --algorithm puct faster"), "puct");
@@ -395,12 +396,12 @@ test("a goal that starts with a flag keeps its own text", () => {
   // The dialog hands the goal to the command, and the setup detour reads it
   // back: a goal whose first word is a flag must not flip the pace or lose
   // that word. The line break the command writes is what ends its flags.
-  const command = evolveCommand("puct", "--no-confirm 鏄畧鎶よ繘绋嬬殑鍙傛暟锛屼笉鏄妭濂忓紑鍏?);
+  const command = evolveCommand("puct", "--no-confirm 閺勵垰鐣ч幎銈堢箻缁嬪娈戦崣鍌涙殶閿涘奔绗夐弰顖濆Ν婵傚繐绱戦崗?);
   assert.equal(
     command,
-    "/evolve-design --algorithm puct\n--no-confirm 鏄畧鎶よ繘绋嬬殑鍙傛暟锛屼笉鏄妭濂忓紑鍏?,
+    "/evolve-design --algorithm puct\n--no-confirm 閺勵垰鐣ч幎銈堢箻缁嬪娈戦崣鍌涙殶閿涘奔绗夐弰顖濆Ν婵傚繐绱戦崗?,
   );
-  assert.equal(evolveCommandGoal(command), "--no-confirm 鏄畧鎶よ繘绋嬬殑鍙傛暟锛屼笉鏄妭濂忓紑鍏?);
+  assert.equal(evolveCommandGoal(command), "--no-confirm 閺勵垰鐣ч幎銈堢箻缁嬪娈戦崣鍌涙殶閿涘奔绗夐弰顖濆Ν婵傚繐绱戦崗?);
   assert.equal(evolveCommandCheckpointMode(command), "confirm");
 
   // The dialog's own pace is still read from the flags it wrote.
@@ -408,7 +409,7 @@ test("a goal that starts with a flag keeps its own text", () => {
   assert.equal(evolveCommandCheckpointMode(auto), "auto");
   assert.equal(evolveCommandGoal(auto), "--algorithm is the goal here");
 
-  // A typed goal that merely mentions a flag on one line keeps it too 鈥?and
+  // A typed goal that merely mentions a flag on one line keeps it too 閳?and
   // mentioning it is not the same as carrying it.
   assert.equal(
     evolveCommandGoal("/evolve-design explain --allow-direct elsewhere"),
@@ -420,8 +421,8 @@ test("a command placed in the composer splits into the token and the sentence", 
   // The dialog's message is not sent: its flags become a token in the input
   // and its goal becomes the first draft after it.
   assert.deepEqual(
-    splitEvolveCommand("/evolve-design --algorithm openevolve --no-confirm 璁╁帇缂╂瘮鏇撮珮"),
-    { command: "/evolve-design --algorithm openevolve --no-confirm", goal: "璁╁帇缂╂瘮鏇撮珮" },
+    splitEvolveCommand("/evolve-design --algorithm openevolve --no-confirm 鐠佲晛甯囩紓鈺傜槷閺囨挳鐝?),
+    { command: "/evolve-design --algorithm openevolve --no-confirm", goal: "鐠佲晛甯囩紓鈺傜槷閺囨挳鐝? },
   );
   assert.deepEqual(
     splitEvolveCommand("/evolve-design --algorithm puct --allow-direct"),
@@ -429,11 +430,11 @@ test("a command placed in the composer splits into the token and the sentence", 
   );
   // The token and the sentence rejoin into the same message, including the
   // line break that keeps a flag-looking goal from being read as a flag.
-  const split = splitEvolveCommand("/evolve-design --algorithm puct --no-confirm 鏇村皯瀛楄妭");
-  assert.equal(composeEvolveMessage(split.command, split.goal), "/evolve-design --algorithm puct --no-confirm 鏇村皯瀛楄妭");
+  const split = splitEvolveCommand("/evolve-design --algorithm puct --no-confirm 閺囨潙鐨€涙濡?);
+  assert.equal(composeEvolveMessage(split.command, split.goal), "/evolve-design --algorithm puct --no-confirm 閺囨潙鐨€涙濡?);
   assert.equal(
-    composeEvolveMessage("/evolve-design --algorithm puct", "--no-confirm 鏄弬鏁?),
-    "/evolve-design --algorithm puct\n--no-confirm 鏄弬鏁?,
+    composeEvolveMessage("/evolve-design --algorithm puct", "--no-confirm 閺勵垰寮弫?),
+    "/evolve-design --algorithm puct\n--no-confirm 閺勵垰寮弫?,
   );
 });
 
@@ -474,7 +475,7 @@ test("the diff shows an insertion as an insertion, not as a rewritten file", () 
 });
 
 test("a run whose stream ended without an event still learns it failed", () => {
-  // A failed run used to keep showing 杩愯涓? its error banner came from the
+  // A failed run used to keep showing 鏉╂劘顢戞稉? its error banner came from the
   // run record the cards poll, but the header only ever read statuses off
   // events, and a run the control plane settles emits no terminal event.
   const running = { ...emptyRunView(), status: "running" as const };
@@ -583,4 +584,35 @@ test("a CDR node's tone follows the acceptance gate, not the score", () => {
   assert.equal(nodeTone(passed, { bestIndex: 1, cdr: true }), "best");
   // A PUCT node keeps the tones it had: a refused one is not a gate failure.
   assert.equal(nodeTone(refused, { cdr: false }), "quiet");
+});
+
+test("the population event names who is in the population now", () => {
+  const events: EvolveEventRecord[] = [
+    record(1, { algorithm: "cdr", scorecardHash: "sha256:card", type: "search_started" }),
+    record(2, { baselineScore: -2.3, nodeIndex: 0, type: "seeded" }),
+    record(3, {
+      codeHash: "sha256:1", depth: 1, nodeIndex: 1, parentIndex: 0,
+      score: -2.0, valid: true, type: "expanded",
+    }),
+    record(4, { accepted: true, nodeIndex: 1, type: "merged" }),
+    record(5, { capacity: 20, nodeIndexes: [1], type: "population" }),
+    record(6, {
+      codeHash: "sha256:2", depth: 1, nodeIndex: 2, parentIndex: 0,
+      score: -1.8, valid: true, type: "expanded",
+    }),
+    record(7, { accepted: true, nodeIndex: 2, type: "merged" }),
+    // A better member takes node 1's slot: `merged` still says node 1 was
+    // accepted, and only this event can say it left.
+    record(8, { capacity: 1, nodeIndexes: [2], type: "population" }),
+  ];
+  const view = events.reduce(reduceEvolveRecord, emptyRunView());
+  assert.deepEqual([...populationMembers(view)], [2]);
+});
+
+test("without the population event the accepted set stands in", () => {
+  const view = cdrRun([
+    { accepted: true, nodeIndex: 1, score: -2.1 },
+    { accepted: false, nodeIndex: 2, score: -1.5 },
+  ]);
+  assert.deepEqual([...populationMembers(view)], [1]);
 });

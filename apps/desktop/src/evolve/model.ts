@@ -91,6 +91,11 @@ export interface EvolveRunView {
   lastSequence: number;
   logLines: Array<{ level: "error" | "info" | "warn"; message: string }>;
   maxDepth: number;
+  /** The members the last commit left in the population, newest event wins.
+   *  A constrained-elite search can drop a member it kept earlier, so this is
+   *  the only place "in the population now" is knowable. Absent on runs whose
+   *  sidecar predates the event; `populationMembers` falls back then. */
+  population?: number[];
   rootVisits: number;
   /** When the current round's parent was chosen. Cleared when that round lands. */
   roundStartedAt?: string;
@@ -240,6 +245,9 @@ function applyEvent(state: EvolveRunView, event: EvolveEvent, createdAt: string)
 
     case "cost":
       return { ...state, costCents: event.cents, tokens: event.tokens };
+
+    case "population":
+      return { ...state, population: [...event.nodeIndexes] };
 
     case "search_finished":
       return clearRound({
@@ -412,6 +420,18 @@ export function nodeTone(
 /** The score the tree and the list print on a node. */
 export function candidateScore(candidate: EvolveCandidateView): number | null {
   return candidate.gateScore ?? candidate.score;
+}
+
+/** Which nodes are in the population right now.
+ *
+ *  A sidecar that predates the `population` event never writes it, and there
+ *  the accepted set is the best available reading: without the event the UI
+ *  cannot see an eviction, so it falls back rather than showing nothing. */
+export function populationMembers(view: EvolveRunView): ReadonlySet<number> {
+  if (view.population !== undefined) return new Set(view.population);
+  return new Set(view.candidates
+    .filter((candidate) => candidate.accepted === true)
+    .map((candidate) => candidate.nodeIndex));
 }
 
 /** The headline score: what the run achieved, or the starting point while

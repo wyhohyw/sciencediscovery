@@ -824,6 +824,15 @@ export type EvolveEvent =
     type: "search_finished";
   }
   | { cents: number; tokens: number; type: "cost" }
+  /** The population a commit leaves behind, newest last.
+   *
+   *  A constrained-elite search can drop a member it kept earlier: a better
+   *  candidate takes its slot, or the reuse caps displace it. `merged` only
+   *  says whether the *new* node was kept, so without this event a consumer
+   *  cannot tell "was accepted once" from "is in the population now".
+   *  Absent on events written before the field existed; readers fall back to
+   *  the accepted set. */
+  | { capacity: number; nodeIndexes: number[]; type: "population" }
   | { level: "error" | "info" | "warn"; message: string; type: "log" };
 
 

@@ -35,10 +35,12 @@ export interface EvolveNodeListProps {
   /** A CDR run shows the acceptance gate as its own column. */
   cdr?: boolean;
   onSelect: (index: number) => void;
+  /** Nodes the population holds now; they carry a population tag. */
+  population?: ReadonlySet<number>;
   selectedIndex?: number;
 }
 
-export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, selectedIndex }: EvolveNodeListProps) {
+export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, population, selectedIndex }: EvolveNodeListProps) {
   const rows = [...candidates].sort((left, right) =>
     Number(Boolean(left.running)) - Number(Boolean(right.running)) || left.nodeIndex - right.nodeIndex);
   return <div className="evolve-node-list">
@@ -60,6 +62,7 @@ export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, s
             </li>;
           }
           const passed = gatePassed(candidate, cdr);
+          const member = population?.has(candidate.nodeIndex) === true;
           const best = candidate.nodeIndex === bestIndex && passed && candidate.valid;
           const score = candidateScore(candidate);
           const tone = nodeTone(candidate, { bestIndex, cdr });
@@ -78,6 +81,12 @@ export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, s
                   {best ? <span className="evolve-node-best">
                     <CrownGlyph size={13} />
                     {TEXT.evolve.detail.bestTag}
+                  </span> : null}
+                  {member ? <span
+                    aria-label={TEXT.evolve.detail.populationAria}
+                    className="evolve-node-population"
+                  >
+                    {TEXT.evolve.detail.populationTag}
                   </span> : null}
                 </span>
                 <span className="evolve-node-gen">{TEXT.evolve.detail.generation(candidate.depth)}</span>

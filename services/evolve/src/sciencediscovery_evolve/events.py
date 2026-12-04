@@ -281,6 +281,20 @@ def merged(
     return event
 
 
+def population(node_indexes: list[int], capacity: int) -> dict[str, Any]:
+    """The members a commit leaves in the population.
+
+    `merged` answers "was this new node kept"; this answers "who is kept now",
+    which differs as soon as a better candidate takes a member's slot or the
+    reuse caps displace one. Sorted so a replayed event is byte-identical.
+    """
+    return {
+        "capacity": int(capacity),
+        "nodeIndexes": sorted(int(index) for index in node_indexes),
+        "type": "population",
+    }
+
+
 def inserted(
     node_index: int,
     complexity_bin: int,

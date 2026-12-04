@@ -260,6 +260,7 @@ class CdrEngine:
                     index=node, sequence=child, score=value, mutations=mutations, depth=parent.depth + 1,
                 ))
                 emit(events.merged(node, True, "entered the population"))
+                emit(events.population([m.index for m in population], config["population_size"]))
                 current = None if best is None else _score_of(population, best)
                 if value is not None and (current is None or value >= current):
                     best = node
@@ -519,6 +520,11 @@ class CdrEngine:
                 decisions.update({index: (False, why) for index, why in rejected.items()})
                 for index, (accepted, why) in sorted(decisions.items()):
                     emit(events.merged(index, accepted, why, **({} if accepted else {"category": "candidate-failed"})))
+                # Membership changes are not implied by `merged`: the retain pass
+                # can drop a member it kept in an earlier cycle. Say who is in
+                # the population now so the run card can mark exactly those.
+                emit(events.population([member.index for member in population],
+                    config["population_size"]))
                 best = max(population, key=lambda m: m.score).index if population else None
                 after = max((m.score for m in population), default=None)
                 streak = 0 if after is not None and (top is None or after > top) else streak + 1

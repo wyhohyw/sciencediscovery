@@ -1925,6 +1925,29 @@
 .evolve-tree-badge circle { fill: #fff; }
 .evolve-tree-badge svg { color: #1968f0; }
 
+/* A member of the population wears a heavier ring than a node that merely
+ * passed the gate once: the retain pass can drop it in a later cycle, and the
+ * node's own `merged` record would still say accepted. */
+.evolve-tree-node.is-population .evolve-tree-ring {
+  fill: none;
+  stroke: #1968f0;
+  stroke-width: 3;
+}
+
+.evolve-tree-node.is-population.is-gate-failed .evolve-tree-ring {
+  stroke: #e0a100;
+}
+
+.evolve-node-population {
+  border: 1.5px solid #1968f0;
+  border-radius: 6px;
+  color: #1968f0;
+  font-size: 11px;
+  font-weight: 600;
+  margin-left: 6px;
+  padding: 0 5px;
+}
+
 /* ── the budget ────────────────────────────────────────────────────────────── */
 
 .evolve-budget {

@@ -41,6 +41,7 @@ import {
   headlineScore,
   isPlaceholderGoal,
   NPU_STAGES,
+  populationMembers,
   reduceEvolveRecord,
   reduceEvolveRecords,
   type EvolveRunView,
@@ -228,6 +229,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
   const budget = run.goal.budget;
   const headline = headlineScore(view);
   const best = bestCandidate(view);
+  const population = populationMembers(view);
   // The handoff states the gain as a percentage: the last step of the best
   // staircase, not the distance from the starting point — a search that went
   // from 0.14 to 0.73 in six steps did not improve by 439% on the last one.
@@ -382,6 +384,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
             candidates={view.candidates}
             cdr={algorithm === "cdr"}
             onSelect={setSelectedIndex}
+            population={population}
             selectedIndex={selectedIndex}
           />
           <EvolveTree
@@ -389,6 +392,7 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
             candidates={view.candidates}
             cdr={algorithm === "cdr"}
             onSelect={setSelectedIndex}
+            population={population}
             selectedIndex={selectedIndex}
           />
         </div>
