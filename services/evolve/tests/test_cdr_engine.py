@@ -978,3 +978,51 @@ def test_every_emitted_candidate_is_stored_under_its_event_hash():
             digest = code_hash.removeprefix("sha256:")
             stored = (store_root / "cdr-1" / f"{digest}.py").read_text(encoding="utf-8")
             assert hashlib.sha256(stored.encode("utf-8")).hexdigest() == digest
+
+
+def test_the_population_stays_capped_and_evicts_members_it_kept():
+    """The population is a capped elite set, not "everyone who ever passed".
+
+    A commit retains `population + admitted` best-first up to `population_size`,
+    so a member kept in an earlier cycle can be dropped when a better candidate
+    takes its slot. The `population` event is what makes that visible; the union
+    of `merged accepted` is the history, not the current set.
+    """
+    step = {"n": 0}
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+
+    def measure(payload):
+        if payload.get("propose") is True:
+            step["n"] += 1
+            parent = payload["sequence"]
+            position = (step["n"] % 3) + 1
+            amino = next(letter for letter in alphabet if letter != parent[position - 1])
+            child = parent[: position - 1] + amino + parent[position:]
+            return {
+                "ok": True, "score": -2.0 + step["n"] * 0.1, "error": "",
+                "backbone_pdb": "B", "sequence": child,
+                "mutations": [["D", position, amino]],
+            }
+        return {
+            "ok": True, "score": -2.0 + step["n"] * 0.1, "error": "",
+            "backbone_pdb": "B", "sequence": payload["sequence"],
+            "mutations": payload.get("mutations") or [],
+        }
+
+    starting = json.loads(baseline())
+    starting["candidates_per_cycle"] = 1
+    starting["population_size"] = 2
+    starting["constrained_min_cdr_distance"] = 0.0
+    events = []
+    CdrEngine(measure=measure).run(
+        spec(expansions=6, baseline_code=json.dumps(starting)),
+        events.append,
+        lambda: False,
+    )
+    populations = [event["nodeIndexes"] for event in events if event["type"] == "population"]
+    assert populations, "a commit must say who the population holds"
+    assert all(len(members) <= 2 for members in populations), populations
+    union = {index for members in populations for index in members}
+    assert len(union) > 2, "churn across cycles is expected"
+    assert any(index not in populations[-1] for members in populations[:-1] for index in members), \
+        "a member kept earlier must be droppable"
