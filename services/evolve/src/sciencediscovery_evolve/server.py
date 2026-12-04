@@ -56,6 +56,7 @@ from .engine import Engine, RunSpec
 from .events import HEARTBEAT, EventStream, encode_ndjson
 from .logging_config import get_logger
 from .cdr_engine import CdrEngine
+from .cdr_mock import MockCdrEngine
 from .cdr_offline import OfflineCdrEngine
 from .openevolve_engine import OpenEvolveEngine
 from .puct_engine import PuctEngine
@@ -109,6 +110,10 @@ ENGINES: dict[str, Engine] = {
     "era": PuctEngine(),
     "openevolve": OpenEvolveEngine(),
     "cdr": CdrEngine(),
+    #: The same engine with the NPU seam replaced, for CPU-only runs. Selected
+    #: by a goal's ``engine`` field; it measures synthetic scores and must not
+    #: be read as structural evidence.
+    MockCdrEngine.name: MockCdrEngine(),
     OfflineCdrEngine.name: OfflineCdrEngine(),
     "stub": StubEngine(),
 }

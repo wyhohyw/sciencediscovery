@@ -35,6 +35,16 @@ runner needs `OPENDDE_CODE_DIR`, `OPENDDE_CHECKPOINT`, and `OPENDDE_PYTHON` when
 interpreter is not the OpenDDE environment. `OPENDDE_ROOT_DIR` defaults to the
 checkpoint directory's parent, where `common/components.cif` already lives.
 
+**CPU dry run.** When the user asks to exercise the search without an NPU, set the run's
+`engine` to `cdr_mock` and keep everything else the same. It is this same engine with the
+NPU measurement replaced by a deterministic CPU heuristic: routing, phases, gate, quality
+check, population, retries, budget and events are the production ones, and the model calls
+are real when the run has a model. The scores are synthetic — every reading carries
+`metrics.mock = true` and `formula = "cdr-mock-v1"` and the run log opens with a cdr-mock
+line. Never present a mock score as structural evidence, and say which engine produced a
+number whenever results are discussed. `docs/zh/developer-docs/evolve-cdr-mock.md` has the
+scenarios (`gate_fail`, `runner_lost_once`, `empty`, `slow`) and the CLI.
+
 Before the first candidate, the NPU job runs one probe (`{"probe": true}`) under
 `OPENDDE_PYTHON`. It checks the NPU devices, rdkit, biotite, the fold code and checkpoint,
 the ESM-2 package and weights, the harness modules, the SolubleMPNN weights, and the
