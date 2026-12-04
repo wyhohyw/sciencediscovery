@@ -29,9 +29,16 @@ import type { EvolveAlgorithm } from "./evolution.js";
 import type { ModelThinkingMode } from "./model-usage.js";
 
 /** The search size the engine accepts. `expansions` is the number of mutation
- *  calls; `workers` is how many of them run at once. */
+ *  calls; `workers` is how many of them run at once.
+ *
+ *  100 rather than 40 because a CDR run counts NPU folds here, not model calls:
+ *  its token use is per cycle (analyze/design/quality/reflect), so ten cycles of
+ *  five candidates — the shape the antibody work actually wants — spends about
+ *  sixty thousand tokens, far inside the run's cap. The token cap below still
+ *  bounds a program-rewriting search: that one stops with `budget_exhausted`
+ *  when the money is gone, which is the honest outcome, not a refusal up front. */
 export const EVOLVE_EXPANSIONS_MIN = 1;
-export const EVOLVE_EXPANSIONS_MAX = 40;
+export const EVOLVE_EXPANSIONS_MAX = 100;
 export const EVOLVE_WORKERS_MIN = 1;
 export const EVOLVE_WORKERS_MAX = 8;
 

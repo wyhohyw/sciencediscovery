@@ -1668,11 +1668,11 @@ test("the parameter panel states the run limits without claiming to change them"
   // bounds while closed.
   const details = html.match(/<details[^>]*class="evolve-json-budget"[^>]*>/)?.[0] ?? "";
   assert.equal(details.includes("open"), false);
-  assert.match(html, /expansions 1–40 次 · workers 1–8 个 · maxTokens 上限 600000 tokens · maxSeconds 固定 7200 秒/);
+  assert.match(html, /expansions 1–100 次 · workers 1–8 个 · maxTokens 上限 600000 tokens · maxSeconds 固定 7200 秒/);
   // Every limit is the server's own: the tool bound, the defaults and the
   // per-call ceilings.
   assert.match(html, /data-budget-field="expansions"/);
-  assert.match(html, /整数 1–40 次，步长 1/);
+  assert.match(html, /整数 1–100 次，步长 1/);
   assert.match(html, /超出会被拒绝/);
   assert.match(html, /data-budget-field="workers"/);
   assert.match(html, /整数 1–8 个/);
@@ -1777,7 +1777,7 @@ test("a program field called expansions is honoured exactly as typed", async () 
     });
     assert.equal(panel!.root.findByType("details").props.open, true);
     const opened = nodeText(panel!.toJSON());
-    for (const text of ["整数 1–40 次", "整数 1–8 个", "上限 600000 tokens", "固定 7200 秒", "最多 37 次", "最多 6 次", "最多 4 次"]) {
+    for (const text of ["整数 1–100 次", "整数 1–8 个", "上限 600000 tokens", "固定 7200 秒", "最多 37 次", "最多 6 次", "最多 4 次"]) {
       assert.equal(opened.includes(text), true, `the opened reference must show ${text}`);
     }
   } finally {
