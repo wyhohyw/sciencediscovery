@@ -286,8 +286,9 @@ export async function registerEvolveSummary(options: {
     bytes = Buffer.from(options.fallbackMarkdown, "utf8");
   }
   if (!bytes || bytes.length === 0 || bytes.length > MAX_SUMMARY_BYTES) return;
-  const visible = options.store.listSessionArtifactOutputs(session.id).map((output) => output.artifact.name);
-  if (visible.some((name) => name === SUMMARY_PATH || name.endsWith("/evolve_summary.md"))) return;
+  const visible = options.store.listSessionArtifactOutputs(session.id);
+  const own = visible.find((output) => output.artifact.name === SUMMARY_PATH
+    || output.artifact.name.endsWith("/evolve_summary.md"));
   const created = await options.store.createArtifactVersion({
     content: await options.put(bytes),
     description: "搜索每一步的改动和分数",
@@ -299,6 +300,17 @@ export async function registerEvolveSummary(options: {
     sessionId: session.id,
     sourcePath: SUMMARY_PATH,
     title: "演进总结",
+    // A second run in the same Session updates that Session's own summary
+    // rather than skipping the publish: the note on disk already describes the
+    // newer search, so leaving version 1 in place shows the reader the old one.
+    ...(own ? { artifactId: own.artifact.id, baseVersionId: own.version.id } : {}),
+    // A path-only declaration resolves to any same-named Artifact in the
+    // Project, and joining one another Session created is refused by design
+    // (ARTIFACT_SESSION_CONFLICT). A summary is this run's own product, not a
+    // continuation of another conversation's chain, so a fresh Session always
+    // gets its own: without this a run in a new Session silently lost its
+    // summary to that conflict.
+    forceNewArtifact: true,
   });
   options.notify({ mediaType: "text/markdown", sessionId: session.id, version: created.version });
 }

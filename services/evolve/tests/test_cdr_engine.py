@@ -1,4 +1,4 @@
-# Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
+﻿# Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -936,3 +936,45 @@ def test_reflection_interval_is_an_integer_of_at_least_one():
     assert _reflection_interval(0) == 1
     assert _reflection_interval("1") == 1
     assert _reflection_interval(5) == 5
+
+
+def test_every_emitted_candidate_is_stored_under_its_event_hash():
+    """The control plane publishes the winner by reading the event's hash back.
+
+    Emitting `codeHash` without writing the file left every CDR run's result
+    unpublishable (`evolve_publish_skipped reason=candidate_read_miss`) and made
+    the candidate endpoint answer 404, so the run card had no best candidate.
+    """
+    import hashlib
+    import tempfile
+    from pathlib import Path
+
+    def measure(payload):
+        if payload.get("propose") is True:
+            return {
+                "ok": True, "score": -1.1, "error": "",
+                "backbone_pdb": "CHILD", "sequence": "AWDE", "mutations": [["D", 2, "W"]],
+            }
+        return {
+            "ok": True, "score": -1.5, "error": "",
+            "backbone_pdb": "BACK", "sequence": payload["sequence"], "mutations": [],
+        }
+
+    starting = json.loads(baseline())
+    starting["skill_weights"] = {ESM_SKILL: 1.0}
+    starting["router_selection_strategy"] = "weighted"
+    events = []
+    with tempfile.TemporaryDirectory() as root:
+        store_root = Path(root)
+        CdrEngine(measure=measure, store_root=store_root).run(
+            spec(expansions=1, baseline_code=json.dumps(starting)),
+            events.append,
+            lambda: False,
+        )
+        hashes = [event["codeHash"] for event in events
+                  if event["type"] in ("seeded", "expanded") and event.get("codeHash")]
+        assert len(hashes) >= 2
+        for code_hash in hashes:
+            digest = code_hash.removeprefix("sha256:")
+            stored = (store_root / "cdr-1" / f"{digest}.py").read_text(encoding="utf-8")
+            assert hashlib.sha256(stored.encode("utf-8")).hexdigest() == digest

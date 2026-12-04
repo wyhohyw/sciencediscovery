@@ -31,13 +31,16 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import random
 import time
 from dataclasses import dataclass, field
 from itertools import zip_longest
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import events
+from .candidates import CandidateStore
 from .capabilities import ESM_SKILL, MPNN_SKILL, assess
 from .cdr_folds import fold_batch
 from .engine import RunSpec
@@ -115,10 +118,35 @@ class CdrEngine:
         complete: Optional[CompleteFn] = None,
         score: Optional[ScoreFn] = None,
         measure: Optional[MeasureFn] = None,
+        store_root: Optional[Path] = None,
     ) -> None:
         self._complete = complete
         self._score = score
         self._measure = measure
+        # Same data dir every other engine writes to: the control plane reads the
+        # winning candidate back from here to publish it, and a source that
+        # landed anywhere else would leave the result as a bare hash.
+        self._store = CandidateStore(store_root or Path(
+            os.environ.get("SCIENCE_AGENT_EVOLVE_CANDIDATE_DIR")
+            or Path(os.environ.get("SCIENCE_AGENT_DATA_DIR") or "data") / "evolve-candidates"
+        ))
+
+    def _remember(self, search_id: str, sequence: str) -> str:
+        """Store a candidate sequence under the digest its events carry.
+
+        The events reference candidates by content hash, and publication reads
+        that hash back to get the winner's text. For a long time this engine
+        emitted the hash without ever writing the file, so every CDR run's
+        winner was unpublishable (`candidate_read_miss`) and the UI's candidate
+        lookup answered 404. Storing is cheap and idempotent; a failure only
+        costs the artifact, so it must not abort the search.
+        """
+        code_hash = _digest(sequence)
+        try:
+            self._store.put(search_id, sequence)
+        except OSError as error:
+            log.warning("run %s: could not store a candidate source: %s", search_id, error)
+        return code_hash
 
     def run(self, spec: RunSpec, emit: Emit, should_stop: Callable[[], bool]) -> None:
         try:
@@ -156,7 +184,7 @@ class CdrEngine:
         )
         emit(events.seeded(
             0, float(seed_score) if seed_measured else None,
-            code_hash=_digest(seed.sequence),
+            code_hash=self._remember(spec.search_id, seed.sequence),
             code_chars=len(seed.sequence),
         ))
         if seed_measured:
@@ -221,7 +249,8 @@ class CdrEngine:
                     continue
                 ok, value, why = score(_payload(config, child, mutations))
                 admitted = _publish(
-                    emit, node, parent.index, parent.depth + 1, summary, _digest(child), len(child),
+                    emit, node, parent.index, parent.depth + 1, summary,
+                    self._remember(spec.search_id, child), len(child),
                     ok, value, why,
                 )
                 if not admitted:
@@ -282,7 +311,8 @@ class CdrEngine:
         seed_admitted = seed_measured and not seed_error
         seed = _Member(index=0, sequence=config["sequence"], score=float(seed_score) if seed_measured else None,
             backbone=seed_reading.get("backbone_pdb"), metrics=seed_reading.get("metrics") or {}, gate=seed_error)
-        emit(events.seeded(0, seed.score, code_hash=_digest(seed.sequence), code_chars=len(seed.sequence)))
+        emit(events.seeded(0, seed.score, code_hash=self._remember(spec.search_id, seed.sequence),
+            code_chars=len(seed.sequence)))
         if seed_measured:
             emit(events.evaluated(0, seed.score, {}))
         if not seed_admitted:
@@ -412,7 +442,13 @@ class CdrEngine:
                     if not batch:
                         raise _Refusal("the model returned no new CDR mutations")
                     if not any(_measured(bool(r.get("ok")), r.get("score")) for _m, r in batch):
-                        raise _FoldBatchFailed("no candidate in the fold batch was scored")
+                        # The readings carry why each fold failed; without them
+                        # the operator sees only "was not scored" and has no way
+                        # to tell an NPU crash from a bad device binding.
+                        reasons = sorted({str(r.get("error")) for _m, r in batch if r.get("error")})[:3]
+                        raise _FoldBatchFailed(
+                            "no candidate in the fold batch was scored"
+                            + (f": {'; '.join(reasons)}" if reasons else ""))
                     any_scored = True
                     verdicts, quality_error = _quality_verdicts(complete, analysis, [r for _m, r in batch],
                         exempt=skill == FULL_SKILL, enabled=config["quality_check_enabled"],
@@ -451,7 +487,8 @@ class CdrEngine:
                     tried.add(child)
                     value, why = reading.get("score"), str(reading.get("error") or "")
                     eligible = _publish(emit, node, parent.index, parent.depth + 1, summary,
-                        _digest(child), len(child), bool(reading.get("ok")), value, why)
+                        self._remember(spec.search_id, child), len(child),
+                        bool(reading.get("ok")), value, why)
                     member = _Member(index=node, sequence=child, score=value,
                         mutations=mutations, backbone=reading.get("backbone_pdb"), depth=parent.depth + 1,
                         metrics=reading.get("metrics") or {}, gate=why, summary=summary)
