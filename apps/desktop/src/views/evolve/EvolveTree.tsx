@@ -32,7 +32,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 import type { EvolveCandidateView } from "../../evolve/model.js";
-import { formatScore } from "../../evolve/model.js";
+import { candidateScore, formatScore, nodeTone } from "../../evolve/model.js";
 import { TEXT } from "../../text.js";
 import { CrownGlyph } from "./glyphs.js";
 
@@ -56,6 +56,8 @@ const PAN_MARGIN = 48;
 export interface EvolveTreeProps {
   bestIndex?: number;
   candidates: EvolveCandidateView[];
+  /** A CDR run colours its nodes by the acceptance gate, not by measurement. */
+  cdr?: boolean;
   onSelect: (index: number) => void;
   selectedIndex?: number;
 }
@@ -205,7 +207,7 @@ export function zoomToward(
   };
 }
 
-export function EvolveTree({ bestIndex, candidates, onSelect, selectedIndex }: EvolveTreeProps) {
+export function EvolveTree({ bestIndex, candidates, cdr = false, onSelect, selectedIndex }: EvolveTreeProps) {
   const layout = layoutTree(candidates);
   const box = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<TreeView>({ pan: { x: 0, y: 0 }, zoom: 0.6 });
@@ -394,14 +396,10 @@ export function EvolveTree({ bestIndex, candidates, onSelect, selectedIndex }: E
 
           {layout.nodes.map((node) => {
             const { candidate } = node;
-            const score = candidate.gateScore ?? candidate.score;
+            const score = candidateScore(candidate);
             const tone = candidate.running
               ? "running"
-              : !candidate.valid
-                ? "failed"
-                : candidate.nodeIndex === bestIndex
-                  ? "best"
-                  : candidate.gateScore === undefined ? "quiet" : "significant";
+              : nodeTone(candidate, { bestIndex, cdr });
             const selected = candidate.nodeIndex === selectedIndex;
             const cx = x(node.x);
             const cy = y(node.depth);

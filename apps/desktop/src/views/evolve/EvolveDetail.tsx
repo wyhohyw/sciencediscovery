@@ -380,12 +380,14 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
           <EvolveNodeList
             bestIndex={best?.nodeIndex}
             candidates={view.candidates}
+            cdr={algorithm === "cdr"}
             onSelect={setSelectedIndex}
             selectedIndex={selectedIndex}
           />
           <EvolveTree
             bestIndex={best?.nodeIndex}
             candidates={view.candidates}
+            cdr={algorithm === "cdr"}
             onSelect={setSelectedIndex}
             selectedIndex={selectedIndex}
           />

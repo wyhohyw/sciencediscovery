@@ -1616,6 +1616,20 @@
 .evolve-node-row.is-significant .evolve-node-dot,
 .evolve-node-row.is-best .evolve-node-dot { background: #1968f0; }
 .evolve-node-row.is-failed .evolve-node-dot { background: #f0393e; }
+.evolve-node-row.is-gate-failed .evolve-node-dot { background: #e0a100; }
+
+/* The gate column a CDR run adds: the one fact the score cannot carry. */
+.evolve-node-gate {
+  flex: 0 0 auto;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.evolve-node-gate.is-passed { background: #e3edfd; color: #1968f0; }
+.evolve-node-gate.is-failed { background: #fff2d1; color: #8a5a00; }
 
 .evolve-node-name {
   flex: 1;
@@ -1897,6 +1911,11 @@
 .evolve-tree-node.is-significant .evolve-tree-disc { fill: #dce8fb; }
 .evolve-tree-node.is-failed .evolve-tree-disc { fill: #ffe0e4; }
 .evolve-tree-node.is-best .evolve-tree-disc { fill: #1968f0; }
+/* A folded CDR candidate the gate refused: amber, not the grey of a node
+ * nobody scored, and never the blue the search's own picks wear. */
+.evolve-tree-node.is-gate-failed .evolve-tree-disc { fill: #ffe9b5; }
+.evolve-tree-node.is-gate-failed .evolve-tree-id { fill: #8a5a00; }
+.evolve-tree-node.is-gate-failed .evolve-tree-score { fill: #5c3d00; }
 
 .evolve-tree-id { fill: #7d879c; font-size: 11px; }
 .evolve-tree-score { fill: #14233f; font-size: 16px; font-weight: 600; }

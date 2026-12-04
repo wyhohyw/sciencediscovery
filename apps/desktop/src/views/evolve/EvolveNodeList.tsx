@@ -25,18 +25,20 @@
  */
 
 import type { EvolveCandidateView } from "../../evolve/model.js";
-import { formatScore } from "../../evolve/model.js";
+import { candidateScore, formatScore, gatePassed, nodeTone } from "../../evolve/model.js";
 import { TEXT } from "../../text.js";
 import { CrownGlyph } from "./glyphs.js";
 
 export interface EvolveNodeListProps {
   bestIndex?: number;
   candidates: EvolveCandidateView[];
+  /** A CDR run shows the acceptance gate as its own column. */
+  cdr?: boolean;
   onSelect: (index: number) => void;
   selectedIndex?: number;
 }
 
-export function EvolveNodeList({ bestIndex, candidates, onSelect, selectedIndex }: EvolveNodeListProps) {
+export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, selectedIndex }: EvolveNodeListProps) {
   const rows = [...candidates].sort((left, right) =>
     Number(Boolean(left.running)) - Number(Boolean(right.running)) || left.nodeIndex - right.nodeIndex);
   return <div className="evolve-node-list">
@@ -57,13 +59,10 @@ export function EvolveNodeList({ bestIndex, candidates, onSelect, selectedIndex 
               </div>
             </li>;
           }
-          const best = candidate.nodeIndex === bestIndex && candidate.valid;
-          const score = candidate.gateScore ?? candidate.score;
-          const tone = !candidate.valid
-            ? "failed"
-            : best
-              ? "best"
-              : candidate.gateScore === undefined ? "quiet" : "significant";
+          const passed = gatePassed(candidate, cdr);
+          const best = candidate.nodeIndex === bestIndex && passed && candidate.valid;
+          const score = candidateScore(candidate);
+          const tone = nodeTone(candidate, { bestIndex, cdr });
           return <li key={candidate.nodeIndex}>
             <button
               aria-pressed={candidate.nodeIndex === selectedIndex}
@@ -83,6 +82,14 @@ export function EvolveNodeList({ bestIndex, candidates, onSelect, selectedIndex 
                 </span>
                 <span className="evolve-node-gen">{TEXT.evolve.detail.generation(candidate.depth)}</span>
               </span>
+              {cdr ? <span
+                aria-label={TEXT.evolve.detail.gateAria(passed)}
+                className={`evolve-node-gate is-${passed ? "passed" : "failed"}`}
+              >
+                {candidate.valid
+                  ? passed ? TEXT.evolve.detail.gatePassed : TEXT.evolve.detail.gateFailed
+                  : "-"}
+              </span> : null}
               <span className="evolve-node-score">
                 {candidate.valid ? formatScore(score) : "-"}
               </span>

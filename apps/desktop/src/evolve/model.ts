@@ -345,7 +345,27 @@ function placeholder(nodeIndex: number): EvolveCandidateView {
  *  carry `null` and never win, even though they stay in the tree. */
 export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefined {
   if (view.algorithm === "cdr") {
-    return view.candidates.find((candidate) => candidate.nodeIndex === view.bestNodeIndex);
+    // The engine names its winner only when the search ends, so the recorded
+    // index wins once it exists.
+    const recorded = view.candidates.find((candidate) => candidate.nodeIndex === view.bestNodeIndex);
+    if (recorded) return recorded;
+    // While the run is going, the incumbent is the best *accepted* constrained
+    // elite: `merged` already says which nodes those are. Without this the
+    // headline, the chart's best marker and the node list's best chip stayed
+    // empty for the whole run and only appeared at the end.
+    let best: EvolveCandidateView | undefined;
+    let bestScore = -Infinity;
+    for (const candidate of view.candidates) {
+      if (candidate.accepted !== true) continue;
+      const score = candidate.score;
+      if (score === null || score === undefined || !Number.isFinite(score)) continue;
+      if (score > bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    // Nothing admitted yet: the starting point is what the search has reached.
+    return best ?? view.candidates.find((candidate) => candidate.nodeIndex === 0);
   }
   let best: EvolveCandidateView | undefined;
   let bestScore = -Infinity;
@@ -361,11 +381,44 @@ export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefi
   return best;
 }
 
+/** The tone one node is drawn in, shared by the tree and the row list so a
+ *  colour never means two things in the same panel.
+ *
+ *  A CDR candidate is decided by its acceptance gate (`merged accepted`), not by
+ *  having a gate score: its objective score is always present, so "measured"
+ *  says nothing about whether the search kept it. A refused one is drawn amber
+ *  instead of the quiet grey of a PUCT node nobody scored, which is what makes
+ *  "this was folded but the gate said no" legible at a glance.
+ */
+export type EvolveNodeTone = "best" | "failed" | "gate-failed" | "quiet" | "significant";
+
+export function gatePassed(candidate: EvolveCandidateView, cdr: boolean): boolean {
+  return cdr ? candidate.accepted === true : candidate.gateScore !== undefined;
+}
+
+export function nodeTone(
+  candidate: EvolveCandidateView,
+  options: { bestIndex?: number; cdr?: boolean },
+): EvolveNodeTone {
+  const cdr = options.cdr === true;
+  if (!candidate.valid) return "failed";
+  // The crown is for a winner that also passed: a rejected node can never be
+  // the best of a CDR run, and drawing it dark blue would say the opposite.
+  if (gatePassed(candidate, cdr) && candidate.nodeIndex === options.bestIndex) return "best";
+  if (cdr) return gatePassed(candidate, cdr) ? "significant" : "gate-failed";
+  return candidate.gateScore === undefined ? "quiet" : "significant";
+}
+
+/** The score the tree and the list print on a node. */
+export function candidateScore(candidate: EvolveCandidateView): number | null {
+  return candidate.gateScore ?? candidate.score;
+}
+
 /** The headline score: what the run achieved, or the starting point while
  *  nothing has beaten it yet. */
 export function headlineScore(view: EvolveRunView): number | null {
   const best = bestCandidate(view);
-  if (view.algorithm === "cdr") return best?.score ?? null;
+  if (view.algorithm === "cdr") return best?.score ?? view.baselineScore ?? null;
   return best?.gateScore ?? best?.score ?? view.baselineScore;
 }
 

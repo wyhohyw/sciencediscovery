@@ -81,10 +81,20 @@ export function ScoreChart({ onSelect, view }: {
   const points = [...series.significant].sort((left, right) => left.index - right.index);
   // The best-so-far staircase: starts at the baseline and steps up where a
   // candidate first beats everything before it.
+  //
+  // A CDR run draws the same staircase from its *accepted* constrained elites
+  // only: a higher score the 5 Å gate refused never becomes the incumbent, so
+  // letting it raise the line would draw a best the search does not have. The
+  // staircase used to be suppressed for CDR entirely, which left the chart with
+  // dots and no best path at all.
+  const admitted = cdr
+    ? new Set(view.candidates.filter((candidate) => candidate.accepted === true).map((candidate) => candidate.nodeIndex))
+    : undefined;
   let best = view.baselineScore ?? -Infinity;
   let line = "";
   if (view.baselineScore !== null) line = `M${x(0).toFixed(1)},${y(view.baselineScore).toFixed(1)}`;
   for (const point of points) {
+    if (admitted !== undefined && !admitted.has(point.index)) continue;
     if (point.value <= best) continue;
     line = line
       ? `${line} H${x(point.index).toFixed(1)} V${y(point.value).toFixed(1)}`
@@ -223,7 +233,7 @@ export function ScoreChart({ onSelect, view }: {
           y2={HEIGHT}
         />}
 
-        {!cdr && line ? <path className="evolve-chart-line" d={line} /> : null}
+        {line ? <path className="evolve-chart-line" d={line} /> : null}
 
         {series.failed.map((index) => <circle
           className="evolve-chart-failed"
