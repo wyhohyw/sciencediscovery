@@ -165,14 +165,33 @@ class CdrPhaseRunner:
             if remaining <= 0 or time.monotonic() >= deadline:
                 raise PhaseError(f"{role} phase budget exhausted")
             # At the tool-round limit one final synthesis turn is still allowed.
+            call_ceiling = min(24576, remaining)
             message = self.chat(messages, (definitions if turn < profile.turns else []) + skill_tools,
-                max_tokens=min(24576, remaining), timeout=max(0.01, deadline - time.monotonic()))
+                max_tokens=call_ceiling, timeout=max(0.01, deadline - time.monotonic()))
             usage = message.get("_usage") or {}
             usage = usage if isinstance(usage, dict) else {}
+            # What the phase actually spent is the generated part. A gateway
+            # that reports a *cumulative* `total_tokens` (some proxies do) used
+            # to be charged again on every turn, so a six-call analyze phase
+            # exhausted the whole budget in one step and the run failed with
+            # "analyze phase token budget exhausted" while the real spend was
+            # a few thousand tokens. Completion is also the honest measure of
+            # one turn: the prompt is bounded by the prompt itself.
+            completion = usage.get("completion_tokens")
             total = usage.get("total_tokens")
+            if isinstance(completion, (int, float)) and not isinstance(completion, bool) and 0 <= completion <= 2**53 - 1:
+                spent = int(completion)
+            elif isinstance(total, (int, float)) and not isinstance(total, bool) and 0 <= total <= 2**53 - 1:
+                # Only a total is reported: charge it, but a report larger than
+                # this call could emit is a cumulative figure some proxies send,
+                # not one turn's spend. Charging it whole is what used to fail a
+                # six-call phase on its first turn. It still drains the budget
+                # (never looks free), so an overspending phase is stopped.
+                spent = int(total) if total <= call_ceiling else int(call_ceiling) + 1
+            else:
+                spent = max(1, len(json.dumps(message, default=str)) // 4)
             content = message.get("content") or ""
-            # A provider omitting usage must not make the stage's local ceiling unbounded.
-            remaining -= int(total) if isinstance(total, (int, float)) and not isinstance(total, bool) and 0 <= total <= 2**53 - 1 else max(1, len(json.dumps(message, default=str)) // 4)
+            remaining -= spent
             if remaining < 0:
                 raise PhaseError(f"{role} phase token budget exhausted")
             if message.get("_error"):
