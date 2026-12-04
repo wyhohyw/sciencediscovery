@@ -145,7 +145,14 @@ class CdrPhaseRunner:
         loaded: set[str] = set()
         skill_turns = 0
         missing_replies = 0
-        remaining = int(self.config.get("phase_token_budget", 65536))
+        # One phase may spend at most this many tokens across its turns. 65536
+        # was enough for a quiet model, but with thinking enabled a single turn
+        # can spend 20k on reasoning alone, so the reflect phase (six turns,
+        # 24576 ceiling each) died with "token budget exhausted" after three
+        # calls — the search then kept a stale reflection for the rest of the
+        # run and stopped being steered. Three full turns per phase plus slack
+        # keeps the guard while letting a thinking model finish.
+        remaining = int(self.config.get("phase_token_budget", 196608))
         deadline = time.monotonic() + float(self.config.get("phase_timeout_seconds", 900))
         tree_calls = 0
         calls_used = 0
