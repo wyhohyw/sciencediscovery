@@ -280,8 +280,13 @@ export class SshConnection implements SshSession {
           return false;
         },
         readyTimeout: 20_000,
+        // 15 s × 3 closed the tunnel after 45 s of silence, which a machine
+        // busy folding on its NPUs, or a home link behind NAT, reaches easily —
+        // a long CDR run then dies as "runner_lost" mid-cycle. Keep the same
+        // probe rate (it also keeps NAT state alive) but tolerate four minutes
+        // of unanswered keepalives before declaring the link dead.
         keepaliveInterval: 15_000,
-        keepaliveCountMax: 3,
+        keepaliveCountMax: 16,
       });
     });
   }
