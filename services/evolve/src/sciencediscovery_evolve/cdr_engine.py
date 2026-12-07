@@ -1107,6 +1107,11 @@ def _measure_reading(
         # harness hands the agent its metric context and gate feedback.
         "metrics": {name: artifact.get(name) for name in REPORTED_METRICS if artifact and name in artifact},
     }
+    # The fold's own verdict, kept at the top level so the engine can put it on
+    # the node: `error` also carries "the population had no room for this",
+    # which is not a gate failure.
+    if artifact and isinstance(artifact.get("gate_passed"), bool):
+        reading["gate_passed"] = bool(artifact["gate_passed"])
     portfolio = artifact.get("portfolio") if artifact else None
     if isinstance(portfolio, list):
         reading["portfolio"] = portfolio

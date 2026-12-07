@@ -405,12 +405,24 @@ export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefi
  */
 export type EvolveNodeTone = "best" | "failed" | "gate-failed" | "quiet" | "significant";
 
+/** A retention refusal is not a gate failure: the fold passed its gate and the
+ *  population had no room. Runs written before `gatePassed` existed only carry
+ *  this wording, so the reading is derived from it rather than lost. */
+const RETENTION_REFUSAL = /(?:duplicate|capacity|cdr_distance|position_reuse|mutation_reuse)_not_retained/;
+/** The engine's gate refusal wording: "CDR contact fraction … failed the 5 A gate". */
+const GATE_REFUSAL = /5\s*A gate|contact fraction/i;
+
 export function gatePassed(candidate: EvolveCandidateView, cdr: boolean): boolean {
   // The fold's own verdict when the event carries one: a CDR candidate that
   // passed the gate and was then refused a seat in a full population is not a
   // gate failure, and the card must not call it one.
   if (candidate.gatePassed !== undefined) return candidate.gatePassed;
-  return cdr ? candidate.accepted === true : candidate.gateScore !== undefined;
+  if (!cdr) return candidate.gateScore !== undefined;
+  if (candidate.accepted === true) return true;
+  const reason = candidate.reason ?? candidate.error ?? "";
+  if (RETENTION_REFUSAL.test(reason)) return true;
+  if (GATE_REFUSAL.test(reason)) return false;
+  return false;
 }
 
 export function nodeTone(
