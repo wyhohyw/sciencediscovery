@@ -130,6 +130,7 @@ def seeded(
     *,
     code_hash: str | None = None,
     code_chars: int | None = None,
+    gate_passed: bool | None = None,
 ) -> dict[str, Any]:
     """The root node, carrying its source the same way an expansion does.
 
@@ -148,6 +149,11 @@ def seeded(
         event["codeHash"] = code_hash
     if code_chars:
         event["codeChars"] = code_chars
+    if gate_passed is not None:
+        # The starting point's own gate verdict: it is never merged, so without
+        # this a card can only guess, and guessing "not accepted = failed" paints
+        # a perfectly good seed amber.
+        event["gatePassed"] = bool(gate_passed)
     return event
 
 

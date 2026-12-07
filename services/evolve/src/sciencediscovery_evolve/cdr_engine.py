@@ -313,7 +313,7 @@ class CdrEngine:
         seed = _Member(index=0, sequence=config["sequence"], score=float(seed_score) if seed_measured else None,
             backbone=seed_reading.get("backbone_pdb"), metrics=seed_reading.get("metrics") or {}, gate=seed_error)
         emit(events.seeded(0, seed.score, code_hash=self._remember(spec.search_id, seed.sequence),
-            code_chars=len(seed.sequence)))
+            code_chars=len(seed.sequence), gate_passed=seed_reading.get("gate_passed")))
         if seed_measured:
             emit(events.evaluated(0, seed.score, {}))
         if not seed_admitted:

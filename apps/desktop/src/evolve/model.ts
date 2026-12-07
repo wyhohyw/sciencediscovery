@@ -169,6 +169,7 @@ function applyEvent(state: EvolveRunView, event: EvolveEvent, createdAt: string)
         parentIndex: null,
         score: event.baselineScore,
         valid: true,
+        ...(event.gatePassed === undefined ? {} : { gatePassed: event.gatePassed }),
       }), { baselineScore: event.baselineScore });
 
     case "selected": {
@@ -412,17 +413,21 @@ const RETENTION_REFUSAL = /(?:duplicate|capacity|cdr_distance|position_reuse|mut
 /** The engine's gate refusal wording: "CDR contact fraction … failed the 5 A gate". */
 const GATE_REFUSAL = /5\s*A gate|contact fraction/i;
 
-export function gatePassed(candidate: EvolveCandidateView, cdr: boolean): boolean {
+export function gatePassed(candidate: EvolveCandidateView, cdr: boolean): boolean | undefined {
   // The fold's own verdict when the event carries one: a CDR candidate that
   // passed the gate and was then refused a seat in a full population is not a
   // gate failure, and the card must not call it one.
   if (candidate.gatePassed !== undefined) return candidate.gatePassed;
   if (!cdr) return candidate.gateScore !== undefined;
   if (candidate.accepted === true) return true;
+  // The starting point is never merged, so it has no verdict of its own on
+  // runs recorded before the event carried one: unknown is not failed.
+  if (candidate.nodeIndex === 0 && candidate.reason === undefined) return undefined;
   const reason = candidate.reason ?? candidate.error ?? "";
   if (RETENTION_REFUSAL.test(reason)) return true;
   if (GATE_REFUSAL.test(reason)) return false;
-  return false;
+  // A candidate nobody measured (fold failed, cancelled) never reached the gate.
+  return undefined;
 }
 
 export function nodeTone(
@@ -431,10 +436,17 @@ export function nodeTone(
 ): EvolveNodeTone {
   const cdr = options.cdr === true;
   if (!candidate.valid) return "failed";
+  const verdict = gatePassed(candidate, cdr);
   // The crown is for a winner that also passed: a rejected node can never be
   // the best of a CDR run, and drawing it dark blue would say the opposite.
-  if (gatePassed(candidate, cdr) && candidate.nodeIndex === options.bestIndex) return "best";
-  if (cdr) return gatePassed(candidate, cdr) ? "significant" : "gate-failed";
+  if (verdict === true && candidate.nodeIndex === options.bestIndex) return "best";
+  if (cdr) {
+    // Unknown is drawn quiet, never amber: nothing measured the gate, so
+    // claiming a failure would be a guess (the seed of an older run is the
+    // common case).
+    if (verdict === undefined) return "quiet";
+    return verdict ? "significant" : "gate-failed";
+  }
   return candidate.gateScore === undefined ? "quiet" : "significant";
 }
 

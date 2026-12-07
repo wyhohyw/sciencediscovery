@@ -63,7 +63,7 @@ export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, p
           }
           const passed = gatePassed(candidate, cdr);
           const member = population?.has(candidate.nodeIndex) === true;
-          const best = candidate.nodeIndex === bestIndex && passed && candidate.valid;
+          const best = candidate.nodeIndex === bestIndex && passed === true && candidate.valid;
           const score = candidateScore(candidate);
           const tone = nodeTone(candidate, { bestIndex, cdr });
           return <li key={candidate.nodeIndex}>
@@ -92,12 +92,13 @@ export function EvolveNodeList({ bestIndex, candidates, cdr = false, onSelect, p
                 <span className="evolve-node-gen">{TEXT.evolve.detail.generation(candidate.depth)}</span>
               </span>
               {cdr ? <span
-                aria-label={TEXT.evolve.detail.gateAria(passed)}
-                className={`evolve-node-gate is-${passed ? "passed" : "failed"}`}
+                aria-label={passed === undefined ? undefined : TEXT.evolve.detail.gateAria(passed)}
+                className={`evolve-node-gate is-${passed === true ? "passed" : passed === false ? "failed" : "unknown"}`}
               >
-                {candidate.valid
-                  ? passed ? TEXT.evolve.detail.gatePassed : TEXT.evolve.detail.gateFailed
-                  : "-"}
+                {!candidate.valid
+                  ? "-"
+                  : passed === true ? TEXT.evolve.detail.gatePassed
+                    : passed === false ? TEXT.evolve.detail.gateFailed : "-"}
               </span> : null}
               <span className="evolve-node-score">
                 {candidate.valid ? formatScore(score) : "-"}

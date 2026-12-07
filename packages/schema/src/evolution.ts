@@ -710,6 +710,10 @@ export type EvolveEvent =
      *  "before", which renders the whole candidate as added. */
     codeChars?: number;
     codeHash?: string;
+    /** The starting point's own gate verdict. It is never merged, so without
+     *  this a card can only guess, and guessing "not accepted = failed" paints
+     *  a perfectly good seed amber. Absent on older events. */
+    gatePassed?: boolean;
     nodeIndex: number;
     type: "seeded";
   }

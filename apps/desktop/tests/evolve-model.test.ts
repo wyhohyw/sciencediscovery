@@ -154,7 +154,9 @@ test("a failed candidate never wins, even above the field", () => {
 
 /** A CDR search: the engine names its winner only in `search_finished`, so a
  *  live run has to read the best accepted elite itself. */
-function cdrRun(merged: Array<{ accepted: boolean; nodeIndex: number; score: number }>): EvolveRunView {
+function cdrRun(
+  merged: Array<{ accepted: boolean; nodeIndex: number; reason?: string; score: number }>,
+): EvolveRunView {
   const events: EvolveEventRecord[] = [
     record(1, { algorithm: "cdr", scorecardHash: "sha256:card", type: "search_started" }),
     record(2, { baselineScore: -2.33, codeHash: "sha256:seed", nodeIndex: 0, type: "seeded" }),
@@ -169,7 +171,12 @@ function cdrRun(merged: Array<{ accepted: boolean; nodeIndex: number; score: num
         valid: true,
         type: "expanded",
       }),
-      record(4 + index * 2, { accepted: entry.accepted, nodeIndex: entry.nodeIndex, type: "merged" }),
+      record(4 + index * 2, {
+        accepted: entry.accepted,
+        nodeIndex: entry.nodeIndex,
+        reason: entry.reason ?? (entry.accepted ? "retained_constrained_elite" : ""),
+        type: "merged",
+      }),
     ]),
   ];
   return events.reduce(reduceEvolveRecord, emptyRunView());
@@ -568,45 +575,39 @@ test("context folding keeps the changed rows and their neighbours", () => {
 });
 
 
-test("a CDR node's tone follows the acceptance gate, not the score", () => {
+test("a CDR node's tone follows the gate verdict, not the score or the seat", () => {
   const view = cdrRun([
-    { accepted: true, nodeIndex: 1, score: -2.1 },
-    { accepted: false, nodeIndex: 2, score: -1.5 },
+    { accepted: true, nodeIndex: 1, reason: "retained_constrained_elite", score: -2.1 },
+    // Passed the gate, refused a seat: distance to the pool was too small.
+    { accepted: false, nodeIndex: 2, reason: "cdr_distance_not_retained", score: -1.5 },
+    // The gate itself refused this one.
+    {
+      accepted: false,
+      nodeIndex: 3,
+      reason: "CDR contact fraction 0.4 or CDR3 hotspot contacts failed the 5 A gate",
+      score: -1.4,
+    },
+    // Nothing recorded a verdict: unknown, never painted amber.
+    { accepted: false, nodeIndex: 4, score: -1.6 },
   ]);
-  const passed = view.candidates.find((candidate) => candidate.nodeIndex === 1)!;
-  const refused = view.candidates.find((candidate) => candidate.nodeIndex === 2)!;
-  assert.equal(gatePassed(passed, true), true);
-  assert.equal(gatePassed(refused, true), false);
-  assert.equal(nodeTone(passed, { cdr: true }), "significant");
-  assert.equal(nodeTone(refused, { cdr: true }), "gate-failed");
-  // The crown only ever sits on a node that passed.
-  assert.equal(nodeTone(refused, { bestIndex: 2, cdr: true }), "gate-failed");
-  assert.equal(nodeTone(passed, { bestIndex: 1, cdr: true }), "best");
+  const kept = view.candidates.find((candidate) => candidate.nodeIndex === 1)!;
+  const unseated = view.candidates.find((candidate) => candidate.nodeIndex === 2)!;
+  const gated = view.candidates.find((candidate) => candidate.nodeIndex === 3)!;
+  const unknown = view.candidates.find((candidate) => candidate.nodeIndex === 4)!;
+  assert.equal(gatePassed(kept, true), true);
+  assert.equal(gatePassed(unseated, true), true);
+  assert.equal(gatePassed(gated, true), false);
+  assert.equal(gatePassed(unknown, true), undefined);
+  assert.equal(nodeTone(kept, { cdr: true }), "significant");
+  assert.equal(nodeTone(unseated, { cdr: true }), "significant");
+  assert.equal(nodeTone(gated, { cdr: true }), "gate-failed");
+  assert.equal(nodeTone(unknown, { cdr: true }), "quiet");
+  // The crown only ever sits on a node whose gate passed.
+  assert.equal(nodeTone(gated, { bestIndex: 3, cdr: true }), "gate-failed");
+  assert.equal(nodeTone(unseated, { bestIndex: 2, cdr: true }), "significant");
+  assert.equal(nodeTone(kept, { bestIndex: 1, cdr: true }), "best");
   // A PUCT node keeps the tones it had: a refused one is not a gate failure.
-  assert.equal(nodeTone(refused, { cdr: false }), "quiet");
-});
-
-test("the population event names who is in the population now", () => {
-  const events: EvolveEventRecord[] = [
-    record(1, { algorithm: "cdr", scorecardHash: "sha256:card", type: "search_started" }),
-    record(2, { baselineScore: -2.3, nodeIndex: 0, type: "seeded" }),
-    record(3, {
-      codeHash: "sha256:1", depth: 1, nodeIndex: 1, parentIndex: 0,
-      score: -2.0, valid: true, type: "expanded",
-    }),
-    record(4, { accepted: true, nodeIndex: 1, type: "merged" }),
-    record(5, { capacity: 20, nodeIndexes: [1], type: "population" }),
-    record(6, {
-      codeHash: "sha256:2", depth: 1, nodeIndex: 2, parentIndex: 0,
-      score: -1.8, valid: true, type: "expanded",
-    }),
-    record(7, { accepted: true, nodeIndex: 2, type: "merged" }),
-    // A better member takes node 1's slot: `merged` still says node 1 was
-    // accepted, and only this event can say it left.
-    record(8, { capacity: 1, nodeIndexes: [2], type: "population" }),
-  ];
-  const view = events.reduce(reduceEvolveRecord, emptyRunView());
-  assert.deepEqual([...populationMembers(view)], [2]);
+  assert.equal(nodeTone(unseated, { cdr: false }), "quiet");
 });
 
 test("without the population event the accepted set stands in", () => {

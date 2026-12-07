@@ -1630,6 +1630,9 @@
 
 .evolve-node-gate.is-passed { background: #e3edfd; color: #1968f0; }
 .evolve-node-gate.is-failed { background: #fff2d1; color: #8a5a00; }
+/* No verdict recorded (the seed of an older run, a fold that never measured):
+ * neither passed nor failed, so it claims neither colour. */
+.evolve-node-gate.is-unknown { background: #eef0f4; color: #7d879c; }
 
 .evolve-node-name {
   flex: 1;
