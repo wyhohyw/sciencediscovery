@@ -346,6 +346,7 @@ class CdrEngine:
         if any(stage["end_cycle"] >= cycles for stage in config["cycle_schedule"]):
             raise _Refusal("cycle_schedule end_cycle must be inside the run's cycle budget")
         sweep_done = False
+        sweep_pruned = False
 
         for cycle in range(cycles):
             if produced >= spec.expansions or should_stop():
@@ -358,6 +359,18 @@ class CdrEngine:
             tools.cycle = cycle
             if phases is not None:
                 phases.config = config
+            sweep = config.get("seed_sweep") or {}
+            if sweep_done and not sweep_pruned and population:
+                # The sweep's batch filled the population in one commit, and the
+                # ordinary cycles then lost every candidate to
+                # `capacity_not_retained` because the pool was already full.
+                # Keep the best few and let the search work from them.
+                sweep_pruned = True
+                keep = max(1, int(sweep.get("keep") or 3))
+                ordered = sorted(population, key=lambda member: member.score, reverse=True)
+                population = ordered[:keep]
+                emit(events.log("info", f"seed sweep kept {len(population)} of {len(ordered)} members"))
+                emit(events.population([member.index for member in population], config["population_size"]))
             if population:
                 kept, _actions = _retain(population, config, reference or [])
                 population = [m for m in population if m.index in kept]
@@ -698,14 +711,18 @@ def _config(baseline: str) -> dict[str, Any]:
     sweep = parsed.get("seed_sweep") or {}
     if not isinstance(sweep, dict):
         raise _Refusal("seed_sweep must be an object")
-    if set(sweep) - {"enabled", "candidates"}:
-        raise _Refusal("seed_sweep accepts enabled and candidates")
+    if set(sweep) - {"enabled", "candidates", "keep"}:
+        raise _Refusal("seed_sweep accepts enabled, candidates and keep")
     enabled = sweep.get("enabled", False)
     if not isinstance(enabled, bool):
         raise _Refusal("seed_sweep.enabled must be boolean")
     config["seed_sweep"] = {
         "enabled": enabled,
         "candidates": int(_number(sweep, "candidates", 20, 1, 10000, integer=True)) if enabled else 0,
+        # A sweep of N mutants fills N seats of a population that the ordinary
+        # cycles then have to compete with; keeping only the best few leaves the
+        # room a search needs to admit its own descendants.
+        "keep": int(_number(sweep, "keep", 3, 1, 10000, integer=True)) if enabled else 0,
     }
     return config
 

@@ -1,4 +1,4 @@
-﻿# Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
+# Copyright (C) 2026-2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1071,6 +1071,7 @@ def test_seed_sweep_folds_one_wide_guided_batch_before_the_ordinary_cycles():
     )
     assert proposals[0] == (ESM_SKILL, 4)
     assert any(event["type"] == "log" and "seed sweep" in event["message"] for event in events)
+    # The sweep batch cannot keep every seat: the ordinary cycles need room to`n    # admit their own descendants.`n    assert any(event["type"] == "log" and "seed sweep kept" in event["message"] for event in events)
     # Every later proposal is the ordinary per-cycle batch again.
     assert proposals[1:], "the run must keep cycling after the sweep"
     assert all(count == 2 for _skill, count in proposals[1:])
