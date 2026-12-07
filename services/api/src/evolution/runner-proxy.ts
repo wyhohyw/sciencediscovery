@@ -25,6 +25,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { ExecutionOwner, PermissionEpoch, ShellExecutionRequest } from "@sciencediscovery/schema";
+import { RunnerHttpError } from "@sciencediscovery/executor";
 
 import { readJson } from "../http/body.js";
 import { sendError, sendJson } from "../http/response.js";
@@ -276,7 +277,18 @@ export async function handleEvolveRunner(
     }
     sendError(response, 404, "Not found");
   } catch (error) {
-    sendError(response, error instanceof CdrWorkerError ? 409 : 502, error instanceof Error ? error.message : "the runner call failed");
+    if (error instanceof CdrWorkerError) {
+      sendError(response, 409, error.message);
+    } else if (error instanceof RunnerHttpError) {
+      // A refusal is the Runner's own answer about this machine, not a proxy
+      // fault. Reporting every failure as a 502 with a generic message hid the
+      // reason: a 409 quarantine arrived at the sidecar as "the Runner failed",
+      // it read that as a lost Runner, and abandoned a search whose card was
+      // merely quarantined. Forward the status and its allowlisted code.
+      sendError(response, error.statusCode, error.message, error.code);
+    } else {
+      sendError(response, 502, error instanceof Error ? error.message : "the runner call failed");
+    }
   }
   return true;
 }
