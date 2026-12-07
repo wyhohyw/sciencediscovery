@@ -682,6 +682,13 @@ export type EvolveRejectionCategory =
    *  more budget rather than to read the candidate's code. */
   | "cancelled"
   | "below-threshold"
+  /** The fold passed its gate but the population refused it: the pool was
+   *  full of better members, the candidate sat too close to one it keeps, or
+   *  its positions/mutations were already reused to the cap. Distinct from
+   *  `candidate-failed` (the gate never ran) because the fix is a bigger pool
+   *  or a wider search, not a broken fold, and distinct from `below-threshold`
+   *  because the score may be perfectly good. */
+  | "not-retained"
   | "constraint-violated"
   | "stale"
   | "trust-region";
@@ -720,6 +727,10 @@ export type EvolveEvent =
     codeHash?: string;
     depth: number;
     error?: string;
+    /** The fold's own gate verdict for a measured candidate. Absent on nodes
+     *  that never reached the gate, and on events written before it existed;
+     *  readers then fall back to the acceptance flag. */
+    gatePassed?: boolean;
     /** openevolve: the archive entries that were in the mutation prompt. */
     inspirationIndexes?: number[];
     island?: number;

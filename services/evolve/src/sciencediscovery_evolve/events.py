@@ -186,6 +186,7 @@ def expanded(
     island: int | None = None,
     program_id: str | None = None,
     inspiration_indexes: list[int] | None = None,
+    gate_passed: bool | None = None,
 ) -> dict[str, Any]:
     event: dict[str, Any] = {
         "depth": depth,
@@ -206,6 +207,7 @@ def expanded(
         ("island", island),
         ("programId", program_id),
         ("inspirationIndexes", inspiration_indexes),
+        ("gatePassed", gate_passed),
     ):
         if value is not None:
             event[key] = value

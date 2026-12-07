@@ -55,7 +55,11 @@ export interface EvolveCandidateView {
   /** `null` for a failed candidate: `-inf` never reaches the wire, and the
    *  node still belongs in the tree. */
   score: number | null;
-  /** What the acceptance gate read. Kept apart from `score` because they are
+  /** What the fold's own gate said, when the event carries it. Separate from
+   *  `accepted`: a candidate can pass the gate and still be refused a place in
+   *  a full population, and the two refusals need different words. */
+  gatePassed?: boolean;
+  /** What the acceptance gate read, kept apart from `score` because they are
    *  different measurements on different shards, and a chart that drew one
    *  line for both would hide the case the split exists for: better on what
    *  the search sees, worse on what decides. */
@@ -193,6 +197,7 @@ function applyEvent(state: EvolveRunView, event: EvolveEvent, createdAt: string)
         codeHash: event.codeHash,
         depth: event.depth,
         error: event.error,
+        ...(event.gatePassed === undefined ? {} : { gatePassed: event.gatePassed }),
         island: event.island,
         parentIndex: event.parentIndex,
         promise: event.promise,
@@ -401,6 +406,10 @@ export function bestCandidate(view: EvolveRunView): EvolveCandidateView | undefi
 export type EvolveNodeTone = "best" | "failed" | "gate-failed" | "quiet" | "significant";
 
 export function gatePassed(candidate: EvolveCandidateView, cdr: boolean): boolean {
+  // The fold's own verdict when the event carries one: a CDR candidate that
+  // passed the gate and was then refused a seat in a full population is not a
+  // gate failure, and the card must not call it one.
+  if (candidate.gatePassed !== undefined) return candidate.gatePassed;
   return cdr ? candidate.accepted === true : candidate.gateScore !== undefined;
 }
 

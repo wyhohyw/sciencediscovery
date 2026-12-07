@@ -489,7 +489,8 @@ class CdrEngine:
                     value, why = reading.get("score"), str(reading.get("error") or "")
                     eligible = _publish(emit, node, parent.index, parent.depth + 1, summary,
                         self._remember(spec.search_id, child), len(child),
-                        bool(reading.get("ok")), value, why)
+                        bool(reading.get("ok")), value, why,
+                        gate_passed=reading.get("gate_passed"))
                     member = _Member(index=node, sequence=child, score=value,
                         mutations=mutations, backbone=reading.get("backbone_pdb"), depth=parent.depth + 1,
                         metrics=reading.get("metrics") or {}, gate=why, summary=summary)
@@ -518,8 +519,15 @@ class CdrEngine:
                     item["retained"] = int(item["candidate_id"][4:]) in kept
                 decisions = {member.index: (member.index in kept, actions[member.index]) for member in admitted}
                 decisions.update({index: (False, why) for index, why in rejected.items()})
+                admitted_indexes = {member.index for member in admitted}
                 for index, (accepted, why) in sorted(decisions.items()):
-                    emit(events.merged(index, accepted, why, **({} if accepted else {"category": "candidate-failed"})))
+                    # A member the population refused did pass its fold gate:
+                    # it is not a failed candidate, and reading it as one hides
+                    # the difference between "the fold never ran" and "the
+                    # population had no room for it".
+                    category = None if accepted else (
+                        "not-retained" if index in admitted_indexes else "candidate-failed")
+                    emit(events.merged(index, accepted, why, **({} if category is None else {"category": category})))
                 # Membership changes are not implied by `merged`: the retain pass
                 # can drop a member it kept in an earlier cycle. Say who is in
                 # the population now so the run card can mark exactly those.
@@ -972,12 +980,16 @@ def _measured(ok: bool, value: float | None) -> bool:
 
 def _publish(
     emit: Emit, node: int, parent: int, depth: int, summary: str, code_hash: str, code_chars: int,
-    ok: bool, value: float | None, why: str,
+    ok: bool, value: float | None, why: str, gate_passed: bool | None = None,
 ) -> bool:
     """Record a fold the way the run card reads it, and say whether it may breed.
 
     A measured score is valid even when the contact gate refuses the sequence.
     The chart and the node list read that score. The population does not.
+
+    `gate_passed` is the fold's own verdict, kept apart from `why`: `why` also
+    carries "the population had no room for this", which is not a gate failure,
+    and a card that paints both amber cannot tell the reader which happened.
     """
     measured = _measured(ok, value)
     emit(events.expanded(
@@ -986,6 +998,7 @@ def _publish(
         code_hash=code_hash,
         code_chars=code_chars,
         error=None if measured and not why else (why or "not scored"),
+        gate_passed=gate_passed,
     ))
     if measured:
         emit(events.evaluated(node, float(value), {}))
