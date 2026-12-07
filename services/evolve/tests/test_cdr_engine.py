@@ -1026,3 +1026,51 @@ def test_the_population_stays_capped_and_evicts_members_it_kept():
     assert len(union) > 2, "churn across cycles is expected"
     assert any(index not in populations[-1] for members in populations[:-1] for index in members), \
         "a member kept earlier must be droppable"
+
+
+def test_seed_sweep_folds_one_wide_guided_batch_before_the_ordinary_cycles():
+    """The seed sweep exists because a run's outcome is a heavy-tailed draw.
+
+    One wide ESM2-guided pass first means the population starts from the best
+    substitution found, not from the untouched starting point. It is opt-in and
+    spends the run's expansion budget, so the batch has to be exactly what the
+    configuration asked for and it has to happen before the ordinary cycles.
+    """
+    proposals = []
+
+    def measure(payload):
+        if payload.get("propose") is True:
+            count = int(payload.get("num_sequences") or 1)
+            proposals.append((payload.get("skill"), count))
+            parent = payload["sequence"]
+            portfolio = []
+            for offset in range(count):
+                position = (offset % 3) + 1
+                amino = "ACDEFGHIKLMNPQRSTVWY"[(offset + 1) % 20]
+                if parent[position - 1] == amino:
+                    amino = "W" if parent[position - 1] != "W" else "Y"
+                portfolio.append({
+                    "sequence": parent[: position - 1] + amino + parent[position:],
+                    "mutations": [["D", position, amino]],
+                })
+            return {"device": "npu", "generated": True, "portfolio": portfolio,
+                    "proposal": "generated", "skill": payload.get("skill")}
+        sequence = payload["sequence"]
+        score = -2.0 + (sum(ord(letter) for letter in sequence) % 100) / 1000
+        return {"ok": True, "score": score, "error": "", "backbone_pdb": "B",
+                "sequence": sequence, "mutations": payload.get("mutations") or []}
+
+    starting = json.loads(baseline())
+    starting["candidates_per_cycle"] = 2
+    starting["seed_sweep"] = {"enabled": True, "candidates": 4}
+    events = []
+    CdrEngine(measure=measure).run(
+        spec(expansions=10, baseline_code=json.dumps(starting)),
+        events.append,
+        lambda: False,
+    )
+    assert proposals[0] == (ESM_SKILL, 4)
+    assert any(event["type"] == "log" and "seed sweep" in event["message"] for event in events)
+    # Every later proposal is the ordinary per-cycle batch again.
+    assert proposals[1:], "the run must keep cycling after the sweep"
+    assert all(count == 2 for _skill, count in proposals[1:])

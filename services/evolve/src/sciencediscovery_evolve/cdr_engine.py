@@ -18,7 +18,7 @@ route, folds its batch and runs quality checks before updating the population
 once. Retries and role tools are separate executions, bounded by their own
 cycle and phase limits. Every production score includes ESM-2 PLL.
 Python still refuses a framework edit. A fold that measured a score keeps that
-number on the same events PUCT plots, including when the 5 Å gate refuses it;
+number on the same events PUCT plots, including when the 5 鑴?gate refuses it;
 the refusal keeps it out of the population.
 
 The population lives in this process. A restarted control plane cannot rebuild
@@ -345,6 +345,7 @@ class CdrEngine:
         defaults = dict(config)
         if any(stage["end_cycle"] >= cycles for stage in config["cycle_schedule"]):
             raise _Refusal("cycle_schedule end_cycle must be inside the run's cycle budget")
+        sweep_done = False
 
         for cycle in range(cycles):
             if produced >= spec.expansions or should_stop():
@@ -388,6 +389,17 @@ class CdrEngine:
                     if should_stop():
                         status, reason = "stopped", "stopped"
                         break
+                    sweep = config.get("seed_sweep") or {}
+                    emit(events.log("info", f"debug sweep={sweep} done={sweep_done}"))
+                    if sweep.get("enabled") and not sweep_done:
+                        # A measured search is a heavy-tailed draw: one lucky
+                        # substitution carries a whole run. This pass folds the
+                        # ESM2-ranked single mutants first, so the population
+                        # starts from the best of them instead of the raw seed.
+                        sweep_done = True
+                        skill = ESM_SKILL
+                        width = max(1, min(int(sweep.get("candidates") or 20), spec.expansions - produced))
+                        emit(events.log("info", f"seed sweep: {width} guided single mutants on node {parent.index}"))
                     emit(events.log("info", f"cycle {cycle} drew {skill} on node {parent.index}"))
                     state = {"analysis": analysis, "best": top, "streak": streak, "reflection": reflection,
                         "tries": tries, "working": None if working is None else {
@@ -682,6 +694,20 @@ def _config(baseline: str) -> dict[str, Any]:
     config["parent_selection_strategy"] = strategy
     config["cycle_schedule"] = _schedule(parsed.get("cycle_schedule", []), config)
     config["target_name"] = str(parsed.get("target_name") or "configured target")
+    # One wide guided pass before the ordinary cycles. Opt-in: it costs folds
+    # out of the run's expansion budget, so a task has to ask for it.
+    sweep = parsed.get("seed_sweep") or {}
+    if not isinstance(sweep, dict):
+        raise _Refusal("seed_sweep must be an object")
+    if set(sweep) - {"enabled", "candidates"}:
+        raise _Refusal("seed_sweep accepts enabled and candidates")
+    enabled = sweep.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise _Refusal("seed_sweep.enabled must be boolean")
+    config["seed_sweep"] = {
+        "enabled": enabled,
+        "candidates": int(_number(sweep, "candidates", 20, 1, 10000, integer=True)) if enabled else 0,
+    }
     return config
 
 
@@ -1080,7 +1106,7 @@ def _npu_score(spec: RunSpec, should_stop: Callable[[], bool]) -> ScoreFn:
         except NpuJobError as error:
             return False, None, str(error)
         valid, metrics, error = interpret_npu_job(job, artifact, metric_key=metric)
-        # The 5 Å gate decides who may be a parent. The fold's score is still
+        # The 5 鑴?gate decides who may be a parent. The fold's score is still
         # the number the run card plots, the same way PUCT plots a node that
         # ran and then lost.
         if valid and artifact and artifact.get("gate_passed") is False:
@@ -1100,7 +1126,7 @@ def _measure_reading(
 ) -> dict[str, Any]:
     """Keep the folded child and the rest of the batch the job already generated.
 
-    The fold score and the 5 Å gate describe the sequence that just ran. The
+    The fold score and the 5 鑴?gate describe the sequence that just ran. The
     other sequences in ``portfolio`` have not been folded yet. Dropping them
     makes the engine open a new round for every child.
     """
