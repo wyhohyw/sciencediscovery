@@ -390,7 +390,6 @@ class CdrEngine:
                         status, reason = "stopped", "stopped"
                         break
                     sweep = config.get("seed_sweep") or {}
-                    emit(events.log("info", f"debug sweep={sweep} done={sweep_done}"))
                     if sweep.get("enabled") and not sweep_done:
                         # A measured search is a heavy-tailed draw: one lucky
                         # substitution carries a whole run. This pass folds the
