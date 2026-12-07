@@ -294,9 +294,15 @@ class CdrEngine:
         try:
             analysis = _analyze(complete, config) if complete is not None else "none"
         except Exception as error:
-            emit(events.log("error", f"CDR analyze failed: {error}"))
-            emit(events.search_finished("stopped" if should_stop() else "failed", None, 0))
-            return
+            # Analysis steers the design prompt; it is not a prerequisite for
+            # folding. Losing the whole search to one exhausted tool budget (or
+            # a rate limit) threw away every candidate the run would have
+            # measured, which is the expensive half. Degrade and keep going.
+            if should_stop():
+                emit(events.search_finished("stopped", None, 0))
+                return
+            emit(events.log("warn", f"CDR analyze failed: {error}; continuing without analysis"))
+            analysis = "none"
         if should_stop():
             emit(events.search_finished("stopped", None, 0))
             return

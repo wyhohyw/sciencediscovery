@@ -593,7 +593,9 @@ def test_CDR4_002_a_tool_loop_stops_at_the_harness_role_limit():
     with pytest.raises(PhaseError, match="tool-turn limit"):
         phase.run("analyze", "test", AnalyzeOutput)
     assert len(dispatched) == 4
-    assert [tool["function"]["name"] for tool in turns[-1]] == ["use_skill"]
+    # The synthesis round offers no tools at all, not even use_skill: a model that
+    # keeps asking for one cannot spend the round it needs to answer in.
+    assert [tool["function"]["name"] for tool in turns[-1]] == []
 
 
 def test_CDR4_001_http_round_trip_carries_tool_receipts_and_sums_usage():
@@ -622,9 +624,14 @@ def test_CDR4_001_http_round_trip_carries_tool_receipts_and_sums_usage():
         tools = CdrTools(cdr._config(baseline()), lambda p: {"tool_result": {"available": False, "reason": "not configured"}})
         runner = CdrPhaseRunner(complete.chat, tools, tools.config, should_stop=lambda: False, emit=lambda e: None)
         assert runner.run("analyze", "test", AnalyzeOutput)["downstream_header"] == "verified"
-        assert bodies[1]["messages"][-1]["role"] == "tool"
-        receipt = json.loads(bodies[1]["messages"][-1]["content"])
+        # The receipt is in the round-trip; the unavailable backend also earns a
+        # "do not call it again" nudge, so it is not necessarily the last message.
+        tool_messages = [message for message in bodies[1]["messages"] if message["role"] == "tool"]
+        assert tool_messages, bodies[1]["messages"]
+        receipt = json.loads(tool_messages[-1]["content"])
         assert receipt["ok"] and receipt["result"]["available"] is False
+        assert bodies[1]["messages"][-1]["role"] == "user"
+        assert "Do not call it again" in bodies[1]["messages"][-1]["content"]
         assert sum(cost.total for cost in costs) == 14
     finally:
         server.shutdown()
@@ -713,3 +720,26 @@ def test_CDR4_004_design_accepts_the_harness_candidates_shape_the_model_returns(
     assert cdr._proposals(lambda prompt: harness, config, parent, 2) == expected
     with pytest.raises(cdr._Refusal, match="no mutations list"):
         cdr._proposals(lambda prompt: json.dumps({"unrelated": 1}), config, parent, 2)
+
+
+def test_CDR4_002_an_unavailable_tool_is_named_once_so_the_phase_can_answer():
+    """Observed live: ProTrek was unreachable and analyze spent every tool round
+    calling it, then died on the turn limit and took the whole search down."""
+    dispatches, requests = [], []
+
+    def chat(messages, definitions, **kwargs):
+        requests.append([dict(message) for message in messages])
+        if len(requests) == 1:
+            return {"tool_calls": [read_catalog_skill(messages),
+                    tool_call("protrek_sequence_search", {"entity": "target"})]}
+        return {"content": '{"downstream_header":"degraded"}'}
+
+    tools = CdrTools(cdr._config(baseline()), lambda p: dispatches.append(p) or {
+        "available": False, "reason": "ProTrek is unavailable: name resolution"})
+    phase = CdrPhaseRunner(chat, tools, tools.config, should_stop=lambda: False, emit=lambda e: None)
+
+    assert phase.run("analyze", "test", AnalyzeOutput)["downstream_header"] == "degraded"
+    assert len(dispatches) == 1
+    nudge = [message for message in requests[1] if message["role"] == "user"]
+    assert nudge and "Do not call it again" in nudge[-1]["content"]
+    assert "protrek_sequence_search" in nudge[-1]["content"]

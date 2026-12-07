@@ -158,15 +158,20 @@ class CdrPhaseRunner:
         calls_used = 0
         ordinary_calls = 0
         resynthesised = False
+        forced_final = False
+        warned_unavailable: set[str] = set()
         turn = 0
         while turn <= profile.turns:
             if self.should_stop():
                 raise PhaseError("the search was stopped")
             if remaining <= 0 or time.monotonic() >= deadline:
                 raise PhaseError(f"{role} phase budget exhausted")
-            # At the tool-round limit one final synthesis turn is still allowed.
+            # The tool budget is spent at `profile.turns` rounds; the round after
+            # it is a synthesis round with no tools at all, so a model that keeps
+            # reaching for one cannot burn it and leave the phase with nothing.
+            final_round = turn >= profile.turns
             call_ceiling = min(24576, remaining)
-            message = self.chat(messages, (definitions if turn < profile.turns else []) + skill_tools,
+            message = self.chat(messages, [] if final_round else definitions + skill_tools,
                 max_tokens=call_ceiling, timeout=max(0.01, deadline - time.monotonic()))
             usage = message.get("_usage") or {}
             usage = usage if isinstance(usage, dict) else {}
@@ -236,7 +241,18 @@ class CdrPhaseRunner:
             ordinary = sum(call["function"].get("name") != "use_skill" for call in calls)
             if ordinary:
                 if turn >= profile.turns:
-                    raise PhaseError(f"{role} exceeded its tool-turn limit")
+                    # The synthesis round offered no tools at all and the model
+                    # asked for one anyway. One explicit "answer now" beats both
+                    # alternatives: killing the phase lost the analysis, and
+                    # silently continuing would spend budget on a call nobody
+                    # may execute.
+                    if forced_final:
+                        raise PhaseError(f"{role} exceeded its tool-turn limit")
+                    forced_final = True
+                    messages.append({"role": "user", "content":
+                        "No more tool calls are available in this phase. Reply with the JSON object "
+                        "the schema describes and nothing else."})
+                    continue
                 turn += 1
             else:
                 skill_turns += 1
@@ -287,6 +303,15 @@ class CdrPhaseRunner:
                     ("unavailable" + reason if unavailable else "completed")})
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": json.dumps(receipt, ensure_ascii=False, default=str)})
+                if unavailable and name not in warned_unavailable:
+                    # A backend that is down for the whole run is not something a
+                    # retry fixes; the analyze phase used to spend every tool round
+                    # on ProTrek while it was unreachable and then die on the turn
+                    # limit, taking the search with it.
+                    warned_unavailable.add(name)
+                    messages.append({"role": "user", "content":
+                        f"{name} is unavailable for this run ({detail[:200]}). Do not call it again; "
+                        "use the evidence you already have and answer with the JSON object."})
         raise PhaseError(f"{role} did not complete")
 
     def analyze(self, config: dict) -> str:
