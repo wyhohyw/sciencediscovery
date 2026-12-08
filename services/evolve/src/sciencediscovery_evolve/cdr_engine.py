@@ -1300,6 +1300,18 @@ def _npu_measure(spec: RunSpec, should_stop: Callable[[], bool]) -> MeasureFn:
                 return {"tool_result": artifact.get("tool_result")}
             detail = str(job.get("detail") or "no output from the runner")
             return {"error": f"analysis job {job.get('status') or 'unknown'} returned no artifact: {detail}"}
+        readings = artifact.get("readings") if isinstance(artifact, dict) else None
+        if isinstance(readings, list):
+            # One job folded the whole chunk (the harness's batch inference):
+            # score each reading on its own, and let the caller map them back.
+            scored = []
+            for item in readings:
+                one = item if isinstance(item, dict) else {}
+                if not isinstance(one.get("device"), str):
+                    one = {**one, "device": "npu"}
+                valid, metrics, error = interpret_npu_job(job, one, metric_key=metric)
+                scored.append(_measure_reading(one, valid, metrics, error))
+            return {"readings": scored, "ok": any(reading.get("ok") for reading in scored), "device": "npu"}
         valid, metrics, error = interpret_npu_job(job, artifact, metric_key=metric)
         return _measure_reading(artifact, valid, metrics, error)
 
