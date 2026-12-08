@@ -1548,6 +1548,148 @@ def batch_document(candidates: list[dict]) -> list[dict]:
     return document
 
 
+def _fold_material() -> dict:
+    """The inference command a fold needs: the program's code root, env and args."""
+    paths = _paths()
+    code = paths["fold_code"]
+    checkpoint = paths["fold_checkpoint"]
+    if not os.path.exists(code) or not os.path.exists(checkpoint):
+        raise RuntimeError("OPENDDE_CODE_DIR and OPENDDE_CHECKPOINT are required")
+    env = _child_env()
+    env["PYTHONPATH"] = code + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env.setdefault("LAYERNORM_TYPE", "torch")
+    opendde_root = Path(checkpoint).resolve().parent.parent
+    env.setdefault("OPENDDE_ROOT_DIR", str(opendde_root))
+    common = Path(os.environ.get("OPENDDE_COMMON_DIR") or (opendde_root / "common"))
+    args = [
+        "--model_name", os.environ.get("OPENDDE_MODEL_NAME", "opendde_v1"),
+        "--device", os.environ.get("OPENDDE_DEVICE", "npu"),
+        "--seeds", "42",
+        "--dump_dir", "/dev/null",
+        "--input_json_path", "/dev/null",
+        "--model.N_cycle", os.environ.get("OPENDDE_CYCLE", "10"),
+        "--sample_diffusion.N_sample", "1",
+        "--sample_diffusion.N_step", os.environ.get("OPENDDE_STEP", "200"),
+        "--use_msa", "false",
+        "--use_template", "false",
+        "--need_atom_confidence", "true",
+        "--data.ccd_components_file", str(common / "components.cif"),
+        "--data.ccd_components_rdkit_mol_file", str(common / "components.cif.rdkit_mol.pkl"),
+        "--load_checkpoint_path", checkpoint,
+    ]
+    return {"code": code, "env": env, "args": args}
+
+
+def _worker_script() -> Path:
+    """The harness's own resident inference worker (model loaded once)."""
+    return Path(_paths()["harness"]) / "plugin" / "protein_design" / "servers" / "backends" / "persistent_inference_worker.py"
+
+
+def _worker_alive(worker_dir: Path) -> bool:
+    ready = worker_dir / "ready.json"
+    if not ready.is_file():
+        return False
+    try:
+        info = json.loads(ready.read_text(encoding="utf-8"))
+        os.kill(int(info["pid"]), 0)
+    except Exception:
+        return False
+    return True
+
+
+def _start_worker(worker_dir: Path, material: dict) -> None:
+    """Start the resident worker the way the harness does, once per run and lane."""
+    python = configured("OPENDDE_PYTHON", "/data1/gs_agent/opendde/venv_pd/bin/python") or sys.executable
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / "jobs").mkdir(exist_ok=True)
+    (worker_dir / "shutdown.json").unlink(missing_ok=True)
+    (worker_dir / "ready.json").unlink(missing_ok=True)
+    env = dict(material["env"])
+    env["PERSISTENT_FOLD_QUEUE_DIR"] = str(worker_dir)
+    log = open(worker_dir / "worker.log", "ab")
+    command = [python, "-c",
+               "import rdkit.Chem, runpy, sys; sys.argv = sys.argv[1:]; "
+               "runpy.run_path(sys.argv[0], run_name='__main__')",
+               str(_worker_script()), *material["args"]]
+    subprocess.Popen(command, cwd=material["code"], env=env, stdout=log, stderr=log, start_new_session=True)
+    deadline = time.monotonic() + float(os.environ.get("OPENDDE_WORKER_READY_SECONDS", "600"))
+    while time.monotonic() < deadline:
+        if _worker_alive(worker_dir):
+            return
+        stage("fold-worker-loading")
+        time.sleep(1.0)
+    raise RuntimeError("the resident fold worker did not become ready")
+
+
+def _run_worker_job(worker_dir: Path, input_path: Path, dump_dir: Path) -> None:
+    job_id = f"{os.getpid()}-{int(time.time() * 1000)}"
+    job_dir = worker_dir / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=False)
+    request = {"job_id": job_id, "input_json_path": str(input_path.resolve()),
+               "dump_dir": str(dump_dir.resolve()), "submitted_at": datetime.now(timezone.utc).isoformat()}
+    temporary = job_dir / "request.json.tmp"
+    temporary.write_text(json.dumps(request, indent=2), encoding="utf-8")
+    temporary.replace(job_dir / "request.json")
+    deadline = time.monotonic() + float(os.environ.get("OPENDDE_WORKER_JOB_SECONDS", "1800"))
+    while time.monotonic() < deadline:
+        if (job_dir / "done.json").is_file():
+            return
+        if (job_dir / "failed.json").is_file():
+            details = json.loads((job_dir / "failed.json").read_text(encoding="utf-8"))
+            raise RuntimeError(f"resident fold worker failed: {details.get('errors')}")
+        if not _worker_alive(worker_dir):
+            raise RuntimeError("the resident fold worker exited while folding")
+        time.sleep(0.25)
+    raise RuntimeError("the resident fold worker timed out")
+
+
+def predict_through_worker(candidates: list[dict], run_key: str, lane: int) -> list[dict]:
+    """Fold each candidate through the harness's resident worker.
+
+    Its model is loaded once per run and lane; every fold after that is an
+    inference request, the way the harness serves protein design. The worker
+    directory lives in the run's artifact root so a later fold in the same run
+    finds the same live worker.
+    """
+    material = _fold_material()
+    worker_dir = artifact_directory(str(run_key)) / ".fold-worker" / f"lane{lane}"
+    if not _worker_alive(worker_dir):
+        _worker_script_exists = _worker_script().is_file()
+        if not _worker_script_exists:
+            raise RuntimeError(f"the harness worker script is missing: {_worker_script()}")
+        _start_worker(worker_dir, material)
+    readings = []
+    for index, candidate in enumerate(candidates):
+        with tempfile.TemporaryDirectory(prefix="cdr-fold-job-") as work:
+            root = Path(work)
+            request = root / "input.json"
+            request.write_text(json.dumps(batch_document([candidate])), encoding="utf-8")
+            dump = root / "out"
+            _run_worker_job(worker_dir, request, dump)
+            readings.append(_score_batch_item(candidate, dump, 0))
+    return readings
+
+
+def _score_batch_item(candidate: dict, dump: Path, index: int) -> dict:
+    """Score one kind of finished fold: its own directory under the dump root."""
+    item = Path(dump) / f"input_{index:04d}"
+    summaries = sorted(item.glob("**/*summary_confidence_sample_*.json"))
+    fulls = sorted(item.glob("**/*full_data_sample_*.json"))
+    structures = sorted(item.glob("**/*_sample_0.cif")) or sorted(item.glob("**/*.cif"))
+    if not summaries or not fulls or not structures:
+        raise RuntimeError(f"fold item {index} finished without summary, full confidence and structure")
+    summary = json.loads(summaries[0].read_text(encoding="utf-8"))
+    full = json.loads(fulls[0].read_text(encoding="utf-8"))
+    atoms = load_atoms(structures[0])
+    backbone = pack_backbone(backbone_pdb(atoms, {str(candidate.get("chain") or "D")}))
+    structure_id = save_structure(candidate, structures[0], summary, full)
+    pll = esm_pll(str(candidate["sequence"]))
+    scored = score_fold(candidate, summary, full, structures[0], esm2_pll=pll)
+    scored["backbone_pdb"] = backbone
+    scored["structure_id"] = structure_id
+    return scored
+
+
 def predict_many(candidates: list[dict]) -> list[dict]:
     """Fold a whole batch in one OpenDDE process, the way the harness folds.
 
@@ -1596,25 +1738,7 @@ def predict_many(candidates: list[dict]) -> list[dict]:
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "OpenDDE batch failed").strip()
             raise RuntimeError(detail[-2000:])
-        readings = []
-        for index, candidate in enumerate(candidates):
-            item = dump / f"input_{index:04d}"
-            summaries = sorted(item.glob("**/*summary_confidence_sample_*.json"))
-            fulls = sorted(item.glob("**/*full_data_sample_*.json"))
-            structures = sorted(item.glob("**/*_sample_0.cif")) or sorted(item.glob("**/*.cif"))
-            if not summaries or not fulls or not structures:
-                raise RuntimeError(f"batch item {index} finished without summary, full confidence and structure")
-            summary = json.loads(summaries[0].read_text(encoding="utf-8"))
-            full = json.loads(fulls[0].read_text(encoding="utf-8"))
-            atoms = load_atoms(structures[0])
-            backbone = pack_backbone(backbone_pdb(atoms, {str(candidate.get("chain") or "D")}))
-            structure_id = save_structure(candidate, structures[0], summary, full)
-            pll = esm_pll(str(candidate["sequence"]))
-            scored = score_fold(candidate, summary, full, structures[0], esm2_pll=pll)
-            scored["backbone_pdb"] = backbone
-            scored["structure_id"] = structure_id
-            readings.append(scored)
-        return readings
+        return [_score_batch_item(candidate, dump, index) for index, candidate in enumerate(candidates)]
 
 
 def main() -> None:
@@ -1637,8 +1761,15 @@ def main() -> None:
         if not items or any(not amino_acid(str(item.get("sequence") or "")) for item in items):
             emit({"device": "npu", "error": "the batch candidates are not amino-acid sequences", "ran": False})
             return
+        run_key = str(candidate.get("run_key") or "")
+        lane = int(candidate.get("fold_lane") or 0)
         try:
-            readings = predict_many(items)
+            if candidate.get("fold_worker") and run_key:
+                # The harness's serving shape: one resident worker per run and
+                # lane loads the model once, then answers each fold.
+                readings = predict_through_worker(items, run_key, lane)
+            else:
+                readings = predict_many(items)
         except Exception as error:
             # One process for the batch is an optimisation, never a new failure
             # mode: a batch that will not run still gets folded one at a time.

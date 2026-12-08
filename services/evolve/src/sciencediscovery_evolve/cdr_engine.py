@@ -343,6 +343,7 @@ class CdrEngine:
         streak = 0
         cycles = config.get("cycles") or max(1, -(-spec.expansions // _batch(config, spec, 0)))
         defaults = dict(config)
+        defaults["run_key"] = spec.search_id
         if any(stage["end_cycle"] >= cycles for stage in config["cycle_schedule"]):
             raise _Refusal("cycle_schedule end_cycle must be inside the run's cycle budget")
         sweep_done = False
@@ -725,6 +726,13 @@ def _config(baseline: str) -> dict[str, Any]:
     if not isinstance(fold_batch_enabled, bool):
         raise _Refusal("fold_batch must be boolean")
     config["fold_batch"] = fold_batch_enabled
+    # Off by default: this sandbox ends every execution's process group, so a
+    # resident worker survives no longer than the job that started it and the
+    # model is loaded again anyway. Kept for runners that keep processes alive.
+    fold_worker_enabled = parsed.get("fold_worker", False)
+    if not isinstance(fold_worker_enabled, bool):
+        raise _Refusal("fold_worker must be boolean")
+    config["fold_worker"] = fold_worker_enabled
     config["seed_sweep"] = {
         "enabled": enabled,
         "candidates": int(_number(sweep, "candidates", 20, 1, 10000, integer=True)) if enabled else 0,
@@ -1080,6 +1088,8 @@ def _batch(config: dict[str, Any], spec: RunSpec, produced: int) -> int:
 
 def _payload(config: dict[str, Any], sequence: str, mutations: list[list[Any]]) -> dict[str, Any]:
     return {
+        "fold_worker": bool(config.get("fold_worker")),
+        "run_key": str(config.get("run_key") or ""),
         "cdr_regions": config["cdr_regions"],
         "chain": config["chain"],
         "mutations": mutations,
@@ -1266,6 +1276,7 @@ def _npu_measure(spec: RunSpec, should_stop: Callable[[], bool]) -> MeasureFn:
         stopped = lambda: should_stop() or batch_stop()
         if stopped():
             return {"ok": False, "error": "the search was stopped"}
+        payload = {**payload, "fold_lane": payload.get("_device_slot", 0)}
         code = json.dumps({key: value for key, value in payload.items() if key not in {"_device_slot", "_batch_stop"}}, sort_keys=True)
         kwargs = {"device_slot": payload.get("_device_slot", 0)} if proxy and not payload.get("analysis_tool") else {}
         for wait in (*RUNNER_RETRY_WAITS, None):
