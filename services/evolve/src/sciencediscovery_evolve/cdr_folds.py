@@ -75,10 +75,13 @@ def fold_batch(payloads: list[dict], measure: Callable[[dict], dict], workers: i
                 batch = reading.get("readings")
                 if isinstance(batch, list) and len(batch) == len(group):
                     for index, item in zip(group, batch):
-                        item.setdefault("sequence", payloads[index]["sequence"])
+                        # The candidate this job submitted owns the sequence; the
+                        # evaluator's reading carries the fold's own fields and a
+                        # `None` placeholder here means "not stated", not "differs".
+                        item["sequence"] = payloads[index]["sequence"]
                         readings[index] = item
                 else:
-                    reading.setdefault("sequence", payload["sequence"])
+                    reading["sequence"] = payload["sequence"]
                     readings[group[0]] = reading
                 if reading.get("runner_lost") or any(
                         isinstance(item, dict) and item.get("runner_lost") for item in readings if item):
