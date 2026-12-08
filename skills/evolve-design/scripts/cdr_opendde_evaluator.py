@@ -1526,6 +1526,97 @@ def predict(candidate: dict) -> dict:
         return scored
 
 
+def batch_document(candidates: list[dict]) -> list[dict]:
+    """The harness's own batch input: one item per candidate, same chain order.
+
+    ``fold.py::_prepare_opendde_batch_item`` writes exactly these keys, and the
+    inference CLI writes one output directory per item, named after ``name``.
+    """
+    document = []
+    for index, candidate in enumerate(candidates):
+        document.append({
+            "name": f"input_{index:04d}",
+            "modelSeeds": [42],
+            "sequences": [
+                {"proteinChain": {"count": 1, "id": [str(candidate.get("target_chain") or "A")],
+                                  "sequence": candidate["target_sequence"]}},
+                {"proteinChain": {"count": 1, "id": [str(candidate.get("chain") or "D")],
+                                  "sequence": candidate["sequence"]}},
+            ],
+            "covalent_bonds": [],
+        })
+    return document
+
+
+def predict_many(candidates: list[dict]) -> list[dict]:
+    """Fold a whole batch in one OpenDDE process, the way the harness folds.
+
+    One process per candidate pays the rdkit/torch import and the checkpoint
+    load once per candidate; ``predict_batch`` in the harness pays it once per
+    batch. Same binary, same flags, same output layout.
+    """
+    paths = _paths()
+    code = paths["fold_code"]
+    checkpoint = paths["fold_checkpoint"]
+    python = configured("OPENDDE_PYTHON", "/data1/gs_agent/opendde/venv_pd/bin/python") or sys.executable
+    if not os.path.exists(code) or not os.path.exists(checkpoint):
+        raise RuntimeError("OPENDDE_CODE_DIR and OPENDDE_CHECKPOINT are required")
+    with tempfile.TemporaryDirectory(prefix="cdr-opendde-batch-") as work:
+        root = Path(work)
+        request = root / "batch_input.json"
+        request.write_text(json.dumps(batch_document(candidates)), encoding="utf-8")
+        dump = root / "out"
+        env = _child_env()
+        env["PYTHONPATH"] = code + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env.setdefault("LAYERNORM_TYPE", "torch")
+        opendde_root = Path(checkpoint).resolve().parent.parent
+        env.setdefault("OPENDDE_ROOT_DIR", str(opendde_root))
+        common = Path(os.environ.get("OPENDDE_COMMON_DIR") or (opendde_root / "common"))
+        command = [
+            python, "-c",
+            "import rdkit.Chem, runpy, sys; sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(Path(code) / "runner" / "inference.py"),
+            "--model_name", os.environ.get("OPENDDE_MODEL_NAME", "opendde_v1"),
+            "--device", os.environ.get("OPENDDE_DEVICE", "npu"),
+            "--seeds", "42",
+            "--dump_dir", str(dump),
+            "--input_json_path", str(request),
+            "--model.N_cycle", os.environ.get("OPENDDE_CYCLE", "10"),
+            "--sample_diffusion.N_sample", "1",
+            "--sample_diffusion.N_step", os.environ.get("OPENDDE_STEP", "200"),
+            "--use_msa", "false",
+            "--use_template", "false",
+            "--need_atom_confidence", "true",
+            "--data.ccd_components_file", str(common / "components.cif"),
+            "--data.ccd_components_rdkit_mol_file", str(common / "components.cif.rdkit_mol.pkl"),
+            "--load_checkpoint_path", checkpoint,
+        ]
+        completed = subprocess.run(command, cwd=code, env=env, capture_output=True, text=True)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "OpenDDE batch failed").strip()
+            raise RuntimeError(detail[-2000:])
+        readings = []
+        for index, candidate in enumerate(candidates):
+            item = dump / f"input_{index:04d}"
+            summaries = sorted(item.glob("**/*summary_confidence_sample_*.json"))
+            fulls = sorted(item.glob("**/*full_data_sample_*.json"))
+            structures = sorted(item.glob("**/*_sample_0.cif")) or sorted(item.glob("**/*.cif"))
+            if not summaries or not fulls or not structures:
+                raise RuntimeError(f"batch item {index} finished without summary, full confidence and structure")
+            summary = json.loads(summaries[0].read_text(encoding="utf-8"))
+            full = json.loads(fulls[0].read_text(encoding="utf-8"))
+            atoms = load_atoms(structures[0])
+            backbone = pack_backbone(backbone_pdb(atoms, {str(candidate.get("chain") or "D")}))
+            structure_id = save_structure(candidate, structures[0], summary, full)
+            pll = esm_pll(str(candidate["sequence"]))
+            scored = score_fold(candidate, summary, full, structures[0], esm2_pll=pll)
+            scored["backbone_pdb"] = backbone
+            scored["structure_id"] = structure_id
+            readings.append(scored)
+        return readings
+
+
 def main() -> None:
     candidate = globals().get("_EVOLVE_CANDIDATE")
     if not isinstance(candidate, dict):
@@ -1539,6 +1630,28 @@ def main() -> None:
             emit({"tool_result": analyze_tool(candidate)})
         except Exception as error:
             emit({"tool_result": {"available": False, "reason": str(error)[-1500:]}})
+        return
+    batch = candidate.get("candidates")
+    if isinstance(batch, list) and batch:
+        items = [item for item in batch if isinstance(item, dict)]
+        if not items or any(not amino_acid(str(item.get("sequence") or "")) for item in items):
+            emit({"device": "npu", "error": "the batch candidates are not amino-acid sequences", "ran": False})
+            return
+        try:
+            readings = predict_many(items)
+        except Exception as error:
+            # One process for the batch is an optimisation, never a new failure
+            # mode: a batch that will not run still gets folded one at a time.
+            stage("fold-batch-fallback")
+            print(f"batch fold failed: {error}", file=sys.stderr, flush=True)
+            readings = []
+            for item in items:
+                try:
+                    readings.append(predict(item))
+                except Exception as nested:
+                    readings.append({"device": "npu", "error": str(nested)[-1500:], "ran": True,
+                                     "sequence": item.get("sequence")})
+        emit({"device": "npu", "ran": True, "readings": readings})
         return
     sequence = candidate.get("sequence")
     if not isinstance(sequence, str) or not amino_acid(sequence):

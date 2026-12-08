@@ -457,7 +457,12 @@ class CdrEngine:
                                 to_fold = [_payload(config, item["sequence"], item["mutations"]) for item in remaining]
                             elif not reading.get("empty") and reading.get("error"):
                                 raise _Refusal(str(reading["error"]))
-                    folded = fold_batch(to_fold, measure, fold_workers, should_stop)
+                    # One job per lane folds its whole chunk: the model load
+                    # (rdkit/torch import + checkpoint) is paid once per job,
+                    # not once per candidate. The evaluator degrades to one
+                    # fold per candidate if the batch will not run.
+                    batch_size = (-(-len(to_fold) // fold_workers)) if config.get("fold_batch", True) else None
+                    folded = fold_batch(to_fold, measure, fold_workers, should_stop, batch_size=batch_size)
                     physical += folded.attempts
                     batch.extend(folded.results)
                     if any(reading.get("runner_lost") for _mutations, reading in batch):
@@ -716,6 +721,10 @@ def _config(baseline: str) -> dict[str, Any]:
     enabled = sweep.get("enabled", False)
     if not isinstance(enabled, bool):
         raise _Refusal("seed_sweep.enabled must be boolean")
+    fold_batch_enabled = parsed.get("fold_batch", True)
+    if not isinstance(fold_batch_enabled, bool):
+        raise _Refusal("fold_batch must be boolean")
+    config["fold_batch"] = fold_batch_enabled
     config["seed_sweep"] = {
         "enabled": enabled,
         "candidates": int(_number(sweep, "candidates", 20, 1, 10000, integer=True)) if enabled else 0,

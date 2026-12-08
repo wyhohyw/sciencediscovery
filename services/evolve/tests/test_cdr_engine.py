@@ -44,6 +44,7 @@ def baseline() -> str:
     return json.dumps({
         "chain": "D",
         "cdr_regions": [[1, 3]],
+        "fold_batch": False,
         "candidates_per_cycle": 2,
         "sequence": "ACDE",
         "target_chain": "A",
