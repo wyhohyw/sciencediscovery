@@ -38,7 +38,7 @@ import type { ModelThinkingMode } from "./model-usage.js";
  *  bounds a program-rewriting search: that one stops with `budget_exhausted`
  *  when the money is gone, which is the honest outcome, not a refusal up front. */
 export const EVOLVE_EXPANSIONS_MIN = 1;
-export const EVOLVE_EXPANSIONS_MAX = 100;
+export const EVOLVE_EXPANSIONS_MAX = 1000;
 export const EVOLVE_WORKERS_MIN = 1;
 export const EVOLVE_WORKERS_MAX = 8;
 
@@ -50,8 +50,8 @@ export const EVOLVE_WORKERS_MAX = 8;
 export const EVOLVE_EXPANSIONS_PER_WORKER = 4;
 
 /** The run's own caps. A per-call ceiling caps one call; these cap the search. */
-export const EVOLVE_MAX_TOKENS = 600_000;
-export const EVOLVE_MAX_SECONDS = 7_200;
+export const EVOLVE_MAX_TOKENS = 24_000_000;
+export const EVOLVE_MAX_SECONDS = 86_400;
 
 /** One candidate's measurement is killed after this long; written by the
  *  proposal path and not settable from a run proposal. */

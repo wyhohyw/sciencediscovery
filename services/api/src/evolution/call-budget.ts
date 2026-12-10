@@ -60,8 +60,8 @@ export const DEFAULT_MAX_SECONDS = EVOLVE_MAX_SECONDS;
  * is still scoring at 25 minutes was being cancelled before it could count.
  * These apply only to `npu_job`; other modes keep the defaults above.
  */
-export const NPU_MAX_TOKENS = 1_800_000;
-export const NPU_MAX_SECONDS = 21_600;
+export const NPU_MAX_TOKENS = 24_000_000;
+export const NPU_MAX_SECONDS = 86_400;
 export const NPU_CANDIDATE_TIMEOUT_SECONDS = 3_600;
 
 /** The per-call ceiling `create_evolve_run` will apply, from the setting the
